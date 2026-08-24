@@ -120,6 +120,32 @@ row_key_tuple_is_valid(OBtreeRowKeyBound *row_key, OTuple tup, OIndexDescr *id,
 	return valid;
 }
 
+/*
+ * Returns false if is_tuple_valid() accepts every tuple of the key range:
+ * there are no array keys or row keys, and the columns it checks are
+ * unbounded.
+ */
+static bool
+tuple_valid_check_needed(OBTreeKeyRange *range, BTScanOpaque so,
+						 int numPrefixExactKeys)
+{
+	int			i;
+
+	if (so->numArrayKeys != 0)
+		return true;
+	if (range->low.n_row_keys != 0 || range->high.n_row_keys != 0)
+		return true;
+
+	for (i = numPrefixExactKeys + 1; i < range->low.nkeys; i++)
+	{
+		if (!(range->low.keys[i].flags & O_VALUE_BOUND_UNBOUNDED) ||
+			!(range->high.keys[i].flags & O_VALUE_BOUND_UNBOUNDED))
+			return true;
+	}
+
+	return false;
+}
+
 static bool
 is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 			   BTScanOpaque so, int numPrefixExactKeys)
@@ -135,11 +161,18 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 
 	for (i = numPrefixExactKeys + 1; valid && i < low->nkeys; i++)
 	{
-		int			attnum = OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple,
-														  id, i + 1);
+		int			attnum;
 		bool		isnull;
-		Datum		value = o_fastgetattr(tup, attnum, id->leafTupdesc,
-										  &id->leafSpec, &isnull);
+		Datum		value;
+
+		/* A column unbounded on both sides can't fail; don't fetch it */
+		if ((low->keys[i].flags & O_VALUE_BOUND_UNBOUNDED) &&
+			(high->keys[i].flags & O_VALUE_BOUND_UNBOUNDED))
+			continue;
+
+		attnum = OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, i + 1);
+		value = o_fastgetattr(tup, attnum, id->leafTupdesc,
+							  &id->leafSpec, &isnull);
 
 		if (!(low->keys[i].flags & O_VALUE_BOUND_UNBOUNDED))
 		{
@@ -640,6 +673,9 @@ switch_to_next_range(OIndexDescr *indexDescr, OScanState *ostate,
 										  indexDescr->nonLeafTupdesc->natts,
 										  indexDescr->fields);
 	ostate->curKeyRangeIsLoaded = true;
+	ostate->tupleValidNeeded = tuple_valid_check_needed(&ostate->curKeyRange,
+														so,
+														ostate->numPrefixExactKeys);
 
 	if (!ostate->exact)
 	{
@@ -846,10 +882,11 @@ o_iterate_index(OIndexDescr *indexDescr, OScanState *ostate,
 					tup_is_valid = true;
 				else
 				{
-					tup_is_valid = is_tuple_valid(tup, indexDescr,
-												  &ostate->curKeyRange,
-												  so,
-												  ostate->numPrefixExactKeys);
+					tup_is_valid = !ostate->tupleValidNeeded ||
+						is_tuple_valid(tup, indexDescr,
+									   &ostate->curKeyRange,
+									   so,
+									   ostate->numPrefixExactKeys);
 					if (tup_is_valid && indexDescr->desc.type == oIndexExclusion)
 					{
 						TupleDesc	tupdesc;
@@ -1385,6 +1422,10 @@ o_exec_parallel_idx_scan(OScanState *ostate, ScanState *ss)
 			int			numPrefix = so->numArrayKeys > 0 ? 0 :
 				ostate->numPrefixExactKeys;
 
+			/*
+			 * tupleValidNeeded isn't set for this key range, which doesn't
+			 * come from switch_to_next_range().
+			 */
 			if (!is_tuple_valid(tuple, indexDescr, &ostate->curKeyRange,
 								so, numPrefix))
 				continue;

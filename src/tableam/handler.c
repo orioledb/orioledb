@@ -2676,7 +2676,6 @@ relation_get_descr(Relation rel)
 
 	Assert(rel != NULL);
 
-	ORelOidsSetFromRel(oids, rel);
 	if (!is_orioledb_rel(rel))
 		ereport(ERROR,
 				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
@@ -2684,6 +2683,9 @@ relation_get_descr(Relation rel)
 
 	if (rel->rd_amcache)
 		return (OTableDescr *) rel->rd_amcache;
+
+	/* Only needed on a cache miss, and this runs for each custom scan row */
+	ORelOidsSetFromRel(oids, rel);
 
 	result = o_fetch_table_descr(oids);
 	rel->rd_amcache = result;
