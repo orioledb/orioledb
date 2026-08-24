@@ -670,9 +670,11 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			 * us.  Even if tuple is modified by us, there might be FOR KEY
 			 * SHARE locks placed by concurrent transactions. Find the first
 			 * non-lock-only undo record in the chain and check if it belongs
-			 * to our transaction.
+			 * to our transaction.  There is nothing to find if the tuple
+			 * isn't lock-only.
 			 */
-			(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
+			if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
+				(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
 
 			if (!XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo) &&
 				XACT_INFO_OXID_IS_CURRENT(tupHdr.xactInfo))
@@ -847,7 +849,13 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 
 	BTREE_PAGE_READ_LEAF_ITEM(tupHdrPtr, curTuple, p, loc);
 	tupHdr = *tupHdrPtr;
-	(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
+
+	/*
+	 * find_non_lock_only_undo_record() does nothing unless the tuple is
+	 * lock-only.  Check that here to save a function call per tuple.
+	 */
+	if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
+		(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
 
 	Assert(COMMITSEQNO_IS_NORMAL(oSnapshot->csn) ||
 		   COMMITSEQNO_IS_INPROGRESS(oSnapshot->csn));
@@ -1851,7 +1859,15 @@ o_btree_iterator_fetch_internal(BTreeIterator *it, CommitSeqNo *tupleCsn,
 
 	while (true)
 	{
-		if (!btree_iterator_check_load_next_page(it, end))
+		/*
+		 * btree_iterator_check_load_next_page() has nothing to do unless the
+		 * page is combined with an undo image or has no items left.  Check
+		 * that here to save the call for nearly every tuple.
+		 */
+		if ((it->combinedPage ||
+			 !BTREE_PAGE_LOCATOR_IS_VALID(context->img,
+										  &context->items[context->index].locator)) &&
+			!btree_iterator_check_load_next_page(it, end))
 		{
 			O_TUPLE_SET_NULL(result);
 			return result;

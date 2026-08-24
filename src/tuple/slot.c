@@ -310,6 +310,51 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 		natts = oslot->state.desc->natts;
 	}
 
+	/*
+	 * Fast path for a fixed-format secondary index tuple read in index order.
+	 * o_tuple_fill() sets O_TUPLE_FLAGS_FIXED_FORMAT only if all the
+	 * attributes are fixed-length and non-NULL, so the offsets are a running
+	 * sum and there are no NULLs or TOAST pointers to check.
+	 *
+	 * The flag covers leafSpec.natts attributes, while the loop below reads
+	 * natts of them, so check that they agree.
+	 */
+	if ((oslot->tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
+		index_order &&
+		oslot->leafTuple &&
+		oslot->ixnum != PrimaryIndexNumber &&
+		oslot->ixnum != BridgeIndexNumber &&
+		natts == idx->leafSpec.natts &&
+		slot->tts_nvalid == 0 &&
+		oslot->state.attnum == 0)
+	{
+		TupleDesc	leafTupdesc = idx->leafTupdesc;
+		char	   *tp = oslot->state.tp;
+		uint32		off = 0;
+		int			nvalues = natts;
+
+		/*
+		 * Skip the trailing ctid: it's not a table column, and
+		 * tts_orioledb_init_reader() has already set tts_tid from it.
+		 */
+		if (GET_PRIMARY(descr)->primaryIsCtid)
+			nvalues--;
+
+		for (attnum = 0; attnum < nvalues; attnum++)
+		{
+			OTupleAttrCompact *att = OTupleDescAttrFast(leafTupdesc, attnum);
+
+			Assert(att->attlen > 0);
+			off = o_att_align_nominal(att, off);
+			values[attnum] = fetchatt(att, tp + off);
+			isnull[attnum] = false;
+			off += att->attlen;
+		}
+
+		slot->tts_nvalid = nvalues;
+		return;
+	}
+
 	{
 		int			needed = Max(natts, __natts);
 
