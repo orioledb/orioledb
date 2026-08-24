@@ -807,6 +807,7 @@ o_index_getbitmap(OBitmapHeapPlanState *bitmap_state,
 	ostate.cxt = bitmap_state->cxt;
 
 	ostate.curKeyRangeIsLoaded = false;
+	ostate.tupleValidNeeded = true;
 	ostate.curKeyRange.empty = true;
 	ostate.curKeyRange.low.n_row_keys = 0;
 	ostate.curKeyRange.high.n_row_keys = 0;
@@ -1398,6 +1399,7 @@ setup_primary_stream(OBitmapHeapPlanState *bitmap_state, OBitmapScan *scan,
 										"orioledb bitmap primary stream",
 										ALLOCSET_DEFAULT_SIZES);
 	ostate->curKeyRangeIsLoaded = false;
+	ostate->tupleValidNeeded = true;
 	ostate->curKeyRange.empty = true;
 	ostate->curKeyRange.low.n_row_keys = 0;
 	ostate->curKeyRange.high.n_row_keys = 0;
