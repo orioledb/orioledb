@@ -3,11 +3,13 @@ from itertools import chain
 from collections import Counter
 import os
 from shutil import rmtree
+import socket
 import subprocess
 from tempfile import mkdtemp
 from typing import List
 from unittest import result
 import unittest
+import glob
 import testgres
 from testgres.defaults import default_dbname
 from testgres.utils import file_tail, get_bin_path, options_string
@@ -28,16 +30,16 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 			with self.getReplica() as replica:
 				master.safe_psql("""
-					CREATE EXTENSION orioledb;
-					CREATE TABLE test_table (
-						x integer NOT NULL PRIMARY KEY,
-						y integer
-					) USING orioledb;
-					INSERT INTO test_table (x, y)
-						SELECT id, 1 FROM generate_series(1, 5) id;
-					select * from
-						pg_create_physical_replication_slot('replica');
-				""")
+                    CREATE EXTENSION orioledb;
+                    CREATE TABLE test_table (
+                        x integer NOT NULL PRIMARY KEY,
+                        y integer
+                    ) USING orioledb;
+                    INSERT INTO test_table (x, y)
+                        SELECT id, 1 FROM generate_series(1, 5) id;
+                    select * from
+                        pg_create_physical_replication_slot('replica');
+                """)
 				master.safe_psql("CHECKPOINT;")
 
 				replica.append_conf(primary_slot_name='replica')
@@ -48,7 +50,7 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				con2.begin()
 				con2.execute("""INSERT INTO test_table (x, y)
-					SELECT id, 10 FROM generate_series(4001, 4010) id""")
+                    SELECT id, 10 FROM generate_series(4001, 4010) id""")
 				con2.execute("""SAVEPOINT s1;""")
 				con2.execute("""UPDATE test_table SET y = 10 WHERE x = 5""")
 				con2.execute("""SAVEPOINT s2;""")
@@ -62,7 +64,7 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				con1.begin()
 				con1.execute("""INSERT INTO test_table (x, y)
-					SELECT id, 2 FROM generate_series(6, 1000) id""")
+                    SELECT id, 2 FROM generate_series(6, 1000) id""")
 				master.safe_psql("CHECKPOINT;")
 				self.catchup_orioledb(replica)
 				self.assertEqual(
@@ -71,12 +73,12 @@ class PgRewindHorizonsTest(PgRewindBase):
 				replica.promote()
 				replica.safe_psql("CHECKPOINT;")
 				con1.execute("""INSERT INTO test_table (x, y)
-					SELECT id, 3 FROM generate_series(1001, 2000) id""")
+                    SELECT id, 3 FROM generate_series(1001, 2000) id""")
 				con1.execute("SELECT orioledb_flush_local_wal()")
 				master.safe_psql("""INSERT INTO test_table (x, y)
-					SELECT id, 4 FROM generate_series(2001, 3000) id""")
+                    SELECT id, 4 FROM generate_series(2001, 3000) id""")
 				con3.execute("""INSERT INTO test_table (x, y)
-					SELECT id, 5 FROM generate_series(3001, 3500) id""")
+                    SELECT id, 5 FROM generate_series(3001, 3500) id""")
 				con1.commit()
 				con3.rollback()
 				con2.commit()
@@ -92,9 +94,9 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				master_slot = 'origin'
 				replica.safe_psql(f"""
-					select
-						pg_create_physical_replication_slot('{master_slot}');
-				""")
+                    select
+                        pg_create_physical_replication_slot('{master_slot}');
+                """)
 				primary_conninfo = {
 				    "host": replica.host,
 				    "port": replica.port,
