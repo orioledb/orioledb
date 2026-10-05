@@ -1783,6 +1783,8 @@ o_perform_checkpoint(XLogRecPtr redo_pos, int flags)
 	}
 	PG_END_TRY();
 
+	rewind_keys_cleanup();
+
 	if (next_CheckPoint_hook)
 		next_CheckPoint_hook(redo_pos, flags);
 }
@@ -2494,6 +2496,9 @@ o_after_checkpoint_cleanup_hook(XLogRecPtr checkPointRedo, int flags)
 		 */
 		if (*was_in_recovery)
 			o_emit_recovery_finish_rollbacks();
+
+		/* checkPointRedo is the end of recovery: a new timeline starts here.  */
+		rewind_keys_save(checkPointRedo);
 
 		write_orioledb_version_file();
 	}
