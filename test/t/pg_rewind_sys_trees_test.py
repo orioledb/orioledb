@@ -3,11 +3,13 @@ from itertools import chain
 from collections import Counter
 import os
 from shutil import rmtree
+import socket
 import subprocess
 from tempfile import mkdtemp
 from typing import List
 from unittest import result
 import unittest
+import glob
 import testgres
 from testgres.defaults import default_dbname
 from testgres.utils import file_tail, get_bin_path, options_string
@@ -59,17 +61,17 @@ class PgRewindSysTreesTest(PgRewindBase):
 				]
 
 				master.safe_psql("""
-					CREATE EXTENSION orioledb;
-					CREATE VIEW db_o_tables AS (
-						SELECT c.relname, ot.reloid, ot.relnode
-						FROM orioledb_table ot JOIN
-							pg_database db ON db.oid = ot.datoid JOIN
-							pg_class c ON c.oid = ot.reloid
-						WHERE db.datname = current_database()
-					);
-					select * from
-						pg_create_physical_replication_slot('replica');
-				""")
+                    CREATE EXTENSION orioledb;
+                    CREATE VIEW db_o_tables AS (
+                        SELECT c.relname, ot.reloid, ot.relnode
+                        FROM orioledb_table ot JOIN
+                            pg_database db ON db.oid = ot.datoid JOIN
+                            pg_class c ON c.oid = ot.reloid
+                        WHERE db.datname = current_database()
+                    );
+                    select * from
+                        pg_create_physical_replication_slot('replica');
+                """)
 				for test in tests:
 					with test.subtest():
 						changes = test.before_promote()
@@ -94,25 +96,25 @@ class PgRewindSysTreesTest(PgRewindBase):
 
 				self.assertEqual(
 				    master.execute("""
-						SELECT relname FROM db_o_tables
-							ORDER BY relname COLLATE "C"
-					"""), master_tables)
+                        SELECT relname FROM db_o_tables
+                            ORDER BY relname COLLATE "C"
+                    """), master_tables)
 				self.assertEqual(
 				    master.execute("""
-						SELECT name FROM orioledb_index
-							ORDER BY name COLLATE "C"
-					"""), master_indices)
+                        SELECT name FROM orioledb_index
+                            ORDER BY name COLLATE "C"
+                    """), master_indices)
 
 				self.assertEqual(
 				    replica.execute("""
-						SELECT relname FROM db_o_tables
-							ORDER BY relname COLLATE "C"
-					"""), replica_tables)
+                        SELECT relname FROM db_o_tables
+                            ORDER BY relname COLLATE "C"
+                    """), replica_tables)
 				self.assertEqual(
 				    replica.execute("""
-						SELECT name FROM orioledb_index
-							ORDER BY name COLLATE "C"
-					"""), replica_indices)
+                        SELECT name FROM orioledb_index
+                            ORDER BY name COLLATE "C"
+                    """), replica_indices)
 
 				for test in tests:
 					with test.subtest():
@@ -124,9 +126,9 @@ class PgRewindSysTreesTest(PgRewindBase):
 
 				master_slot = 'origin'
 				replica.safe_psql(f"""
-					select
-						pg_create_physical_replication_slot('{master_slot}');
-				""")
+                    select
+                        pg_create_physical_replication_slot('{master_slot}');
+                """)
 				primary_conninfo = {
 				    "host": replica.host,
 				    "port": replica.port,
@@ -151,11 +153,11 @@ class PgRewindSysTreesTest(PgRewindBase):
 
 				self.assertEqual(
 				    master.execute("""
-						SELECT relname FROM db_o_tables
-							ORDER BY relname COLLATE "C"
-					"""), replica_tables)
+                        SELECT relname FROM db_o_tables
+                            ORDER BY relname COLLATE "C"
+                    """), replica_tables)
 				self.assertEqual(
 				    master.execute("""
-						SELECT name FROM orioledb_index
-							ORDER BY name COLLATE "C"
-					"""), replica_indices)
+                        SELECT name FROM orioledb_index
+                            ORDER BY name COLLATE "C"
+                    """), replica_indices)

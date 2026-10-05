@@ -505,45 +505,52 @@ orioledb_test_wal_parse_relation(PG_FUNCTION_ARGS)
 static void
 orioledb_rm_desc(StringInfo buf, XLogReaderState *record)
 {
+	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		rewind_keys_desc(buf, record);
 #ifdef IS_DEV
-	Pointer		startPtr = (Pointer) XLogRecGetData(record);
-	Pointer		endPtr = startPtr + XLogRecGetDataLen(record);
-	WalDescCtx	dctx;
-	WalReaderState r;
-	WalParseResult st;
+	else
+	{
+		Pointer		startPtr = (Pointer) XLogRecGetData(record);
+		Pointer		endPtr = startPtr + XLogRecGetDataLen(record);
+		WalDescCtx	dctx;
+		WalReaderState r;
+		WalParseResult st;
 
-	/*
-	 * Redo error context callbacks can run right after an error was caught.
-	 * When only orioledb.so is built with ASAN, the longjmp of that error
-	 * leaves the redzones of the frames it skipped, and these locals can land
-	 * on them.
-	 */
-	ASAN_UNPOISON_MEMORY_REGION(&dctx, sizeof(dctx));
-	ASAN_UNPOISON_MEMORY_REGION(&r, sizeof(r));
+		/*
+		 * Redo error context callbacks can run right after an error was
+		 * caught.  When only orioledb.so is built with ASAN, the longjmp of
+		 * that error leaves the redzones of the frames it skipped, and these
+		 * locals can land on them.
+		 */
+		ASAN_UNPOISON_MEMORY_REGION(&dctx, sizeof(dctx));
+		ASAN_UNPOISON_MEMORY_REGION(&r, sizeof(r));
 
-	memset(&dctx, 0, sizeof(dctx));
-	dctx.buf = buf;
+		memset(&dctx, 0, sizeof(dctx));
+		dctx.buf = buf;
 
-	memset(&r, 0, sizeof(r));
-	r.start = startPtr;
-	r.end = endPtr;
-	r.ptr = startPtr;
-	/* Consumer */
-	r.ctx = &dctx;
-	r.check_version = wal_desc_check_version;
-	r.on_container = NULL;
-	r.on_record = wal_desc_on_record;
+		memset(&r, 0, sizeof(r));
+		r.start = startPtr;
+		r.end = endPtr;
+		r.ptr = startPtr;
+		/* Consumer */
+		r.ctx = &dctx;
+		r.check_version = wal_desc_check_version;
+		r.on_container = NULL;
+		r.on_record = wal_desc_on_record;
 
-	st = wal_parse_container(&r, false);
+		st = wal_parse_container(&r, false);
 
-	if (st != WALPARSE_OK)
-		appendStringInfo(buf, " [PARSE ERROR %d]", (int) st);
+		if (st != WALPARSE_OK)
+			appendStringInfo(buf, " [PARSE ERROR %d]", (int) st);
+	}
 #endif
 }
 
 static const char *
 orioledb_rm_identify(uint8 info)
 {
+	if ((info & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		return "OrioleDB rewind keys";
 	return "OrioleDB WAL container";
 }
 
