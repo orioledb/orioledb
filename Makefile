@@ -121,6 +121,7 @@ REGRESSCHECKS = btree_sys_check \
 				fastpath_desc \
 				native_si_scan \
 				fillfactor \
+				fixed_key_len \
 				foreign_keys \
 				generated \
 				getsomeattrs \
