@@ -73,7 +73,8 @@
 	X(WAL_REC_CIC_INDEX_VALID,      24, "CIC_INDEX_VALID",    wal_parse_rec_cic_phase) \
 	X(WAL_REC_UPDATE_PARTIAL,       25, "UPDATE_PARTIAL",     wal_parse_rec_modify) \
 	X(WAL_REC_SUBXACT_ABORT,        26, "SUBXACT_ABORT",      wal_parse_rec_subxact_abort) \
-	X(WAL_REC_RELATION_SHORT,       27, "RELATION_SHORT",     wal_parse_rec_relation_short)
+	X(WAL_REC_RELATION_SHORT,       27, "RELATION_SHORT",     wal_parse_rec_relation_short) \
+	X(WAL_REC_XID_SHORT,            28, "XID_SHORT",          wal_parse_rec_xid_short)
 
 /*
  * Of the CIC records above only CIC_INDEX_VALID is emitted; the other two
