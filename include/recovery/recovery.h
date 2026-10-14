@@ -30,6 +30,8 @@ extern bool rewind_keys_capturing;
 extern void rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action,
 								OTuple tuple, bool isKey);
 extern void rewind_keys_finish_process(int worker_id);
+extern void rewind_keys_prepare(XLogRecPtr generation, int participants);
+extern void rewind_keys_resume_prepare(void);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
 extern void rewind_keys_cleanup(void);
 
@@ -39,10 +41,10 @@ extern void rewind_keys_cleanup(void);
  */
 typedef struct
 {
-	XLogRecPtr	switchpoint;
-	uint64		offset;
-	uint8		flags;
+	uint8		data[36];
 } WALRecRewindKeys;
+
+#define REWIND_KEYS_WAL_HEADER_SIZE	36
 
 #define REWIND_KEYS_FIRST	(1 << 0)	/* The first chunk.  */
 #define REWIND_KEYS_LAST	(1 << 1)	/* The last chunk.  */
@@ -80,6 +82,8 @@ extern int	recovery_idx_pool_size_guc;
 extern OXid recovery_oxid;
 extern TransactionId recoveryHeapTransactionId;
 extern pg_atomic_uint64 *recovery_finished_list_ptr;
+extern pg_atomic_uint64 *recovery_rewind_keys_generation;
+extern pg_atomic_uint32 *recovery_rewind_keys_participants;
 
 typedef struct BTreeDescr BTreeDescr;
 
