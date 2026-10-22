@@ -131,7 +131,17 @@ btree_try_merge_pages(BTreeDescr *desc,
 	page_block_reads(parent_blkno);
 
 	page_locator_delete_item(parent, right_loc);
-	MARK_DIRTY_EXTENDED(desc, parent_blkno, checkpoint);
+	if (checkpoint)
+	{
+		bool		concurrent = IS_DIRTY_CONCURRENT(parent_blkno);
+
+		/* The checkpointer has not passed these pages; its image is right */
+		MARK_DIRTY_EXTENDED(desc, parent_blkno, true);
+		if (!concurrent)
+			CLEAN_DIRTY_CONCURRENT(parent_blkno);
+	}
+	else
+		MARK_DIRTY_EXTENDED(desc, parent_blkno, false);
 
 	/* unlocks the parent page */
 	if (*merge_parent && is_page_too_sparse(desc, parent))
