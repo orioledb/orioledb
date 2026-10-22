@@ -4410,6 +4410,13 @@ checkpoint_btree_loop(BTreeDescr **descrPtr,
 			chkp_inc_changecount_after(state);
 			state->stack[level].offset = 0;
 
+			/*
+			 * A child we pass may move later on.  Its new location then marks
+			 * the page dirty concurrently, and the page must stay dirty.
+			 */
+			if (level > 0)
+				CLEAN_DIRTY_CONCURRENT(blkno);
+
 			if (level == 0)
 			{
 				memcpy(img, page, ORIOLEDB_BLCKSZ);
@@ -4580,7 +4587,14 @@ checkpoint_btree_loop(BTreeDescr **descrPtr,
 			page = O_GET_IN_MEMORY_PAGE(blkno);
 
 			if (message.content.upwards.parentDirty)
+			{
+				bool		concurrent = IS_DIRTY_CONCURRENT(blkno);
+
+				/* The image has the child's new location */
 				MARK_DIRTY_EXTENDED(descr, blkno, true);
+				if (!concurrent)
+					CLEAN_DIRTY_CONCURRENT(blkno);
+			}
 		}
 		else if (message.action == WalkContinue)
 		{
@@ -5520,8 +5534,10 @@ checkpoint_internal_pass(BTreeDescr *descr, CheckpointState *state,
 		PAGE_SET_LEVEL(img, level);
 
 		/*
-		 * We don't allow concurrent downlinks inserts into processed part of
-		 * the page.  So, just cleaning dirty flag should be correct.
+		 * Concurrent downlink inserts make the page autonomous, so the image
+		 * has the items of the page.  But a child we have passed may have
+		 * moved since: then the page was marked dirty concurrently, and it
+		 * stays dirty.
 		 */
 		was_dirty = IS_DIRTY(blkno);
 		if (was_dirty)
@@ -5534,7 +5550,8 @@ checkpoint_internal_pass(BTreeDescr *descr, CheckpointState *state,
 			 * we assume that concurrent eviction of the parent is forbidden
 			 * by get_checkpoint_number() in walk_page()
 			 */
-			CLEAN_DIRTY(descr->ppool, blkno);
+			if (!IS_DIRTY_CONCURRENT(blkno))
+				CLEAN_DIRTY(descr->ppool, blkno);
 		}
 
 		/* We've finished operation with the page, allow concurrent operations */
