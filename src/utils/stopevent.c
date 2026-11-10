@@ -324,6 +324,7 @@ check_stopevent_condition(StopEvent *event, Jsonb *params)
 {
 	Datum		res;
 	char		local_condition[QUERY_BUFFER_SIZE];
+	MemoryContext mctx;
 
 	SpinLockAcquire(&event->lock);
 	if (!event->enabled)
@@ -335,11 +336,13 @@ check_stopevent_condition(StopEvent *event, Jsonb *params)
 	memcpy(local_condition, event->condition, VARSIZE_ANY(&event->condition));
 	SpinLockRelease(&event->lock);
 
+	mctx = MemoryContextSwitchTo(stopevents_cxt);
 	res = DirectFunctionCall4(jsonb_path_match,
 							  PointerGetDatum(params),
 							  PointerGetDatum(local_condition),
 							  PointerGetDatum(make_process_params()),
 							  BoolGetDatum(false));
+	MemoryContextSwitchTo(mctx);
 
 	return DatumGetBool(res);
 }
@@ -459,6 +462,11 @@ check_stopevent(int event_id, Jsonb *params)
 
 	params = make_empty_params();
 	result = check_stopevent_condition(event, params);
+
+	/*
+	 * Explicitly reset stopevents_ctx as it can outlive the tx context, hence
+	 * allocated params can leak
+	 */
 	MemoryContextReset(stopevents_cxt);
 
 	return result;
@@ -488,7 +496,11 @@ void
 stopevents_make_cxt(void)
 {
 	if (!stopevents_cxt)
+	{
 		stopevents_cxt = AllocSetContextCreate(TopMemoryContext,
 											   "StopEventsMemoryContext",
 											   ALLOCSET_DEFAULT_SIZES);
+		/* Stop events are checked inside critical sections too */
+		MemoryContextAllowInCriticalSection(stopevents_cxt, true);
+	}
 }
