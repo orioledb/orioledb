@@ -55,6 +55,149 @@
 #include "btree/iterator.h"
 #include "replication/slot.h"
 
+#include <ctype.h>
+#include <dirent.h>
+#include <sched.h>
+#include <unistd.h>
+
+/*
+ * Regular undo per NUMA node.
+ *
+ * Handing out every regular undo record from the shared lastUsedLocation,
+ * and reserving its location against update_min_undo_locations() one by one,
+ * makes a few cache lines of UndoMeta the busiest in the system once many
+ * backends modify data -- on a multi-socket machine they bounce between the
+ * sockets on every record.  Instead, each NUMA node takes a chunk of the log
+ * at a time, and its backends carve their records out of it with an atomic
+ * local to the node.
+ *
+ * update_min_undo_locations() takes the chunks into account in place of the
+ * per-record reservations: a backend writing a record from a chunk publishes
+ * where it took it in its own proc slot, which keeps the shared chunk line to
+ * a single atomic per record, and the current chunk of a node keeps its
+ * cursor.  An idle chunk that has fallen behind, or that somebody waits for,
+ * is closed at its cursor instead, so that it doesn't hold back what may be
+ * evicted.
+ *
+ * Undo locations must keep growing along a row's version chain and within a
+ * transaction (undo stacks, savepoints, command ids).  So a record comes from
+ * a chunk whose cursor is past both the record of the previous version and
+ * the transaction's last record: its own node's if possible, otherwise
+ * another node's, and the shared lastUsedLocation as the last resort.
+ *
+ * A chunk is reserved from advanceReservedLocation as a whole when it is
+ * taken.  What a backend reserves for its records comes from a pool of credit
+ * per node and only gets used up by records that come from lastUsedLocation
+ * after all.
+ */
+#define UNDO_NODES_MAX			8
+#define UNDO_NODES_MAX_CPUS		1024
+#define UNDO_CHUNKS_PER_NODE	2
+#define UNDO_CREDIT_REFILL		(1024 * 1024)
+
+/*
+ * Neither the chunks nor the credit of the nodes may take more than a small
+ * part of the ring: credit stays reserved while nobody uses it, and a chunk
+ * is pinned while records are written into it.
+ *
+ * A node holds at most two refills of credit plus one refill in flight, so
+ * the credit of all the nodes takes at most UNDO_CREDIT_RING_SHARES parts of
+ * UNDO_RING_SHARE_PARTS.  The backends' own reservations must fit in the
+ * rest; undo_shmem_needs() sizes the ring for that.
+ */
+#define UNDO_RING_SHARE_PARTS	16
+#define UNDO_CREDIT_RING_SHARES	3
+#define UNDO_NODE_RING_SHARE(undoType) \
+	(o_undo_circular_sizes[(int) (undoType)] / \
+	 (UNDO_RING_SHARE_PARTS * undoNodes->numNodes))
+
+typedef struct UndoChunk
+{
+	pg_atomic_uint64 cursor;	/* next location to hand out */
+	pg_atomic_uint64 end;		/* end of the chunk, or where it was closed */
+	pg_atomic_uint32 gen;		/* odd while the chunk is taken anew */
+} UndoChunk;
+
+/*
+ * Each part of a node gets a cache line of its own: the credit and the
+ * chunks are written by different backends at different times.
+ *
+ * The memory itself isn't bound to the node.  All nodes share one piece of
+ * the main shared memory segment, placed where the postmaster first touches
+ * it.  A node's lines are written by its own CPUs and stay in their caches,
+ * so the home node of the page matters little: binding each node's part to
+ * its node with mbind() made no difference beyond run-to-run noise on a
+ * two-socket machine.  With huge pages it would also take a 2MB page per
+ * node.
+ */
+typedef union UndoChunkPadded
+{
+	UndoChunk	chunk;
+	char		pad[PG_CACHE_LINE_SIZE];
+} UndoChunkPadded;
+
+typedef union UndoNodeStatePadded
+{
+	struct
+	{
+		pg_atomic_uint32 current;	/* index of the chunk to take records from */
+		slock_t		lock;		/* serializes taking a new chunk */
+	}			s;
+	char		pad[PG_CACHE_LINE_SIZE];
+} UndoNodeStatePadded;
+
+typedef union UndoNodeCreditPadded
+{
+	struct
+	{
+		pg_atomic_uint64 credit;	/* reserved space, not yet given out */
+		pg_atomic_uint32 refilling; /* somebody refills the credit */
+	}			s;
+	char		pad[PG_CACHE_LINE_SIZE];
+} UndoNodeCreditPadded;
+
+typedef struct UndoNode
+{
+	UndoNodeStatePadded state;
+	UndoNodeCreditPadded credit;
+	UndoChunkPadded chunks[UNDO_CHUNKS_PER_NODE];
+} UndoNode;
+
+/* Allocated at a cache line boundary, nodes first to keep them aligned */
+typedef struct UndoNodes
+{
+	UndoNode	nodes[UNDO_NODES_MAX];
+
+	/*
+	 * An idle chunk whose cursor is below this gets closed: somebody waits
+	 * for the reserved location to pass it.
+	 */
+	pg_atomic_uint64 closeBelow;
+	int			numNodes;
+	int			numCpus;
+	uint8		cpuNode[UNDO_NODES_MAX_CPUS];
+} UndoNodes;
+
+static UndoNodes *undoNodes = NULL;
+
+/* Node the current transaction takes its regular undo from, or -1 */
+static int	undoTxNode = -1;
+
+/* The current transaction's last regular undo record */
+static UndoLocation undoTxLastLocation = InvalidUndoLocation;
+
+/* We write a record taken from a chunk */
+static bool undoWritingChunk = false;
+
+/* The node whose credit we refill, if any */
+static UndoNode *undoRefillingNode = NULL;
+
+static void set_my_reserved_location(UndoLogType undoType, bool forRecord);
+static Pointer get_undo_record_shared(UndoLogType undoType,
+									  UndoLocation *undoLocation, Size size);
+static bool reserve_undo_size_shared(UndoLogType undoType, Size size,
+									 bool waitForUndoLocation);
+
 static const char *get_undo_type_name(UndoLogType undoType);
 static void write_shared_undo_locations(UndoStackSharedLocations *to, UndoStackLocations *from);
 static void o_add_rewind_relfilenode_undo_item(RelFileNode *onCommit,
@@ -392,11 +535,18 @@ Size
 undo_shmem_needs(void)
 {
 	Size		size;
+	Size		minRegularSize;
 	double		regular_row_undo_circular_buffer_fraction;
+
+	/* Room for what every process may reserve, besides the node credit */
+	minRegularSize = (Size) max_procs * 2 * O_MAX_UNDO_RECORD_SIZE;
+	if (undo_numa_chunks)
+		minRegularSize = minRegularSize * UNDO_RING_SHARE_PARTS /
+			(UNDO_RING_SHARE_PARTS - UNDO_CREDIT_RING_SHARES) + 1;
 
 	regular_row_undo_circular_buffer_fraction = 1.0 - regular_block_undo_circular_buffer_fraction - system_undo_circular_buffer_fraction;
 	o_undo_circular_sizes[UndoLogRegular] = regular_row_undo_circular_buffer_fraction * undo_circular_buffer_size;
-	o_undo_circular_sizes[UndoLogRegular] = Max(o_undo_circular_sizes[UndoLogRegular], max_procs * 2 * O_MAX_UNDO_RECORD_SIZE);
+	o_undo_circular_sizes[UndoLogRegular] = Max(o_undo_circular_sizes[UndoLogRegular], minRegularSize);
 	o_undo_circular_sizes[UndoLogRegular] = TYPEALIGN(ORIOLEDB_BLCKSZ, o_undo_circular_sizes[UndoLogRegular]);
 	o_undo_circular_sizes[UndoLogRegularPageLevel] = regular_block_undo_circular_buffer_fraction * undo_circular_buffer_size;
 	o_undo_circular_sizes[UndoLogRegularPageLevel] = Max(o_undo_circular_sizes[UndoLogRegularPageLevel], max_procs * 2 * O_MAX_UNDO_RECORD_SIZE);
@@ -431,8 +581,496 @@ undo_shmem_needs(void)
 	}
 
 	size = add_size(size, o_buffers_shmem_needs(&undoBuffersDesc));
+	size = add_size(size, sizeof(UndoNodes) + PG_CACHE_LINE_SIZE);
 
 	return size;
+}
+
+/*
+ * Map CPUs to NUMA nodes.  Without the information everything is one node,
+ * which still spares the per-record work on the shared state.
+ */
+static void
+undo_nodes_detect(UndoNodes *un)
+{
+	int			numCpus = 1;
+	int			maxNode = 0;
+	int			cpu;
+
+#ifdef __linux__
+	numCpus = (int) sysconf(_SC_NPROCESSORS_CONF);
+	numCpus = Max(numCpus, 1);
+	numCpus = Min(numCpus, UNDO_NODES_MAX_CPUS);
+	for (cpu = 0; cpu < numCpus; cpu++)
+	{
+		char		path[MAXPGPATH];
+		DIR		   *dir;
+		struct dirent *de;
+		int			node = 0;
+
+		snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d", cpu);
+		dir = opendir(path);
+		if (dir)
+		{
+			while ((de = readdir(dir)) != NULL)
+			{
+				if (strncmp(de->d_name, "node", 4) == 0 &&
+					isdigit((unsigned char) de->d_name[4]))
+					node = atoi(de->d_name + 4);
+			}
+			closedir(dir);
+		}
+		if (node < 0 || node >= UNDO_NODES_MAX)
+			node = 0;
+		un->cpuNode[cpu] = (uint8) node;
+		maxNode = Max(maxNode, node);
+	}
+#else
+	un->cpuNode[0] = 0;
+	(void) cpu;
+#endif
+	un->numCpus = numCpus;
+	un->numNodes = maxNode + 1;
+#ifdef IS_DEV
+	if (debug_undo_numa_nodes > 0)
+		un->numNodes = debug_undo_numa_nodes;
+#endif
+}
+
+static void
+undo_nodes_init(UndoNodes *un)
+{
+	int			n,
+				i;
+
+	memset(un, 0, sizeof(UndoNodes));
+	undo_nodes_detect(un);
+	pg_atomic_init_u64(&un->closeBelow, 0);
+	for (n = 0; n < UNDO_NODES_MAX; n++)
+	{
+		UndoNode   *node = &un->nodes[n];
+
+		pg_atomic_init_u32(&node->state.s.current, 0);
+		SpinLockInit(&node->state.s.lock);
+		pg_atomic_init_u64(&node->credit.s.credit, 0);
+		pg_atomic_init_u32(&node->credit.s.refilling, 0);
+		for (i = 0; i < UNDO_CHUNKS_PER_NODE; i++)
+		{
+			pg_atomic_init_u64(&node->chunks[i].chunk.cursor, 0);
+			pg_atomic_init_u64(&node->chunks[i].chunk.end, 0);
+			pg_atomic_init_u32(&node->chunks[i].chunk.gen, 0);
+		}
+	}
+}
+
+static inline bool
+undo_chunks_enabled(UndoLogType undoType)
+{
+	return undoType == UndoLogRegular && undo_numa_chunks &&
+		undoNodes != NULL && !is_recovery_process();
+}
+
+static int
+undo_cpu_node(void)
+{
+#ifdef __linux__
+	int			cpu;
+#endif
+
+#ifdef IS_DEV
+	if (debug_undo_numa_nodes > 0)
+		return (int) (random() % undoNodes->numNodes);
+#endif
+#ifdef __linux__
+	cpu = sched_getcpu();
+	if (cpu >= 0 && cpu < undoNodes->numCpus)
+		return undoNodes->cpuNode[cpu];
+#endif
+	return 0;
+}
+
+/*
+ * Node the current transaction's regular undo comes from: the one it first
+ * wrote regular undo on.  -1 when records come from lastUsedLocation.
+ */
+int
+undo_tx_node(UndoLogType undoType)
+{
+	if (!undo_chunks_enabled(undoType))
+		return -1;
+	if (undoTxNode < 0)
+		undoTxNode = undo_cpu_node();
+	return undoTxNode;
+}
+
+/*
+ * Location the current transaction's next regular undo record must be past.
+ */
+UndoLocation
+undo_tx_last_location(UndoLogType undoType)
+{
+	return undoType == UndoLogRegular ? undoTxLastLocation : InvalidUndoLocation;
+}
+
+/*
+ * Remember a record another process wrote for the current transaction.
+ */
+void
+undo_tx_note_location(UndoLogType undoType, UndoLocation location)
+{
+	if (undoType == UndoLogRegular && UndoLocationIsValid(location) &&
+		(!UndoLocationIsValid(undoTxLastLocation) || location > undoTxLastLocation))
+		undoTxLastLocation = location;
+}
+
+static void
+undo_chunk_writing_done(void)
+{
+	if (undoWritingChunk)
+	{
+		ODBProcData *curProcData = GET_CUR_PROCDATA();
+
+		/* The retain location set from the record goes first */
+		pg_write_barrier();
+		pg_atomic_write_u64(&curProcData->undoRetainLocations[UndoLogRegular].chunkWriteLocation,
+							InvalidUndoLocation);
+		undoWritingChunk = false;
+	}
+}
+
+static Size
+undo_chunk_bytes(UndoLogType undoType)
+{
+	return MAXALIGN_DOWN(Min(undo_chunk_size, UNDO_NODE_RING_SHARE(undoType)));
+}
+
+/*
+ * Make update_min_undo_locations() close the idle chunks below the location,
+ * which somebody waits for the reserved location to pass.
+ */
+static void
+undo_chunks_close_below(UndoLogType undoType, UndoLocation location)
+{
+	uint64		cur;
+
+	if (undoType != UndoLogRegular || undoNodes == NULL)
+		return;
+
+	cur = pg_atomic_read_u64(&undoNodes->closeBelow);
+	while (cur < location &&
+		   !pg_atomic_compare_exchange_u64(&undoNodes->closeBelow, &cur, location))
+		;
+}
+
+/*
+ * Lowest location the chunks may still write to: the cursor of a node's
+ * current chunk, and what the writers published in chunkWriteLocation.
+ *
+ * Closing a chunk throws away the rest of it, so a current chunk is only
+ * closed when it has fallen behind the others, or somebody waits for it.  A
+ * writer that comes later finds a closed chunk full and takes a new one.
+ *
+ * The chunks are read before the writers.  A writer publishes a location not
+ * above the cursor before it moves the cursor, so if we miss its publication,
+ * its record is at or past the cursor we read, and we either counted that
+ * cursor or closed the chunk under it.  The caller reads the reserved
+ * locations before us: a chunk switcher holds its reservation until the new
+ * chunk is published, so a new chunk we miss is past what the caller saw.
+ * The caller reads the retain locations after us: a writer withdraws its
+ * publication only after the retain location of the record's transaction
+ * covers the record.
+ */
+static UndoLocation
+undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
+{
+	UndoLocation result = InvalidUndoLocation;
+	UndoLocation closeBelow;
+	Size		lag;
+	int			n,
+				i;
+
+	lag = (Size) UNDO_CHUNKS_PER_NODE * undoNodes->numNodes * undo_chunk_bytes(undoType);
+	closeBelow = pg_atomic_read_u64(&undoNodes->closeBelow);
+	if (lastUsedLocation > lag)
+		closeBelow = Max(closeBelow, lastUsedLocation - lag);
+
+	pg_read_barrier();
+	for (n = 0; n < undoNodes->numNodes; n++)
+	{
+		UndoNode   *node = &undoNodes->nodes[n];
+		uint32		current = pg_atomic_read_u32(&node->state.s.current);
+
+		pg_read_barrier();
+		for (i = 0; i < UNDO_CHUNKS_PER_NODE; i++)
+		{
+			UndoChunk  *chunk = &node->chunks[i].chunk;
+			uint32		gen = pg_atomic_read_u32(&chunk->gen);
+			UndoLocation end,
+						cursor;
+
+			/*
+			 * A chunk being taken anew is still covered by its taker's
+			 * reserved location, which our caller has read.
+			 */
+			if ((gen & 1) != 0)
+				continue;
+			pg_read_barrier();
+			end = pg_atomic_read_u64(&chunk->end);
+			cursor = pg_atomic_read_u64(&chunk->cursor);
+			pg_read_barrier();
+			if (end == 0 || cursor >= end ||
+				pg_atomic_read_u32(&chunk->gen) != gen)
+				continue;
+
+			if ((uint32) i == current && cursor >= closeBelow)
+			{
+				if (!UndoLocationIsValid(result) || cursor < result)
+					result = cursor;
+				continue;
+			}
+
+			/* The node has moved on, or the chunk is behind: close it. */
+			(void) pg_atomic_compare_exchange_u64(&chunk->end, &end, cursor);
+		}
+	}
+
+	pg_memory_barrier();
+	for (i = 0; i < max_procs; i++)
+	{
+		UndoLocation loc;
+
+		loc = pg_atomic_read_u64(&oProcData[i].undoRetainLocations[undoType].chunkWriteLocation);
+		if (UndoLocationIsValid(loc) &&
+			(!UndoLocationIsValid(result) || loc < result))
+			result = loc;
+	}
+	return result;
+}
+
+/*
+ * Take a new chunk for the node, unless somebody already did.  Returns false
+ * if it can't be done without waiting.
+ */
+static bool
+undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
+{
+	UndoMeta   *meta = get_undo_meta_by_type(undoType);
+	Size		circularBufferSize = o_undo_circular_sizes[(int) undoType];
+	ODBProcData *curProcData = GET_CUR_PROCDATA();
+	uint32		newIndex = (oldIndex + 1) % UNDO_CHUNKS_PER_NODE;
+	UndoChunk  *chunk = &node->chunks[newIndex].chunk;
+	UndoLocation start,
+				end;
+	Size		chunkSize;
+	bool		result = true;
+
+	SpinLockAcquire(&node->state.s.lock);
+	if (pg_atomic_read_u32(&node->state.s.current) != oldIndex)
+	{
+		SpinLockRelease(&node->state.s.lock);
+		return true;
+	}
+
+	/*
+	 * The chunk is reserved as a whole, the way get_undo_record_shared()
+	 * relies on: lastUsedLocation never runs ahead of
+	 * advanceReservedLocation, so a record taken from it always finds its
+	 * ring slot written out.  We may hold page locks, so we don't wait for
+	 * the room.
+	 */
+	chunkSize = undo_chunk_bytes(undoType);
+	if (pg_atomic_fetch_add_u64(&meta->advanceReservedLocation, chunkSize) + chunkSize >
+		pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize)
+	{
+		pg_atomic_fetch_sub_u64(&meta->advanceReservedLocation, chunkSize);
+		SpinLockRelease(&node->state.s.lock);
+		return false;
+	}
+
+	/*
+	 * Our reserved location covers the new chunk until
+	 * update_min_undo_locations() can see it through the node.  It must not
+	 * start our transaction's retain location: the record we end up with may
+	 * come from an older chunk of another node, or be a waiter's.
+	 */
+	set_my_reserved_location(undoType, false);
+	start = pg_atomic_fetch_add_u64(&meta->lastUsedLocation, chunkSize);
+	end = start + chunkSize;
+	if (start % circularBufferSize + chunkSize > circularBufferSize)
+		end = start + (circularBufferSize - start % circularBufferSize);
+
+	if (end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize)
+	{
+		uint32		gen = pg_atomic_read_u32(&chunk->gen);
+
+		/* A writer still holding the old chunk retries, see undo_chunk_take() */
+		pg_atomic_write_u32(&chunk->gen, gen + 1);
+		pg_write_barrier();
+		pg_atomic_write_u64(&chunk->cursor, start);
+		pg_atomic_write_u64(&chunk->end, end);
+		pg_write_barrier();
+		pg_atomic_write_u32(&chunk->gen, gen + 2);
+		pg_write_barrier();
+		pg_atomic_write_u32(&node->state.s.current, newIndex);
+		pg_memory_barrier();
+	}
+	else
+	{
+		/* The ring has no room for the chunk yet; it stays unused. */
+		result = false;
+	}
+
+	pg_atomic_write_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation,
+						InvalidUndoLocation);
+	SpinLockRelease(&node->state.s.lock);
+	return result;
+}
+
+/*
+ * Take a record from the node's current chunk, past the given location.
+ */
+static bool
+undo_chunk_take(UndoLogType undoType, UndoNode *node, Size size,
+				UndoLocation after, UndoLocation *location, bool *tooLow)
+{
+	ODBProcData *curProcData = GET_CUR_PROCDATA();
+	pg_atomic_uint64 *published = &curProcData->undoRetainLocations[(int) undoType].chunkWriteLocation;
+	int			attempts;
+
+	*tooLow = false;
+	for (attempts = 0; attempts < 4; attempts++)
+	{
+		uint32		index = pg_atomic_read_u32(&node->state.s.current);
+		UndoChunk  *chunk = &node->chunks[index].chunk;
+		uint32		gen;
+		UndoLocation cursor,
+					end,
+					loc;
+
+		pg_read_barrier();
+		gen = pg_atomic_read_u32(&chunk->gen);
+		pg_read_barrier();
+		cursor = pg_atomic_read_u64(&chunk->cursor);
+		end = pg_atomic_read_u64(&chunk->end);
+
+		if ((gen & 1) == 0 && cursor < end)
+		{
+			/* The cursor only grows, so this keeps what we take past "after". */
+			if (UndoLocationIsValid(after) && cursor <= after)
+			{
+				*tooLow = true;
+				return false;
+			}
+
+			/*
+			 * Publish a location not above what we take before we take it,
+			 * see undo_chunks_min_location().  A chunk taken anew starts past
+			 * the end of the old one, so a cursor below that end does.
+			 */
+			if (!undoWritingChunk || cursor < pg_atomic_read_u64(published))
+			{
+				pg_atomic_write_u64(published, cursor);
+				undoWritingChunk = true;
+			}
+			pg_memory_barrier();
+
+			loc = pg_atomic_fetch_add_u64(&chunk->cursor, size);
+			end = pg_atomic_read_u64(&chunk->end);
+			pg_read_barrier();
+
+			/*
+			 * Somebody took the chunk anew since we read the cursor: the
+			 * location may belong to either chunk, and the end to the new
+			 * one.
+			 */
+			if (pg_atomic_read_u32(&chunk->gen) != gen)
+				continue;
+
+			if (loc + size <= end)
+			{
+				*location = loc;
+				return true;
+			}
+		}
+		else if ((gen & 1) != 0)
+			continue;
+
+		if (!undo_chunk_switch(undoType, node, index))
+			break;
+	}
+	undo_chunk_writing_done();
+	return false;
+}
+
+/*
+ * Get a regular undo record of the given size past "after" from the chunks,
+ * starting with the given node's.  Updates *node to the node the record came
+ * from.  Returns NULL if the record has to come from lastUsedLocation.
+ */
+static Pointer
+get_undo_record_from_chunks(UndoLogType undoType, UndoLocation *undoLocation,
+							Size size, UndoLocation after, int *nodeNum)
+{
+	bool		tooLow;
+	int			n;
+
+	Assert(size == MAXALIGN(size) && size <= O_MAX_UNDO_RECORD_SIZE);
+
+	/* Large records would waste the rest of too many chunks. */
+	if (size * 4 > Min(undo_chunk_size, UNDO_NODE_RING_SHARE(undoType)))
+		return NULL;
+
+	if (!undo_chunk_take(undoType, &undoNodes->nodes[*nodeNum], size, after,
+						 undoLocation, &tooLow))
+	{
+		if (!tooLow)
+			return NULL;
+
+		/*
+		 * Our node's chunk is behind the location.  Some other node's is at
+		 * least as new as the one it came from.
+		 */
+		for (n = 0; n < undoNodes->numNodes; n++)
+		{
+			if (n == *nodeNum)
+				continue;
+			if (undo_chunk_take(undoType, &undoNodes->nodes[n], size, after,
+								undoLocation, &tooLow))
+				break;
+		}
+		if (n >= undoNodes->numNodes)
+			return NULL;
+		*nodeNum = n;
+	}
+
+	/*
+	 * The chunk was reserved when it was taken.  What the caller reserved for
+	 * the record stays for the case it has to come from lastUsedLocation, and
+	 * goes back to the node's credit when released.
+	 */
+	mark_undo_range_dirty(undoType, *undoLocation, size);
+	return GET_UNDO_REC(undoType, *undoLocation);
+}
+
+/*
+ * get_undo_record() for a record the page lock holder writes for a waiter:
+ * from the waiter's node, past the waiter's last record.
+ */
+Pointer
+get_undo_record_for_waiter(UndoLogType undoType, UndoLocation *undoLocation,
+						   Size size, int waiterNode,
+						   UndoLocation waiterLastLocation)
+{
+	if (undo_chunks_enabled(undoType) && waiterNode >= 0)
+	{
+		Pointer		result;
+
+		result = get_undo_record_from_chunks(undoType, undoLocation, size,
+											 waiterLastLocation, &waiterNode);
+		if (result)
+			return result;
+	}
+	return get_undo_record_shared(undoType, undoLocation, size);
 }
 
 void
@@ -478,6 +1116,11 @@ undo_shmem_init(Pointer buf, bool found)
 
 	o_buffers_shmem_init(&undoBuffersDesc, ptr, found);
 	ptr += o_buffers_shmem_needs(&undoBuffersDesc);
+
+	undoNodes = (UndoNodes *) TYPEALIGN(PG_CACHE_LINE_SIZE, ptr);
+	ptr += sizeof(UndoNodes) + PG_CACHE_LINE_SIZE;
+	if (!found)
+		undo_nodes_init(undoNodes);
 	Assert(ptr - buf <= undo_shmem_needs());
 
 	if (!found)
@@ -692,6 +1335,30 @@ update_min_undo_locations(UndoLogType undoType,
 
 		tmp = pg_atomic_read_u64(&oProcData[i].undoRetainLocations[undoType].reservedUndoLocation);
 		minReservedLocation = Min(minReservedLocation, tmp);
+	}
+
+	if (undoType == UndoLogRegular && undoNodes)
+	{
+		UndoLocation chunksLocation = undo_chunks_min_location(undoType,
+															   lastUsedLocation);
+
+		if (UndoLocationIsValid(chunksLocation))
+		{
+			minReservedLocation = Min(minReservedLocation, chunksLocation);
+			minRetainLocation = Min(minRetainLocation, chunksLocation);
+			minTransactionRetainLocation = Min(minTransactionRetainLocation, chunksLocation);
+		}
+	}
+
+	/*
+	 * A record from a chunk sets its transaction's retain location only after
+	 * it is taken, and stops being published in chunkWriteLocation after
+	 * that, so the retain locations are read after the chunks.
+	 */
+	pg_read_barrier();
+	for (i = 0; i < max_procs; i++)
+	{
+		UndoLocation tmp;
 
 		tmp = pg_atomic_read_u64(&oProcData[i].undoRetainLocations[undoType].transactionUndoRetainLocation);
 		minRetainLocation = Min(minRetainLocation, tmp);
@@ -1006,10 +1673,10 @@ get_current_replication_catalog_retain_undo_location(void)
  * Sets reservedUndoLocation to prevent concurrent
  * update_min_undo_locations() from advancing past our position.
  *
- * If transactionUndoRetainLocation is not yet set (first undo record in
- * this transaction for this undoType), we also set it.  In that case the
- * undo stack must be empty — otherwise the retain location and the undo
- * stack are out of sync, which means something wrote to our undo stack
+ * If forRecord and transactionUndoRetainLocation is not yet set (first undo
+ * record in this transaction for this undoType), we also set it.  In that
+ * case the undo stack must be empty — otherwise the retain location and the
+ * undo stack are out of sync, which means something wrote to our undo stack
  * without setting the retain location (a bug).
  *
  * Note: transactionUndoRetainLocation is per-process (not per nesting
@@ -1018,7 +1685,7 @@ get_current_replication_catalog_retain_undo_location(void)
  * during the group insert optimization.
  */
 static void
-set_my_reserved_location(UndoLogType undoType)
+set_my_reserved_location(UndoLogType undoType, bool forRecord)
 {
 	ODBProcData *curProcData = GET_CUR_PROCDATA();
 	UndoLocation lastUsedLocation;
@@ -1033,7 +1700,8 @@ set_my_reserved_location(UndoLogType undoType)
 	 * continue, else if transactionUndoRetainLocation is valid on start - do
 	 * not modify.
 	 */
-	overwriteTransactionRetainUndoLoc = !UndoLocationIsValid(pg_atomic_read_u64(&shared->transactionUndoRetainLocation));
+	overwriteTransactionRetainUndoLoc = forRecord &&
+		!UndoLocationIsValid(pg_atomic_read_u64(&shared->transactionUndoRetainLocation));
 
 	while (true)
 	{
@@ -1069,7 +1737,7 @@ set_my_reserved_location(UndoLogType undoType)
 
 		break;
 	}
-	if (!UndoLocationIsValid(curRetainUndoLocations[undoType]))
+	if (forRecord && !UndoLocationIsValid(curRetainUndoLocations[undoType]))
 		curRetainUndoLocations[undoType] = lastUsedLocation;
 }
 
@@ -1612,6 +2280,12 @@ free_retained_undo_location(UndoLogType undoType)
 	Assert(pg_atomic_read_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation) == InvalidUndoLocation);
 	pg_atomic_write_u64(&curProcData->undoRetainLocations[(int) undoType].transactionUndoRetainLocation, InvalidUndoLocation);
 	curRetainUndoLocations[undoType] = InvalidUndoLocation;
+	if (undoType == UndoLogRegular)
+	{
+		undo_chunk_writing_done();
+		undoTxNode = -1;
+		undoTxLastLocation = InvalidUndoLocation;
+	}
 }
 
 static bool
@@ -1624,6 +2298,8 @@ check_reserved_undo_location(UndoLogType undoType, UndoLocation location,
 	*minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
 	while (location > *minProcReservedLocation + o_undo_circular_sizes[(int) undoType])
 	{
+		undo_chunks_close_below(undoType,
+								location - o_undo_circular_sizes[(int) undoType]);
 		if (!waitForUndoLocation)
 			return false;
 
@@ -2100,9 +2776,115 @@ try_evict_undo_opportunistically(UndoLogType undoType)
 						   true);
 }
 
+static Size
+undo_node_credit_refill(UndoLogType undoType)
+{
+	return MAXALIGN_DOWN(Min(UNDO_CREDIT_REFILL, UNDO_NODE_RING_SHARE(undoType)));
+}
+
+static void
+undo_node_refill_done(void)
+{
+	if (undoRefillingNode)
+	{
+		pg_atomic_write_u32(&undoRefillingNode->credit.s.refilling, 0);
+		undoRefillingNode = NULL;
+	}
+}
+
+/*
+ * Add reserved space to the credit of the node.  Credit is taken on one node
+ * and returned on another -- backends move, and the page lock holder takes
+ * over what its waiters reserved -- so a node may collect more than it hands
+ * out while the others keep refilling.  What a node has beyond two refills
+ * goes back to advanceReservedLocation.
+ */
+static void
+undo_node_credit_add(UndoLogType undoType, UndoNode *node, Size size)
+{
+	Size		limit = 2 * undo_node_credit_refill(undoType);
+	uint64		credit = pg_atomic_add_fetch_u64(&node->credit.s.credit, size);
+
+	while (credit > limit)
+	{
+		if (pg_atomic_compare_exchange_u64(&node->credit.s.credit, &credit, limit))
+		{
+			pg_atomic_fetch_sub_u64(&get_undo_meta_by_type(undoType)->advanceReservedLocation,
+									credit - limit);
+			break;
+		}
+	}
+}
+
 bool
 reserve_undo_size_extended(UndoLogType undoType, Size size,
 						   bool waitForUndoLocation)
+{
+	Assert(size <= 2 * O_MAX_UNDO_RECORD_SIZE);
+	Assert(reserved_undo_sizes[(int) undoType] <= 2 * O_MAX_UNDO_RECORD_SIZE);
+
+	if (undo_chunks_enabled(undoType))
+	{
+		UndoNode   *node = &undoNodes->nodes[undo_cpu_node()];
+		Size		refill = undo_node_credit_refill(undoType);
+		Size		need;
+
+		if (reserved_undo_sizes[(int) undoType] >= size)
+			return true;
+		need = size - reserved_undo_sizes[(int) undoType];
+
+		for (;;)
+		{
+			uint64		credit = pg_atomic_read_u64(&node->credit.s.credit);
+			bool		refilled;
+
+			while (credit >= need)
+			{
+				if (pg_atomic_compare_exchange_u64(&node->credit.s.credit,
+												   &credit, credit - need))
+				{
+					reserved_undo_sizes[(int) undoType] += need;
+					return true;
+				}
+			}
+
+			/*
+			 * Refill the node's credit from the shared reservation.  Only one
+			 * backend at a time and by one refill, which keeps the credit
+			 * within the share the ring is sized for.  The others reserve
+			 * from the shared reservation directly in the meantime.
+			 */
+			if (need > refill ||
+				pg_atomic_exchange_u32(&node->credit.s.refilling, 1) != 0)
+				break;
+			undoRefillingNode = node;
+
+			/* What's reserved lands in reserved_undo_sizes until moved */
+			refilled = reserve_undo_size_shared(undoType,
+												reserved_undo_sizes[(int) undoType] + refill,
+												waitForUndoLocation);
+			if (refilled)
+			{
+				/* Not while holding page locks */
+				if (waitForUndoLocation && STOPEVENTS_ENABLED())
+					STOPEVENT(STOPEVENT_UNDO_CREDIT_REFILL, NULL);
+				reserved_undo_sizes[(int) undoType] -= refill;
+				undo_node_credit_add(undoType, node, refill);
+			}
+			undo_node_refill_done();
+			if (!refilled)
+				return false;
+		}
+	}
+	return reserve_undo_size_shared(undoType, size, waitForUndoLocation);
+}
+
+/*
+ * Reserve undo space from the shared advanceReservedLocation.
+ */
+static bool
+reserve_undo_size_shared(UndoLogType undoType, Size size,
+						 bool waitForUndoLocation)
 {
 	UndoLocation location;
 	uint64		minProcReservedLocation;
@@ -2113,8 +2895,6 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 	Assert(!waitForUndoLocation || !have_locked_pages());
 	Assert(undoType != UndoLogNone);
 	Assert(size > 0);
-	Assert(size <= 2 * O_MAX_UNDO_RECORD_SIZE);
-	Assert(reserved_undo_sizes[(int) undoType] <= 2 * O_MAX_UNDO_RECORD_SIZE);
 	Assert(pg_atomic_read_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation) == InvalidUndoLocation);
 
 	if (reserved_undo_sizes[(int) undoType] >= size)
@@ -2135,6 +2915,7 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 		return true;
 	}
 
+	undo_chunks_close_below(undoType, location + size - circularBufferSize);
 	if (undoType != UndoLogSystem || !have_locked_pages())
 		update_min_undo_locations(undoType, false, waitForUndoLocation);
 
@@ -2266,13 +3047,65 @@ fsync_undo_range(UndoLogType undoType,
 Pointer
 get_undo_record(UndoLogType undoType, UndoLocation *undoLocation, Size size)
 {
+	return get_undo_record_after(undoType, undoLocation, size, InvalidUndoLocation);
+}
+
+/*
+ * get_undo_record() for a record that must be past the given location: the
+ * record of the previous version of the row it links to.
+ */
+Pointer
+get_undo_record_after(UndoLogType undoType, UndoLocation *undoLocation,
+					  Size size, UndoLocation after)
+{
+	Pointer		result = NULL;
+
+	if (undo_chunks_enabled(undoType))
+	{
+		int			nodeNum = undo_tx_node(undoType);
+
+		if (!UndoLocationIsValid(after) ||
+			(UndoLocationIsValid(undoTxLastLocation) && undoTxLastLocation > after))
+			after = undoTxLastLocation;
+
+		result = get_undo_record_from_chunks(undoType, undoLocation, size,
+											 after, &nodeNum);
+		if (result)
+		{
+			ODBProcData *curProcData = GET_CUR_PROCDATA();
+			UndoRetainSharedLocations *shared = &curProcData->undoRetainLocations[(int) undoType];
+
+			undoTxNode = nodeNum;
+			if (!UndoLocationIsValid(pg_atomic_read_u64(&shared->transactionUndoRetainLocation)))
+				pg_atomic_write_u64(&shared->transactionUndoRetainLocation, *undoLocation);
+			/* Nothing else keeps the record once we stop publishing it */
+			Assert(*undoLocation >= pg_atomic_read_u64(&shared->transactionUndoRetainLocation));
+			if (!UndoLocationIsValid(curRetainUndoLocations[undoType]))
+				curRetainUndoLocations[undoType] = *undoLocation;
+		}
+	}
+
+	if (!result)
+		result = get_undo_record_shared(undoType, undoLocation, size);
+
+	if (undoType == UndoLogRegular)
+		undo_tx_note_location(undoType, *undoLocation);
+	return result;
+}
+
+/*
+ * Get an undo record from the shared lastUsedLocation.
+ */
+static Pointer
+get_undo_record_shared(UndoLogType undoType, UndoLocation *undoLocation, Size size)
+{
 	UndoMeta   *meta = get_undo_meta_by_type(undoType);
 	Size		circularBufferSize = o_undo_circular_sizes[(int) undoType];
 
 	Assert(size == MAXALIGN(size) && size <= O_MAX_UNDO_RECORD_SIZE);
 	Assert(undoType != UndoLogNone);
 
-	set_my_reserved_location(undoType);
+	set_my_reserved_location(undoType, true);
 
 	while (true)
 	{
@@ -2333,9 +3166,18 @@ release_undo_size(UndoLogType undoType)
 	Assert(undoType != UndoLogNone);
 	Assert(pg_atomic_read_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation) == InvalidUndoLocation);
 
+	/* An error might have interrupted a refill */
+	if (undoType == UndoLogRegular)
+		undo_node_refill_done();
+
 	if (reserved_undo_sizes[(int) undoType] != 0)
 	{
-		pg_atomic_fetch_sub_u64(&meta->advanceReservedLocation, reserved_undo_sizes[(int) undoType]);
+		if (undo_chunks_enabled(undoType))
+			undo_node_credit_add(undoType,
+								 &undoNodes->nodes[undo_cpu_node()],
+								 reserved_undo_sizes[(int) undoType]);
+		else
+			pg_atomic_fetch_sub_u64(&meta->advanceReservedLocation, reserved_undo_sizes[(int) undoType]);
 		reserved_undo_sizes[(int) undoType] = 0;
 	}
 }
@@ -2352,6 +3194,9 @@ void
 release_reserved_undo_location(UndoLogType undoType)
 {
 	ODBProcData *curProcData = GET_CUR_PROCDATA();
+
+	if (undoType == UndoLogRegular)
+		undo_chunk_writing_done();
 
 	pg_atomic_write_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation,
 						InvalidUndoLocation);
@@ -3599,6 +4444,7 @@ undo_write_internal(UndoLogType undoType, UndoLocation location,
 	}
 
 	/* Wait for in-progress write if needed */
+	undo_chunks_close_below(undoType, memoryUndoLocation);
 	while (!wait_for_undo_written(meta, memoryUndoLocation))
 	{
 		/*

@@ -65,3 +65,4 @@ unique_insert_done
 unique_page_unlocked
 evict_before_invalidation
 index_build_flush_root_split
+undo_credit_refill
