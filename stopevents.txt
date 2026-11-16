@@ -63,3 +63,4 @@ seq_scan_dsm_create_fail
 define_index_before_update
 unique_insert_done
 unique_page_unlocked
+undo_credit_refill
