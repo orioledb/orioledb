@@ -36,9 +36,9 @@ typedef struct
 	int			buffer_offset;
 	bool		has_material_changes;
 	bool		contains_xid;
-	bool		contains_switch_xid;
 	ORelOids	oids;
 	OIndexType	ix_type;
+	Size		xact_bytes;		/* written for the current transaction */
 	char		buffer[LOCAL_WAL_BUFFER_SIZE];
 } LocalWal;
 
@@ -115,6 +115,9 @@ add_modify_wal_record_extended(uint8 rec_type, BTreeDescr *desc,
 		   rec_type == WAL_REC_DELETE || rec_type == WAL_REC_REINSERT ||
 		   rec_type == WAL_REC_UPDATE_PARTIAL);
 	Assert(!O_TUPLE_IS_NULL(tuple));
+
+	/* May add a switch record, so before the space check below */
+	assign_heap_xid_if_large(local_wal.xact_bytes + local_wal.buffer_offset);
 
 	write_two_tuples = (rec_type == WAL_REC_REINSERT || (rec_type == WAL_REC_UPDATE && relreplident == REPLICA_IDENTITY_FULL));
 
@@ -330,6 +333,8 @@ wal_commit(OXid oxid, TransactionId logicalXid, bool isAutonomous)
 		local_wal.buffer_offset = 0;
 		local_wal.ix_type = oIndexInvalid;
 		ORelOidsSetInvalid(local_wal.oids);
+		if (!isAutonomous)
+			local_wal.xact_bytes = 0;
 		return InvalidXLogRecPtr;
 	}
 
@@ -343,6 +348,14 @@ wal_commit(OXid oxid, TransactionId logicalXid, bool isAutonomous)
 	add_finish_wal_record(WAL_REC_COMMIT, pg_atomic_read_u64(&xid_meta->runXmin));
 	walPos = flush_local_wal(true, !isAutonomous);
 	local_wal.has_material_changes = false;
+
+	/*
+	 * flush_local_wal() charges the containers it writes to xact_bytes, so
+	 * reset afterwards or the next transaction starts out with this one's
+	 * last containers and crosses the threshold early.
+	 */
+	if (!isAutonomous)
+		local_wal.xact_bytes = 0;
 
 	return walPos;
 }
@@ -365,6 +378,8 @@ wal_joint_commit(OXid oxid, TransactionId logicalXid, TransactionId xid,
 								subTransaction);
 	walPos = flush_local_wal(!subTransaction, false);
 	local_wal.has_material_changes = false;
+	if (!subTransaction)
+		local_wal.xact_bytes = 0;
 
 	/*
 	 * Don't need to flush local WAL, because we only commit if builtin
@@ -391,6 +406,8 @@ wal_rollback(OXid oxid, TransactionId logicalXid, bool isAutonomous)
 		local_wal.buffer_offset = 0;
 		local_wal.ix_type = oIndexInvalid;
 		ORelOidsSetInvalid(local_wal.oids);
+		if (!isAutonomous)
+			local_wal.xact_bytes = 0;
 		return;
 	}
 
@@ -411,6 +428,10 @@ wal_rollback(OXid oxid, TransactionId logicalXid, bool isAutonomous)
 						  pg_atomic_read_u64(&xid_meta->runXmin));
 	wait_pos = flush_local_wal(false, !isAutonomous);
 	local_wal.has_material_changes = false;
+
+	/* Reset after the flush, see wal_commit() */
+	if (!isAutonomous)
+		local_wal.xact_bytes = 0;
 
 	elog(DEBUG4, "ROLLBACK oxid " UINT64_FORMAT " logicalXid %u",
 		 oxid, logicalXid);
@@ -492,8 +513,6 @@ add_finish_wal_record(uint8 rec_type, OXid xmin)
 	memcpy(rec->csn, &csn, sizeof(csn));
 
 	local_wal.buffer_offset += sizeof(*rec);
-
-	local_wal.contains_switch_xid = false;
 }
 
 static void
@@ -518,8 +537,31 @@ add_joint_commit_wal_record(TransactionId xid, OXid xmin, bool subTransaction)
 	memcpy(rec->csn, &csn, sizeof(csn));
 	rec->subTransaction = subTransaction ? 1 : 0;
 	local_wal.buffer_offset += sizeof(*rec);
+}
 
-	local_wal.contains_switch_xid = false;
+/*
+ * Let a checkpoint record what recovery would have learned from the record
+ * we are about to write, had it started before it.
+ */
+static void
+publish_xid_binding(OXid oxid, TransactionId logicalXid, TransactionId heapXid)
+{
+	ODBProcData *procData = GET_CUR_PROCDATA();
+	XidVXidMapElement *vxidElem;
+
+	/* An invalid oxid would match an unused slot */
+	if (!OXidIsValid(oxid))
+		return;
+
+	vxidElem = &procData->vxids[procData->autonomousNestingLevel];
+	if (vxidElem->oxid == oxid)
+	{
+		if (!TransactionIdIsValid(vxidElem->heapXid))
+			vxidElem->heapXid = heapXid;
+		if (!TransactionIdIsValid(vxidElem->logicalXid))
+			vxidElem->logicalXid = logicalXid;
+		pg_write_barrier();
+	}
 }
 
 /*
@@ -530,8 +572,6 @@ add_xid_wal_record(OXid oxid, TransactionId logicalXid)
 {
 	WALRecXid  *rec;
 	TransactionId heapXid;
-	ODBProcData *procData = GET_CUR_PROCDATA();
-	XidVXidMapElement *vxidElem;
 
 	Assert(!local_wal.contains_xid);
 	local_wal.contains_xid = true;
@@ -541,19 +581,7 @@ add_xid_wal_record(OXid oxid, TransactionId logicalXid)
 
 	heapXid = GetTopTransactionIdIfAny();
 
-	/*
-	 * Let a checkpoint record what recovery would have learned from this
-	 * record, had it started before it.
-	 */
-	vxidElem = &procData->vxids[procData->autonomousNestingLevel];
-	if (vxidElem->oxid == oxid)
-	{
-		if (!TransactionIdIsValid(vxidElem->heapXid))
-			vxidElem->heapXid = heapXid;
-		if (!TransactionIdIsValid(vxidElem->logicalXid))
-			vxidElem->logicalXid = logicalXid;
-		pg_write_barrier();
-	}
+	publish_xid_binding(oxid, logicalXid, heapXid);
 
 	rec = (WALRecXid *) (&local_wal.buffer[local_wal.buffer_offset]);
 	rec->recType = WAL_REC_XID;
@@ -758,17 +786,37 @@ add_switch_logical_xid_wal_record(TransactionId heapXid, TransactionId logicalXi
 {
 	WALRecSwitchLogicalXid *rec;
 
-	if (local_wal.contains_switch_xid)
-		return;
-
-	local_wal.contains_switch_xid = true;
-
 	Assert(!is_recovery_process());
 	Assert(TransactionIdIsValid(heapXid));
 	Assert(heapXid == GetTopTransactionIdIfAny());
 	Assert(TransactionIdIsValid(logicalXid));
 	flush_local_wal_if_needed(sizeof(*rec));
-	Assert(local_wal.buffer_offset + sizeof(*rec) <= LOCAL_WAL_BUFFER_SIZE);
+	Assert(local_wal.buffer_offset + sizeof(*rec) + XID_RESERVED_LENGTH <= LOCAL_WAL_BUFFER_SIZE);
+
+	/*
+	 * The flush above may have emptied the buffer.  Name the transaction
+	 * before the switch record, or recovery reads the heap xid of a container
+	 * that belongs to whoever wrote the previous one.
+	 *
+	 * acquire_logical_xid_wrapper() writes the switch while it is installing
+	 * the logical xid, so the context still has none; the xid record then
+	 * names the one the switch links, which is about to become current.
+	 */
+	if (!local_wal.contains_xid)
+	{
+		TransactionId curLogicalXid = get_current_logical_xid();
+
+		add_xid_wal_record(get_current_oxid_if_any(),
+						   TransactionIdIsValid(curLogicalXid) ? curLogicalXid : logicalXid);
+	}
+
+	/*
+	 * The heap xid is younger than the xid record of this container, which
+	 * therefore carries an invalid one.  A checkpoint that samples the
+	 * binding now still learns it, even though this record is never replayed
+	 * after a crash behind it.
+	 */
+	publish_xid_binding(get_current_oxid_if_any(), logicalXid, heapXid);
 
 	rec = (WALRecSwitchLogicalXid *) (&local_wal.buffer[local_wal.buffer_offset]);
 
@@ -893,7 +941,6 @@ reset_local_wal_buffer(void)
 {
 	local_wal.buffer_offset = 0;
 	local_wal.contains_xid = false;
-	local_wal.contains_switch_xid = false;
 	local_wal.ix_type = oIndexInvalid;
 	ORelOidsSetInvalid(local_wal.oids);
 }
@@ -1023,6 +1070,8 @@ log_logical_wal_container_with_payload(Pointer ptr, int length,
 		XLogRegisterData(payload1, payload1_length);
 	if (payload2 != NULL && payload2_length > 0)
 		XLogRegisterData(payload2, payload2_length);
+
+	local_wal.xact_bytes += length + payload1_length + payload2_length;
 
 	return XLogInsert(ORIOLEDB_RMGR_ID, ORIOLEDB_XLOG_CONTAINER);
 }

@@ -5130,6 +5130,26 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 			break;
 
 		case WAL_REC_SWITCH_LOGICAL_XID:
+
+			/*
+			 * The reader took the heap xid from the switch record.  The xid
+			 * record of the container may be older than the heap xid, and
+			 * after a crash right behind this container the switch is the
+			 * only record that names it.
+			 *
+			 * Containers of all backends interleave, and the state outlives
+			 * the container that set it, so take the heap xid only while the
+			 * container names this very transaction.  Older WAL has switch
+			 * records that open a container; there the xid record that
+			 * follows carries the heap xid anyway.
+			 */
+			if (cur_recovery_xid_state != NULL &&
+				OXidIsValid(rec->oxid) &&
+				cur_recovery_xid_state->oxid == rec->oxid &&
+				!TransactionIdIsValid(cur_recovery_xid_state->xid))
+				cur_recovery_xid_state->xid = rec->heapXid;
+			break;
+
 		case WAL_REC_SUBXACT_ABORT:
 			/* Ignore */
 			break;

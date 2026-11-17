@@ -34,9 +34,7 @@
 #include "tuple/toast.h"
 
 static inline bool FilterByOrigin(LogicalDecodingContext *ctx, RepOriginId origin_id);
-static void o_decoding_startup(LogicalDecodingContext *ctx);
-
-static logical_decoding_startup_hook_type prev_decoding_startup_hook = NULL;
+static void mark_synthetic(ReorderBuffer *rb, TransactionId xid);
 
 /*
  * Copy identity attributes from srcSlot to dstSlot.
@@ -690,6 +688,13 @@ typedef struct
 	TupleDescData *o_toast_tupDesc;
 	TupleDescData *heap_toast_tupDesc;
 	bool		has_origin;
+
+	/* The relation record the descriptors above were fetched for */
+	ORelOids	descrOids;
+	OSnapshot	descrSnapshot;
+	uint32		descrVersion;
+	uint32		descrBaseVersion;
+	uint64		descrGeneration;
 } DecodeWalDescCtx;
 
 static WalParseResult
@@ -703,6 +708,109 @@ decode_on_container(WalReaderState *r)
 	}
 
 	return WALPARSE_OK;
+}
+
+/*
+ * Fetch the descriptors of the relation the last relation record named, in
+ * the version it named: the records that follow it are decoded with them.
+ *
+ * Descriptors the decoder holds are not pinned, so any invalidation frees
+ * them.  Whoever uses them refetches them here once o_descrs_generation says
+ * one has arrived meanwhile.
+ */
+static void
+fetch_descrs(DecodeWalDescCtx *ctx)
+{
+	int			sys_tree_num;
+
+	Assert(ORelOidsIsValid(ctx->descrOids));
+
+	ctx->descr = NULL;
+	ctx->indexDescr = NULL;
+	ctx->descrGeneration = o_descrs_generation;
+
+	if (IS_SYS_TREE_OIDS(ctx->descrOids))
+		sys_tree_num = ctx->descrOids.relnode;
+	else
+		sys_tree_num = -1;
+
+	if (sys_tree_num > 0)
+	{
+		/* A system tree has no descriptors to decode with */
+		Assert(sys_tree_get_storage_type(sys_tree_num) == BTreeStoragePersistence);
+	}
+	else if (ctx->ix_type == oIndexInvalid)
+	{
+		elog(DEBUG4,
+			 "WAL_REC_RELATION oIndexInvalid :: FETCH RELATION [ %u %u %u ] version %u",
+			 ctx->descrOids.datoid, ctx->descrOids.reloid, ctx->descrOids.relnode,
+			 ctx->descrVersion);
+
+		ctx->descr = o_fetch_table_descr_extended(ctx->descrOids,
+												  build_fetch_context(&ctx->descrSnapshot, ctx->descrVersion));
+		ctx->indexDescr = ctx->descr ? GET_PRIMARY(ctx->descr) : NULL;
+		if (ctx->descr)
+		{
+			Assert(ctx->indexDescr);
+		}
+	}
+	else if (ctx->ix_type == oIndexToast)
+	{
+		elog(DEBUG4,
+			 "WAL_REC_RELATION [1] oIndexToast :: FETCH INDEX oids [ %u %u %u ] version %u base_version %u",
+			 ctx->descrOids.datoid, ctx->descrOids.reloid, ctx->descrOids.relnode,
+			 ctx->descrVersion, ctx->descrBaseVersion);
+
+		ctx->indexDescr = o_fetch_index_descr_extended(ctx->descrOids, ctx->ix_type, false,
+													   build_fetch_context(&ctx->descrSnapshot, ctx->descrVersion),
+													   build_fetch_context(&ctx->descrSnapshot, ctx->descrBaseVersion));
+		if (ctx->indexDescr)
+		{
+			elog(DEBUG4,
+				 "WAL_REC_RELATION [2] oIndexToast :: FETCH RELATION [ %u %u %u ] version %u",
+				 ctx->indexDescr->tableOids.datoid,
+				 ctx->indexDescr->tableOids.reloid,
+				 ctx->indexDescr->tableOids.relnode,
+				 ctx->descrBaseVersion);
+
+			ctx->descr = o_fetch_table_descr_extended(ctx->indexDescr->tableOids,
+													  build_fetch_context(&ctx->descrSnapshot, ctx->descrBaseVersion));
+			Assert(ctx->descr);
+
+			ctx->o_toast_tupDesc = ctx->descr->toast->leafTupdesc;
+		}
+
+		/* Init heap tupledesc for toast table */
+		if (ctx->heap_toast_tupDesc)
+			FreeTupleDesc(ctx->heap_toast_tupDesc);
+		ctx->heap_toast_tupDesc = CreateTemplateTupleDesc(3);
+		o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 1, "chunk_id", OIDOID);
+		o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 2, "chunk_seq", INT4OID);
+		o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 3, "chunk_data", BYTEAOID);
+		/* Ensure that the toast table doesn't itself get toasted */
+		TupleDescAttr(ctx->heap_toast_tupDesc, 0)->attstorage = TYPSTORAGE_PLAIN;
+		TupleDescAttr(ctx->heap_toast_tupDesc, 1)->attstorage = TYPSTORAGE_PLAIN;
+		TupleDescAttr(ctx->heap_toast_tupDesc, 2)->attstorage = TYPSTORAGE_PLAIN;
+		/* Toast field should not be compressed */
+		TupleDescAttr(ctx->heap_toast_tupDesc, 0)->attcompression = InvalidCompressionMethod;
+		TupleDescAttr(ctx->heap_toast_tupDesc, 1)->attcompression = InvalidCompressionMethod;
+		TupleDescAttr(ctx->heap_toast_tupDesc, 2)->attcompression = InvalidCompressionMethod;
+
+#if PG_VERSION_NUM >= 180000
+		populate_compact_attribute(ctx->heap_toast_tupDesc, 0);
+		populate_compact_attribute(ctx->heap_toast_tupDesc, 1);
+		populate_compact_attribute(ctx->heap_toast_tupDesc, 2);
+#endif
+	}
+	else
+	{
+		Assert(ctx->ix_type == oIndexBridge);
+	}
+
+	if (ctx->descr && ctx->descr->toast)
+		elog(DEBUG4, "reloid: %d natts: %u toast natts: %u",
+			 ctx->descrOids.reloid, ctx->descr->tupdesc->natts,
+			 ctx->descr->toast->leafTupdesc->natts);
 }
 
 static WalParseResult
@@ -759,6 +867,7 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				Assert(TransactionIdIsValid(logicalXid));
 
 				ReorderBufferAssignChild(ctx->decodeCtx->reorder, heapXid, logicalXid, xlogPtr);
+				mark_synthetic(ctx->decodeCtx->reorder, logicalXid);
 
 				parentTxn = get_reorder_buffer_txn(ctx->decodeCtx->reorder, heapXid);
 				if (parentTxn)
@@ -1006,7 +1115,6 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 
 		case WAL_REC_RELATION:
 			{
-				int			sys_tree_num = -1;
 				XLogRecPtr	xlogPtr = ctx->xlogRecPtr + rec->offset;
 
 				if (r->container.version >= 17)
@@ -1015,6 +1123,7 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				ctx->ix_type = rec->u.relation.treeType;
 				rec->relreplident = REPLICA_IDENTITY_DEFAULT;
 				ctx->descr = NULL;
+				ORelOidsSetInvalid(ctx->descrOids);
 
 				elog(DEBUG4,
 					 "oxid " UINT64_FORMAT " logicalXid %u heapXid %u WAL_REC_RELATION latest_oids [ %u %u %u ] latest_version %u ix_type %d",
@@ -1043,87 +1152,12 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 					break;
 				}
 
-				if (IS_SYS_TREE_OIDS(rec->oids))
-					sys_tree_num = rec->oids.relnode;
-				else
-					sys_tree_num = -1;
+				ctx->descrOids = rec->oids;
+				ctx->descrSnapshot = rec->u.relation.snapshot;
+				ctx->descrVersion = rec->u.relation.version;
+				ctx->descrBaseVersion = rec->u.relation.base_version;
 
-				if (sys_tree_num > 0)
-				{
-					ctx->descr = NULL;
-					/* indexDescr = NULL; */
-					Assert(sys_tree_get_storage_type(sys_tree_num) == BTreeStoragePersistence);
-				}
-				else if (ctx->ix_type == oIndexInvalid)
-				{
-					elog(DEBUG4,
-						 "WAL_REC_RELATION oIndexInvalid :: FETCH RELATION [ %u %u %u ] version %u",
-						 rec->oids.datoid, rec->oids.reloid, rec->oids.relnode,
-						 rec->u.relation.version);
-
-					ctx->descr = o_fetch_table_descr_extended(rec->oids,
-															  build_fetch_context(&rec->u.relation.snapshot, rec->u.relation.version));
-					ctx->indexDescr = ctx->descr ? GET_PRIMARY(ctx->descr) : NULL;
-					if (ctx->descr)
-					{
-						Assert(ctx->indexDescr);
-					}
-				}
-				else if (ctx->ix_type == oIndexToast)
-				{
-					elog(DEBUG4,
-						 "WAL_REC_RELATION [1] oIndexToast :: FETCH INDEX oids [ %u %u %u ] version %u base_version %u",
-						 rec->oids.datoid, rec->oids.reloid, rec->oids.relnode,
-						 rec->u.relation.version, rec->u.relation.base_version);
-
-					ctx->indexDescr = o_fetch_index_descr_extended(rec->oids, ctx->ix_type, false,
-																   build_fetch_context(&rec->u.relation.snapshot, rec->u.relation.version),
-																   build_fetch_context(&rec->u.relation.snapshot, rec->u.relation.base_version));
-					if (ctx->indexDescr)
-					{
-						elog(DEBUG4,
-							 "WAL_REC_RELATION [2] oIndexToast :: FETCH RELATION [ %u %u %u ] version %u",
-							 ctx->indexDescr->tableOids.datoid,
-							 ctx->indexDescr->tableOids.reloid,
-							 ctx->indexDescr->tableOids.relnode,
-							 rec->u.relation.base_version);
-
-						ctx->descr = o_fetch_table_descr_extended(ctx->indexDescr->tableOids,
-																  build_fetch_context(&rec->u.relation.snapshot, rec->u.relation.base_version));
-						Assert(ctx->descr);
-
-						ctx->o_toast_tupDesc = ctx->descr->toast->leafTupdesc;
-					}
-
-					/* Init heap tupledesc for toast table */
-					ctx->heap_toast_tupDesc = CreateTemplateTupleDesc(3);
-					o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 1, "chunk_id", OIDOID);
-					o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 2, "chunk_seq", INT4OID);
-					o_tables_tupdesc_init_builtin(ctx->heap_toast_tupDesc, (AttrNumber) 3, "chunk_data", BYTEAOID);
-					/* Ensure that the toast table doesn't itself get toasted */
-					TupleDescAttr(ctx->heap_toast_tupDesc, 0)->attstorage = TYPSTORAGE_PLAIN;
-					TupleDescAttr(ctx->heap_toast_tupDesc, 1)->attstorage = TYPSTORAGE_PLAIN;
-					TupleDescAttr(ctx->heap_toast_tupDesc, 2)->attstorage = TYPSTORAGE_PLAIN;
-					/* Toast field should not be compressed */
-					TupleDescAttr(ctx->heap_toast_tupDesc, 0)->attcompression = InvalidCompressionMethod;
-					TupleDescAttr(ctx->heap_toast_tupDesc, 1)->attcompression = InvalidCompressionMethod;
-					TupleDescAttr(ctx->heap_toast_tupDesc, 2)->attcompression = InvalidCompressionMethod;
-
-#if PG_VERSION_NUM >= 180000
-					populate_compact_attribute(ctx->heap_toast_tupDesc, 0);
-					populate_compact_attribute(ctx->heap_toast_tupDesc, 1);
-					populate_compact_attribute(ctx->heap_toast_tupDesc, 2);
-#endif
-				}
-				else
-				{
-					Assert(ctx->ix_type == oIndexBridge);
-				}
-
-				if (ctx->descr && ctx->descr->toast)
-					elog(DEBUG4, "reloid: %d natts: %u toast natts: %u",
-						 rec->oids.reloid, ctx->descr->tupdesc->natts,
-						 ctx->descr->toast->leafTupdesc->natts);
+				fetch_descrs(ctx);
 
 				break;
 			}
@@ -1152,6 +1186,15 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				if (!ctx->decodeCtx->fast_forward)
 				{
 					ReorderBufferAssignChild(ctx->decodeCtx->reorder, rec->u.savepoint.parentLogicalXid, rec->logicalXid, ctx->decodeBuf->origptr);
+					mark_synthetic(ctx->decodeCtx->reorder, rec->logicalXid);
+
+					/*
+					 * The parent is a heap xid when the transaction had one,
+					 * see get_savepoint_parent_xid().  The reader knows it
+					 * from the xid or switch record of the container.
+					 */
+					if (rec->u.savepoint.parentLogicalXid != rec->heapXid)
+						mark_synthetic(ctx->decodeCtx->reorder, rec->u.savepoint.parentLogicalXid);
 
 					parentTxn = get_reorder_buffer_txn(ctx->decodeCtx->reorder, rec->u.savepoint.parentLogicalXid);
 					if (parentTxn)
@@ -1313,7 +1356,7 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				(void) set_snapshot(ctx->decodeCtx, rec->logicalXid, xlogPtr);
 
 				txn = get_reorder_buffer_txn(ctx->decodeCtx->reorder, rec->logicalXid);
-				txn->txn_flags |= RBTXN_DISTR_SKIP_CLEANUP;
+				txn->txn_flags |= RBTXN_DISTR_SKIP_CLEANUP | RBTXN_DISTR_SYNTHETIC;
 
 				/* Skip actual record processing in fast_forward mode */
 				if (ctx->decodeCtx->fast_forward)
@@ -1322,6 +1365,17 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				if ((ctx->ix_type == oIndexInvalid || ctx->ix_type == oIndexToast) &&
 					rec->oids.datoid == ctx->decodeCtx->slot->data.database)
 				{
+					/*
+					 * Queueing the previous change may have streamed the
+					 * transaction, which starts a transaction of its own and
+					 * so accepts invalidation messages.  Any of them frees
+					 * the descriptors of the relation record, so fetch them
+					 * again before use.
+					 */
+					if (ORelOidsIsValid(ctx->descrOids) &&
+						ctx->descrGeneration != o_descrs_generation)
+						fetch_descrs(ctx);
+
 					if (!ctx->descr || !ctx->indexDescr)
 					{
 						/*
@@ -1414,7 +1468,9 @@ orioledb_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 		.o_toast_tupDesc = NULL,
 		.heap_toast_tupDesc = NULL,
 
-		.has_origin = false
+		.has_origin = false,
+
+		.descrOids = {InvalidOid, InvalidOid, InvalidOid, InvalidOid}
 	};
 
 	WalReaderState r = {
@@ -1449,28 +1505,18 @@ FilterByOrigin(LogicalDecodingContext *ctx, RepOriginId origin_id)
 }
 
 /*
- * Install the hook that disables streaming of in-progress transactions.
- * Done at load time, so it covers every decoding context.
- */
-void
-o_install_decoding_startup_hook(void)
-{
-	prev_decoding_startup_hook = logical_decoding_startup_hook;
-	logical_decoding_startup_hook = o_decoding_startup;
-}
-
-/*
- * OrioleDB can't stream in-progress transactions: logical xids are allocated
- * from a circular buffer.  The output plugin may enable streaming in its
- * startup callback, so turn it off before any WAL record is decoded.
+ * Tell the reorder buffer that xid is a logical xid: it must not look it up
+ * in the clog, and must not stream the transaction until it has a heap
+ * parent, see link_heap_xid().
  */
 static void
-o_decoding_startup(LogicalDecodingContext *ctx)
+mark_synthetic(ReorderBuffer *rb, TransactionId xid)
 {
-	if (prev_decoding_startup_hook)
-	{
-		prev_decoding_startup_hook(ctx);
-	}
+	ReorderBufferTXN *txn = get_reorder_buffer_txn(rb, xid);
 
-	ctx->streaming = false;
+	/* The reorder buffer creates the transaction with its first change */
+	if (txn)
+	{
+		txn->txn_flags |= RBTXN_DISTR_SYNTHETIC;
+	}
 }
