@@ -39,6 +39,9 @@ HEAP_PAIRS = [(Kind.SM, Kind.H), (Kind.H, Kind.SM), (Kind.SM, Kind.M),
 
 
 def pgcode(e):
+	# testgres wraps the driver's error, which carries the code
+	if e.__cause__ is not None:
+		e = e.__cause__
 	return getattr(e, 'pgcode', None)
 
 
