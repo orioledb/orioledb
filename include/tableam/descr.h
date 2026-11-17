@@ -425,6 +425,8 @@ extern void o_invalidate_comparator_callback(UndoLogType undoType, UndoLocation 
 extern void reset_saving_inval_messages(void);
 extern void reset_filling_descrs(void);
 
+extern uint64 o_descrs_generation;
+
 extern void ResourceOwnerRememberOTableDescr(ResourceOwner owner, OTableDescr *descr);
 extern void ResourceOwnerForgetOTableDescr(ResourceOwner owner, OTableDescr *descr);
 extern void ResourceOwnerRememberOIndexDescr(ResourceOwner owner, OIndexDescr *descr);

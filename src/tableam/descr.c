@@ -114,6 +114,13 @@ static bool saving_inval_messages = false;
 static List *saved_descr_invals = NIL;
 
 /*
+ * Bumped by every invalidation.  A caller that keeps a descriptor pointer
+ * across a point where invalidation messages can arrive compares it to find
+ * out that its descriptor may be gone, see orioledb_decode().
+ */
+uint64		o_descrs_generation = 0;
+
+/*
  * Descriptors currently being (re)filled by get_index_descr() /
  * get_table_descr().  o_invalidate_descrs_internal() skips them so a reentrant
  * invalidation never frees a half-built entry; reset_filling_descrs() clears
@@ -1411,6 +1418,8 @@ o_invalidate_descrs_internal(Oid datoid, Oid reloid, Oid relfilenode)
 	OIndexDescr *indexDescr;
 
 	Assert(!have_locked_pages());
+
+	o_descrs_generation++;
 
 	if (!OidIsValid(datoid) || !OidIsValid(reloid) || !OidIsValid(relfilenode))
 	{
