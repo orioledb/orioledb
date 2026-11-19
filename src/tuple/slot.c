@@ -1003,6 +1003,72 @@ tts_orioledb_store_tuple_internal(TupleTableSlot *slot, OTuple tuple,
 		slot->tts_flags |= TTS_FLAG_SHOULDFREE;
 }
 
+/*
+ * Store the attributes of a secondary index leaf tuple in the slot, without
+ * keeping the tuple: it may be in a page image that is overwritten by the
+ * next fetch.  By-reference values point into the tuple, so they are valid
+ * only as long as it is.
+ *
+ * The slot's attributes must match the leaf tuple's, all fixed-length: no
+ * ctid to skip and no TOAST pointers.
+ */
+void
+tts_orioledb_store_index_values(TupleTableSlot *slot, OTuple tuple,
+								OTableDescr *descr, CommitSeqNo csn, int ixnum)
+{
+	OTableSlot *oslot = (OTableSlot *) slot;
+	OIndexDescr *idx = descr->indices[ixnum];
+	TupleDesc	leafTupdesc = idx->leafTupdesc;
+	int			natts = leafTupdesc->natts;
+	Datum	   *values = slot->tts_values;
+	bool	   *isnull = slot->tts_isnull;
+	int			attnum;
+
+	Assert(slot->tts_ops == &TTSOpsOrioleDB);
+	Assert(ixnum != PrimaryIndexNumber && ixnum != BridgeIndexNumber);
+	Assert(slot->tts_tupleDescriptor->natts == natts);
+
+	/* Clear only if the previous row left something to release */
+	if (TTS_SHOULDFREE(slot) || oslot->to_toast || oslot->rowid ||
+		!O_TUPLE_IS_NULL(oslot->tuple))
+		tts_orioledb_clear(slot);
+
+	if (tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT)
+	{
+		/* See the fast path in tts_orioledb_getsomeattrs() */
+		uint32		off = 0;
+
+		for (attnum = 0; attnum < natts; attnum++)
+		{
+			OTupleAttrCompact *att = OTupleDescAttrFast(leafTupdesc, attnum);
+
+			off = o_att_align_nominal(att, off);
+			values[attnum] = fetchatt(att, tuple.data + off);
+			isnull[attnum] = false;
+			off += att->attlen;
+		}
+	}
+	else
+	{
+		OTupleReaderState state;
+
+		o_tuple_init_reader(&state, tuple, leafTupdesc, &idx->leafSpec);
+		/* A leaf tuple of an index always carries all of its attributes */
+		Assert(state.natts == natts);
+		for (attnum = 0; attnum < natts; attnum++)
+			values[attnum] = o_tuple_read_next_field(&state, &isnull[attnum]);
+	}
+
+	slot->tts_flags &= ~TTS_FLAG_EMPTY;
+	slot->tts_nvalid = natts;
+	oslot->descr = descr;
+	oslot->csn = csn;
+	oslot->ixnum = ixnum;
+	oslot->leafTuple = true;
+	oslot->version = o_tuple_get_version(tuple);
+	slot->tts_tableOid = descr->oids.reloid;
+}
+
 void
 tts_orioledb_store_tuple(TupleTableSlot *slot, OTuple tuple,
 						 OTableDescr *descr, CommitSeqNo csn,

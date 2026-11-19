@@ -1471,6 +1471,74 @@ o_exec_parallel_idx_scan(OScanState *ostate, ScanState *ss)
 	}
 }
 
+/*
+ * Can the scan use o_btree_iterator_fetch_batch()?  Only a forward index-only
+ * scan of a secondary index can, with no array or skip keys and nothing for
+ * is_tuple_valid() to check.  The leaf attributes must also be fixed-length
+ * and match the slot's, for tts_orioledb_store_index_values().
+ */
+static bool
+o_scan_can_batch(OTableDescr *descr, OScanState *ostate, TupleTableSlot *slot)
+{
+	BTScanOpaque so = (BTScanOpaque) ostate->scandesc.opaque;
+	OIndexDescr *id;
+	int			i;
+
+	if (!ostate->onlyCurIx || ostate->ixNum == PrimaryIndexNumber ||
+		ostate->iterator == NULL || ostate->exact ||
+		ostate->curKeyRange.empty || !ostate->curKeyRangeIsLoaded ||
+		ostate->scanDir != ForwardScanDirection)
+		return false;
+#if PG_VERSION_NUM >= 180000
+	if (ostate->skipScanProbePending)
+		return false;
+#endif
+	if (tuple_valid_check_needed(&ostate->curKeyRange, so,
+								 ostate->numPrefixExactKeys))
+		return false;
+
+	id = descr->indices[ostate->ixNum];
+	if (id->desc.type == oIndexExclusion || id->bridging ||
+		GET_PRIMARY(descr)->primaryIsCtid || GET_PRIMARY(descr)->bridging ||
+		slot->tts_tupleDescriptor->natts != id->leafTupdesc->natts)
+		return false;
+
+	for (i = 0; i < id->leafTupdesc->natts; i++)
+		if (TupleDescAttr(id->leafTupdesc, i)->attlen <= 0)
+			return false;
+
+	return true;
+}
+
+/* Store the next row of the batch in the scan slot, if any */
+static bool
+o_exec_fetch_batch(OTableDescr *descr, OScanState *ostate, ScanState *ss)
+{
+	if (ostate->batch.count == 0)
+	{
+		bool		found;
+
+		if (!o_scan_can_batch(descr, ostate, ss->ss_ScanTupleSlot))
+			return false;
+
+		/* The iterator may step to another page, see o_index_scan_getnext() */
+		descr->noInvalidation = true;
+		found = o_btree_iterator_fetch_batch(ostate->iterator,
+											 &ostate->curKeyRange.high,
+											 BTreeKeyBound, true,
+											 &ostate->batch);
+		descr->noInvalidation = false;
+		if (!found)
+			return false;
+	}
+
+	tts_orioledb_store_index_values(ss->ss_ScanTupleSlot,
+									o_btree_iterator_batch_tuple(&ostate->batch),
+									descr, ostate->batch.csn, ostate->ixNum);
+	o_btree_iterator_batch_next(&ostate->batch);
+	return true;
+}
+
 /* fetches next tuple for oIterateDirectModify */
 TupleTableSlot *
 o_exec_fetch(OScanState *ostate, ScanState *ss)
@@ -1489,6 +1557,12 @@ o_exec_fetch(OScanState *ostate, ScanState *ss)
 	{
 		BTreeLocationHint hint = {OInvalidInMemoryBlkno, 0};
 		CommitSeqNo tupleCsn;
+
+		if (o_exec_fetch_batch(descr, ostate, ss))
+		{
+			slot = ss->ss_ScanTupleSlot;
+			continue;
+		}
 
 		if (!ostate->curKeyRangeIsLoaded)
 			ostate->curKeyRange.empty = true;

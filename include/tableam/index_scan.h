@@ -19,6 +19,7 @@
 
 #include "access/nbtree.h"
 #include "access/sdir.h"
+#include "btree/iterator.h"
 #include "btree/scan.h"
 
 typedef struct OScanState
@@ -64,6 +65,8 @@ typedef struct OScanState
 #endif
 	OBTreeKeyRange curKeyRange;
 	BTreeIterator *iterator;
+	/* rows from o_btree_iterator_fetch_batch() */
+	BTreeIteratorBatch batch;
 	List	   *indexQuals;
 	/* used only by direct modify functions */
 	CmdType		cmd;
