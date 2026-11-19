@@ -1591,6 +1591,194 @@ o_btree_iterator_fetch(BTreeIterator *it, CommitSeqNo *tupleCsn,
 }
 
 /*
+ * btree_iterator_check_load_next_page() has nothing to do unless the page is
+ * combined with an undo image or has no items left.  Check that first to save
+ * the call for nearly every tuple.
+ */
+static inline bool
+iterator_needs_page_step(BTreeIterator *it)
+{
+	OBTreeFindPageContext *context = &it->context;
+
+	return it->combinedPage ||
+		!BTREE_PAGE_LOCATOR_IS_VALID(context->img,
+									 &context->items[context->index].locator);
+}
+
+/*
+ * Returns true if the snapshot sees the leaf item as it is on the page, so
+ * that o_find_tuple_version() wouldn't need to look into undo: the item is
+ * neither deleted nor lock-only, and its transaction is older than the
+ * snapshot's xmin.
+ */
+static inline bool
+leaf_item_visible_as_is(BTreeLeafTuphdr *tuphdr, OSnapshot *snapshot)
+{
+	OXid		oxid;
+
+	if (tuphdr->deleted != BTreeLeafTupleNonDeleted ||
+		XACT_INFO_IS_LOCK_ONLY(tuphdr->xactInfo))
+		return false;
+
+	oxid = XACT_INFO_GET_OXID(tuphdr->xactInfo);
+	return oxid == BootstrapTransactionId || oxid < snapshot->xmin;
+}
+
+/*
+ * Return the next items of the current leaf chunk in *batch, saving the
+ * caller an o_btree_iterator_fetch() call for each of them.  These are the
+ * items visible as they are on the page (see leaf_item_visible_as_is()) and
+ * within the end bound.  The iterator is moved past them.
+ *
+ * Returns false if there are no such items; the caller then continues with
+ * o_btree_iterator_fetch().  Always returns false for backward scans, scans
+ * merging undo images, and scans with a fetch callback or an xlogptr
+ * snapshot.
+ */
+bool
+o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
+							 BTreeKeyType endKind, bool endIsIncluded,
+							 BTreeIteratorBatch *batch)
+{
+	BTreeDescr *desc = it->context.desc;
+	OBTreeFindPageContext *context = &it->context;
+	BtreeIterationEnd end;
+	BtreeIterationEnd *endPtr = NULL;
+	BTreePageItemLocator *loc;
+	BTreePageItemLocator probe;
+	OffsetNumber stop;
+	bool		partial;
+
+	if (!IT_IS_FORWARD(it) || it->fetchCallback != NULL ||
+		!XLogRecPtrIsInvalid(it->oSnapshot.xlogptr) ||
+		!COMMITSEQNO_IS_NORMAL(it->oSnapshot.csn))
+		return false;
+
+	if (endKey != NULL && endKind != BTreeKeyNone)
+	{
+		end.key = endKey;
+		end.keyKind = endKind;
+		end.isIncluded = endIsIncluded;
+		endPtr = &end;
+	}
+
+	if (iterator_needs_page_step(it) &&
+		!btree_iterator_check_load_next_page(it, endPtr))
+		return false;
+	if (it->combinedPage)
+		return false;
+
+	loc = &context->items[context->index].locator;
+
+	/*
+	 * o_btree_iterator_fetch_internal() fires this for each tuple.  Fire it
+	 * once for the whole batch.
+	 */
+	if (STOPEVENTS_ENABLED() && it->curKeySet)
+		STOPEVENT(STOPEVENT_ITERATOR_NEXT,
+				  (context->partial.isPartial &&
+				   !context->partial.hikeysChunkIsLoaded)
+				  ? NULL
+				  : btree_page_stopevent_params(desc, context->img));
+
+	/*
+	 * Load the chunk of a partial page.  If that fails, let
+	 * o_btree_iterator_fetch() find the position again.
+	 */
+	partial = BTREE_PAGE_FIND_IS(context, FETCH);
+	if (partial &&
+		!partial_load_chunk(&context->partial, context->img,
+							loc->chunkOffset, NULL))
+		return false;
+
+	/* Stop at the first item past the end bound */
+	stop = loc->chunkItemsCount;
+	if (endPtr != NULL && iterator_end_may_be_on_page(it, endPtr))
+	{
+		OTuple		tuple;
+
+		probe = *loc;
+		for (; probe.itemOffset < stop; probe.itemOffset++)
+		{
+			BTREE_PAGE_READ_LEAF_TUPLE(tuple, context->img, &probe);
+			if (o_btree_cmp(desc, &tuple, BTreeKeyLeafTuple, endKey,
+							endKind) >= (endIsIncluded ? 1 : 0))
+				break;
+		}
+		stop = probe.itemOffset;
+	}
+
+	/* Stop at the first item that needs o_find_tuple_version() */
+	probe = *loc;
+	for (; probe.itemOffset < stop; probe.itemOffset++)
+	{
+		if (!leaf_item_visible_as_is((BTreeLeafTuphdr *)
+									 BTREE_PAGE_LOCATOR_GET_ITEM(context->img,
+																 &probe),
+									 &it->oSnapshot))
+			break;
+	}
+	stop = probe.itemOffset;
+
+	if (stop <= loc->itemOffset)
+		return false;
+
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Check that o_find_tuple_version() returns the same tuples, with the
+	 * snapshot's csn.
+	 */
+	probe = *loc;
+	for (; probe.itemOffset < stop; probe.itemOffset++)
+	{
+		OTuple		tuple,
+					walked;
+		CommitSeqNo walkedCsn = COMMITSEQNO_INPROGRESS;
+		int			len;
+
+		BTREE_PAGE_READ_LEAF_TUPLE(tuple, context->img, &probe);
+		len = o_btree_len(desc, tuple, OTupleLength);
+
+		walked = o_find_tuple_version(desc, context->img, &probe,
+									  &it->oSnapshot, &walkedCsn,
+									  it->tupleCxt, NULL, NULL);
+		Assert(!O_TUPLE_IS_NULL(walked));
+		Assert(walked.formatFlags == tuple.formatFlags);
+		Assert(o_btree_len(desc, walked, OTupleLength) == len);
+		Assert(memcmp(walked.data, tuple.data, len) == 0);
+		Assert(walkedCsn == it->oSnapshot.csn);
+		pfree(walked.data);
+	}
+#endif
+
+	/*
+	 * Moving past the last item of a partial page needs its hikeys.  Load
+	 * them now: if loading failed later, finding the position again would
+	 * overwrite the image the batch points into.
+	 */
+	if (partial && stop == loc->chunkItemsCount &&
+		!partial_load_hikeys_chunk(&context->partial, context->img))
+		return false;
+
+	batch->img = context->img;
+	batch->loc = *loc;
+	batch->count = stop - loc->itemOffset;
+	batch->csn = it->oSnapshot.csn;
+
+	/* Position the iterator as if the last batch item was fetched */
+	loc->itemOffset = stop - 1;
+	it->curKeyLoc = *loc;
+	it->curKeyLazy = true;
+	it->curKeySet = true;
+	it->curKeyReturned = true;
+	it->resumeLocValid = false;
+	IT_NEXT_OFFSET(it, loc);
+
+	return true;
+}
+
+/*
  * Free resources associated with iterator.
  *
  * fromResowner is true when we are called (perhaps indirectly) from the
@@ -1898,14 +2086,7 @@ o_btree_iterator_fetch_internal(BTreeIterator *it, CommitSeqNo *tupleCsn,
 
 	while (true)
 	{
-		/*
-		 * btree_iterator_check_load_next_page() has nothing to do unless the
-		 * page is combined with an undo image or has no items left.  Check
-		 * that here to save the call for nearly every tuple.
-		 */
-		if ((it->combinedPage ||
-			 !BTREE_PAGE_LOCATOR_IS_VALID(context->img,
-										  &context->items[context->index].locator)) &&
+		if (iterator_needs_page_step(it) &&
 			!btree_iterator_check_load_next_page(it, end))
 		{
 			O_TUPLE_SET_NULL(result);
