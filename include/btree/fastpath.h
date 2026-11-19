@@ -52,7 +52,37 @@ typedef struct
 	Datum		values[FASTPATH_FIND_DOWNLINK_MAX_KEYS];
 	uint8		flags[FASTPATH_FIND_DOWNLINK_MAX_KEYS];
 	bool		ascending[FASTPATH_FIND_DOWNLINK_MAX_KEYS];
+
+	/* The array searches order key values the same way as the opclasses */
+	bool		rawOrderExact;
+
+	/*
+	 * fastpath_search_leaf_items() can search leaf chunks.  That needs
+	 * fixed-format leaf tuples, which lie leafStride bytes apart, with the
+	 * key columns first.
+	 */
+	bool		leafSearch;
+	int			leafStride;
+
+	/*
+	 * Per key column: 1 for an exclusive lower bound, -1 for an exclusive
+	 * upper bound, 0 otherwise.  An exclusive bound equal to an item's value
+	 * sorts after (lower) or before (upper) the item, whatever the later
+	 * columns.
+	 */
+	int8		leafExclusive[FASTPATH_FIND_DOWNLINK_MAX_KEYS];
 } FastpathFindDownlinkMeta;
+
+/*
+ * Disable the fast path.  fastpath_search_leaf_items() checks leafSearch
+ * rather than enabled, so clear both.
+ */
+static inline void
+fastpath_find_downlink_disable(FastpathFindDownlinkMeta *meta)
+{
+	meta->enabled = false;
+	meta->leafSearch = false;
+}
 
 typedef enum
 {
@@ -66,6 +96,8 @@ extern void can_fastpath_find_downlink(OBTreeFindPageContext *context,
 									   void *key,
 									   BTreeKeyType keyType,
 									   FastpathFindDownlinkMeta *meta);
+extern bool fastpath_search_leaf_items(FastpathFindDownlinkMeta *meta,
+									   BTreePageItemLocator *loc);
 extern OBTreeFastPathFindResult fastpath_find_chunk(Pointer pagePtr,
 													OInMemoryBlkno blkno,
 													FastpathFindDownlinkMeta *meta,
