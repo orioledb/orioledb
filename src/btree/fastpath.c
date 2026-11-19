@@ -191,6 +191,114 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 
 	meta->enabled = true;
 	meta->length = MAXALIGN(id->nonLeafSpec.len);
+
+	meta->rawOrderExact = true;
+	for (i = 0; i < numKeys; i++)
+	{
+		/* The float searches do not order NaN as the opclass does */
+		if (types[i] == FLOAT4OID || types[i] == FLOAT8OID)
+			meta->rawOrderExact = false;
+	}
+
+	/*
+	 * Leaf tuples can only be fixed-format if all their attributes are
+	 * fixed-length.  The key columns must also come first, at the offsets
+	 * computed above, which is checked below.
+	 */
+	meta->leafSearch = (meta->rawOrderExact && keyType == BTreeKeyBound &&
+						id->leafSpec.natts == id->leafTupdesc->natts &&
+						!id->bridging);
+	if (meta->leafSearch)
+	{
+		OBTreeKeyBound *bound = (OBTreeKeyBound *) key;
+
+		/*
+		 * See o_idx_cmp_range_key_to_value() for how exclusive bounds
+		 * compare.  NULL bounds and exclusion operators compare differently,
+		 * so leave them to btree_page_search_items().
+		 */
+		for (i = 0; meta->leafSearch && i < Min(numKeys, bound->nkeys); i++)
+		{
+			uint8		f = bound->keys[i].flags;
+
+			meta->leafExclusive[i] = 0;
+			if ((f & O_VALUE_BOUND_NULL) || bound->keys[i].exclusion_fn)
+				meta->leafSearch = false;
+			else if (!(f & O_VALUE_BOUND_INCLUSIVE))
+			{
+				if (f & O_VALUE_BOUND_LOWER)
+					meta->leafExclusive[i] = 1;
+				else if (f & O_VALUE_BOUND_UPPER)
+					meta->leafExclusive[i] = -1;
+			}
+		}
+	}
+	for (i = 0; meta->leafSearch && i < numKeys; i++)
+	{
+		if (OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, i + 1) != i + 1 ||
+			TupleDescAttr(id->leafTupdesc, i)->atttypid != types[i])
+			meta->leafSearch = false;
+	}
+	meta->leafStride = BTreeLeafTuphdrSize + MAXALIGN(id->leafSpec.len);
+}
+
+/*
+ * Search a loaded leaf chunk the way fastpath_find_downlink() searches an
+ * internal chunk, and set loc->itemOffset to the first item not below the
+ * bound.  Works only if all the chunk's items are fixed-format, so that they
+ * lie meta->leafStride bytes apart.  Returns false otherwise.
+ *
+ * The chunk must be in the caller's own page image.
+ */
+bool
+fastpath_search_leaf_items(FastpathFindDownlinkMeta *meta,
+						   BTreePageItemLocator *loc)
+{
+	BTreePageChunk *chunk = loc->chunk;
+	int			count = loc->chunkItemsCount;
+	int			first;
+	Pointer		base;
+	int			lower,
+				upper,
+				i;
+
+	if (!meta->leafSearch || count == 0)
+		return false;
+
+	first = MAXALIGN(sizeof(LocationIndex) * count);
+	if (loc->chunkSize != first + meta->leafStride * count)
+		return false;
+	for (i = 0; i < count; i++)
+	{
+		if (ITEM_GET_OFFSET(chunk->items[i]) != first + meta->leafStride * i ||
+			!(ITEM_GET_FLAGS(chunk->items[i]) & O_TUPLE_FLAGS_FIXED_FORMAT))
+			return false;
+	}
+
+	base = (Pointer) chunk + first + BTreeLeafTuphdrSize;
+	lower = 0;
+	upper = count;
+	for (i = 0; lower < upper && i < meta->numKeys; i++)
+	{
+		if (meta->flags[i] == 0)
+		{
+			meta->funcs[i] (base + meta->offsets[i], meta->leafStride,
+							&lower, &upper, meta->values[i],
+							meta->ascending[i]);
+			if (meta->leafExclusive[i] > 0)
+				lower = upper;
+			else if (meta->leafExclusive[i] < 0)
+				upper = lower;
+		}
+		else if (meta->flags[i] & FASTPATH_FIND_DOWNLINK_FLAG_FIRST)
+			upper = lower;
+		else if (meta->flags[i] & FASTPATH_FIND_DOWNLINK_FLAG_LAST)
+			lower = upper;
+	}
+
+	/* Items equal to an inclusive bound are not below it */
+	loc->itemOffset = lower;
+	return true;
 }
 
 static ArraySearchDesc *
@@ -596,8 +704,14 @@ fastpath_find_chunk(Pointer pagePtr,
 
 	pg_read_barrier();
 
-	/* Possible we need to visit the rightlink */
-	if (*chunkIndex >= count)
+	/*
+	 * The key is past every high key.  On the rightmost page, it belongs to
+	 * the last chunk, which has no high key.  Otherwise, we may need to visit
+	 * the rightlink.
+	 */
+	if (*chunkIndex >= count &&
+		!(O_PAGE_IS(pagePtr, RIGHTMOST) && *chunkIndex == count &&
+		  meta->rawOrderExact))
 		return OBTreeFastPathFindSlowpath;
 
 	state = pg_atomic_read_u64(&hdr->o_header.state);
