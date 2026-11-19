@@ -128,6 +128,7 @@ REGRESSCHECKS = btree_sys_check \
 				hypothetical \
 				index_bridging \
 				include_pk \
+				index_only_scan_batch \
 				indices \
 				indices_build \
 				inherits \

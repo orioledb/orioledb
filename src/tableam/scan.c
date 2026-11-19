@@ -1171,6 +1171,13 @@ o_rescan_custom_scan(CustomScanState *node)
 			btree_iterator_free(ix_plan_state->ostate.iterator);
 			ix_plan_state->ostate.iterator = NULL;
 		}
+
+		/*
+		 * The slot's by-reference values may point into the batch's page
+		 * image, which was freed with the iterator.
+		 */
+		ix_plan_state->ostate.batch.count = 0;
+		ExecClearTuple(node->ss.ss_ScanTupleSlot);
 		if (node->ss.ps.chgParam != NULL)
 		{
 			MemoryContextReset(ix_plan_state->ostate.cxt);
