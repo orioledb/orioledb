@@ -68,6 +68,11 @@ typedef struct OScanState
 	BTreeIterator *iterator;
 	/* rows from o_btree_iterator_fetch_batch() */
 	BTreeIteratorBatch batch;
+	/* primary leaves of the batch's next rows, being loaded into cache */
+#define O_SCAN_PRIMARY_PREFETCH FASTPATH_PREFETCH_MAX
+	BTreeLocationHint primaryHints[O_SCAN_PRIMARY_PREFETCH];
+	int			primaryHintsCount;
+	int			primaryHintsPos;
 	List	   *indexQuals;
 	/* used only by direct modify functions */
 	CmdType		cmd;
