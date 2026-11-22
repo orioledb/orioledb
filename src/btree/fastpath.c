@@ -82,6 +82,82 @@ static ArraySearchDesc arraySearchDescs[] = {
  * Checks if the "fast path" the navigation can be applied to the given search
  * and fills *meta structure if so.
  */
+/*
+ * Build the part of a fast-path search that depends on the index alone.
+ */
+static void
+build_fastpath_index_meta(OIndexDescr *id, FastpathIndexMeta *im,
+						  bool resolveOpclass)
+{
+	int			natts = id->nonLeafTupdesc->natts;
+	int			offset = 0;
+	int			i = 0;
+	int			firstInexact = -1;
+	bool		complete = true;
+
+	if (natts <= FASTPATH_FIND_DOWNLINK_MAX_KEYS &&
+		id->nonLeafSpec.natts == natts)
+	{
+		for (i = 0; i < natts; i++)
+		{
+			ArraySearchDesc *searchDesc =
+				find_array_search_desc_by_typeid(TupleDescAttr(id->nonLeafTupdesc, i)->atttypid,
+												 resolveOpclass);
+			OIndexField *field = &id->fields[i];
+
+			/*
+			 * Without the opclass lookup a NULL may only mean "not resolved
+			 * yet", so don't keep the result: a later FETCH builds it fully.
+			 */
+			if (!searchDesc && !resolveOpclass)
+				complete = false;
+
+			/*
+			 * The array-search routines compare raw datums, so they require
+			 * the field's btree opclass to match the default one they
+			 * implement. DESC ordering is supported: the routine gets an
+			 * "ascending" flag and find_downlink_get_keys() expresses bounds
+			 * as storage directions, so a DESC field is handled by mirroring
+			 * the comparison rather than bailing.
+			 */
+			if (!searchDesc || searchDesc->opcid != field->opclass)
+				break;
+
+			offset = TYPEALIGN(searchDesc->align, offset);
+			im->funcs[i] = searchDesc->func;
+			im->offsets[i] = offset;
+			im->ascending[i] = field->ascending;
+			im->types[i] = searchDesc->typeid;
+			if (!searchDesc->rawOrderExact && firstInexact < 0)
+				firstInexact = i;
+			offset += searchDesc->typlen;
+		}
+	}
+	im->natts = i;
+	im->firstInexact = firstInexact < 0 ? im->natts : firstInexact;
+
+	im->length = MAXALIGN(id->nonLeafSpec.len);
+
+	/*
+	 * A leaf item is fixed-format only when every attribute of the leaf tuple
+	 * is, and then the key columns sit at the offsets just computed if they
+	 * are its leading attributes.
+	 */
+	i = 0;
+	if (id->leafSpec.natts == id->leafTupdesc->natts && !id->bridging)
+	{
+		for (i = 0; i < im->natts; i++)
+		{
+			if (OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, i + 1) != i + 1 ||
+				TupleDescAttr(id->leafTupdesc, i)->atttypid != im->types[i])
+				break;
+		}
+	}
+	im->leafNatts = i;
+	im->leafStride = BTreeLeafTuphdrSize + MAXALIGN(id->leafSpec.len);
+	im->built = complete;
+}
+
 void
 can_fastpath_find_downlink(OBTreeFindPageContext *context,
 						   void *key,
@@ -90,9 +166,8 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 {
 	BTreeDescr *desc = context->desc;
 	OIndexDescr *id;
-	Oid			types[FASTPATH_FIND_DOWNLINK_MAX_KEYS] = {InvalidOid};
+	FastpathIndexMeta *im;
 	int			i;
-	int			offset;
 	int			numKeys;
 
 	ASAN_UNPOISON_MEMORY_REGION(meta, sizeof(*meta));
@@ -109,10 +184,17 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		return;
 
 	id = (OIndexDescr *) desc->arg;
+	im = &id->fastpath;
 
-	if (id->nonLeafTupdesc->natts > FASTPATH_FIND_DOWNLINK_MAX_KEYS ||
-		id->nonLeafSpec.natts != id->nonLeafTupdesc->natts)
-		return;
+	/*
+	 * Only a FETCH descent may look up a missing default opclass: the lookup
+	 * goes through the syscache.  MODIFY descents also run in the background
+	 * writer, the checkpointer and recovery workers -- page eviction, WAL
+	 * replay -- which have no catalog access.  They take the fastpath once
+	 * some FETCH in the same process resolved it.
+	 */
+	if (!im->built)
+		build_fastpath_index_meta(id, im, BTREE_PAGE_FIND_IS(context, FETCH));
 
 	if (keyType == BTreeKeyUniqueLowerBound ||
 		keyType == BTreeKeyUniqueUpperBound)
@@ -130,77 +212,24 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 	else
 		numKeys = id->nonLeafSpec.natts;
 
-	/*
-	 * Can't happen: numKeys never exceeds nonLeafTupdesc->natts, checked
-	 * above. Compiler can't prove it, so after function-inline it may warn
-	 * about overflow.
-	 */
-	if (numKeys > FASTPATH_FIND_DOWNLINK_MAX_KEYS)
-	{
-		/*
-		 * Trigger the Assert if it happens (it means the invariant is
-		 * broken). Just return from the function if it is a release version.
-		 */
-		Assert(false);
+	if (numKeys > im->natts)
 		return;
-	}
 	meta->numKeys = numKeys;
-
-	offset = 0;
-	for (i = 0; i < numKeys; i++)
-	{
-		ArraySearchDesc *searchDesc;
-		OIndexField *field = &id->fields[i];
-
-		/*
-		 * Only a FETCH descent may look up a missing default opclass: the
-		 * lookup goes through the syscache.  MODIFY descents also run in the
-		 * background writer, the checkpointer and recovery workers -- page
-		 * eviction, WAL replay -- which have no catalog access.  They take
-		 * the fastpath once some FETCH in the same process resolved it.
-		 */
-		searchDesc = find_array_search_desc_by_typeid(TupleDescAttr(id->nonLeafTupdesc, i)->atttypid,
-													  BTREE_PAGE_FIND_IS(context, FETCH));
-
-		/*
-		 * The array-search routines compare raw datums, so they require the
-		 * field's btree opclass to match the default one they implement. DESC
-		 * ordering is supported: the routine gets an "ascending" flag and
-		 * find_downlink_get_keys() expresses bounds as storage directions, so
-		 * a DESC field is handled by mirroring the comparison rather than
-		 * bailing.
-		 */
-		if (!searchDesc || searchDesc->opcid != field->opclass)
-			return;
-
-		offset = TYPEALIGN(searchDesc->align, offset);
-		meta->funcs[i] = searchDesc->func;
-		meta->offsets[i] = offset;
-		meta->ascending[i] = field->ascending;
-		meta->leafExclusive[i] = 0;
-		types[i] = searchDesc->typeid;
-		if (!searchDesc->rawOrderExact)
-			meta->rawOrderExact = false;
-
-		offset += searchDesc->typlen;
-	}
+	memcpy(meta->funcs, im->funcs, sizeof(meta->funcs));
+	memcpy(meta->offsets, im->offsets, sizeof(meta->offsets));
+	memcpy(meta->ascending, im->ascending, sizeof(meta->ascending));
+	memset(meta->leafExclusive, 0, sizeof(meta->leafExclusive));
 
 	if (!find_downlink_get_keys(context->desc, key, keyType,
-								&meta->inclusive, numKeys, types,
+								&meta->inclusive, numKeys, im->types,
 								meta->values, meta->flags))
 		return;
 
 	meta->enabled = true;
-	meta->length = MAXALIGN(id->nonLeafSpec.len);
-
-	/*
-	 * Leaf tuples can only be fixed-format if all their attributes are
-	 * fixed-length.  The key columns must also come first, at the offsets
-	 * computed above, which is checked below.
-	 */
+	meta->length = im->length;
+	meta->rawOrderExact = numKeys <= im->firstInexact;
 	meta->leafSearch = (meta->rawOrderExact && keyType == BTreeKeyBound &&
-						id->leafSpec.natts == id->leafTupdesc->natts &&
-						!id->bridging);
+						numKeys <= im->leafNatts);
 	if (meta->leafSearch)
 	{
 		OBTreeKeyBound *bound = (OBTreeKeyBound *) key;
@@ -229,13 +258,7 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 			}
 		}
 	}
-	for (i = 0; meta->leafSearch && i < numKeys; i++)
-	{
-		if (OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, i + 1) != i + 1 ||
-			TupleDescAttr(id->leafTupdesc, i)->atttypid != types[i])
-			meta->leafSearch = false;
-	}
-	meta->leafStride = BTreeLeafTuphdrSize + MAXALIGN(id->leafSpec.len);
+	meta->leafStride = im->leafStride;
 }
 
 /*
