@@ -1684,7 +1684,8 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	BtreeIterationEnd *endPtr = NULL;
 	BTreePageItemLocator *loc;
 	BTreePageItemLocator probe;
-	OffsetNumber stop;
+	OffsetNumber stop,
+				boundStop;
 	bool		partial;
 
 	if (!IT_IS_FORWARD(it) || it->fetchCallback != NULL ||
@@ -1731,6 +1732,7 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 
 	/* Stop at the first item past the end bound */
 	stop = loc->chunkItemsCount;
+	boundStop = loc->chunkItemsCount;
 	if (endPtr != NULL && iterator_end_may_be_on_page(it, endPtr))
 	{
 		OffsetNumber low = loc->itemOffset,
@@ -1750,6 +1752,7 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 				low = probe.itemOffset + 1;
 		}
 		stop = low;
+		boundStop = stop;
 	}
 
 	/* Stop at the first item that needs o_find_tuple_version() */
@@ -1808,6 +1811,7 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	batch->img = context->img;
 	batch->loc = *loc;
 	batch->count = stop - loc->itemOffset;
+	batch->endReached = (stop == boundStop && boundStop < loc->chunkItemsCount);
 	batch->csn = it->oSnapshot.csn;
 
 	/* Position the iterator as if the last batch item was fetched */
