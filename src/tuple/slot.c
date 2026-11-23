@@ -21,6 +21,7 @@
 #include "tuple/toast.h"
 #include "tuple/slot.h"
 
+#include "access/htup_details.h"
 #include "access/detoast.h"
 #include "access/toast_internals.h"
 #include "catalog/heap.h"

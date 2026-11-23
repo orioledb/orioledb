@@ -2595,6 +2595,11 @@ deserialize_o_table(Pointer data, Size length)
 	}
 	memcpy(o_table, ptr, len);
 	ptr += len;
+	if (o_table->data_version > ORIOLEDB_SYS_TREE_VERSION)
+		elog(FATAL,
+			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
+			 o_table->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	o_table->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 	tbl_cxt = OGetTableContext(o_table);
 	oldcxt = MemoryContextSwitchTo(tbl_cxt);

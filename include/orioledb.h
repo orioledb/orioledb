@@ -14,7 +14,6 @@
 #ifndef __ORIOLEDB_H__
 #define __ORIOLEDB_H__
 
-#include "access/htup_details.h"
 #include "access/nbtree.h"
 #include "access/reloptions.h"
 #include "access/xact.h"
@@ -112,7 +111,8 @@
 #define ORIOLEDB_BINARY_VERSION 10
 #define ORIOLEDB_CHECKPOINT_VERSION	1	/* Version of checkpoint format; bump
 										 * on any checkpoint on-disk change */
-#define ORIOLEDB_SYS_TREE_VERSION	1	/* Version of system catalog */
+#define ORIOLEDB_SYS_TREE_VERSION	2	/* Version of system catalog; 2 added
+										 * attribute versions to OClass */
 #define ORIOLEDB_PAGE_VERSION		1	/* Version of binary page format */
 #define ORIOLEDB_COMPRESS_VERSION	1	/* Version of page compression (only
 										 * for compressed pages) */
@@ -383,7 +383,10 @@ typedef RelFileLocator RelFileNode;
  */
 #ifdef HEAP_IS_DATUM
 #define o_heap_tuple_clear_datum(tup) \
-	HeapTupleHeaderClearDatum((tup)->t_data)
+	do { \
+		if (HeapTupleHeaderIsDatum((tup)->t_data)) \
+			HeapTupleHeaderClearDatum((tup)->t_data); \
+	} while (0)
 #else
 #define o_heap_tuple_clear_datum(tup) ((void) 0)
 #endif

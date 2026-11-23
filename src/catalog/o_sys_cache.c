@@ -135,6 +135,9 @@ static HTAB *sys_caches;
 static ResourceOwner my_owner = NULL;
 static Oid	save_userid;
 static int	save_sec_context;
+#ifdef HEAP_IS_DATUM
+static int	save_composite_type_mismatch;
+#endif
 static int	o_sys_cache_hooks_depth = 0;
 
 /*
@@ -2684,12 +2687,9 @@ o_load_typcache_tupdesc_hook(TypeCacheEntry *typentry)
 	typentry->tupDesc = o_class_cache_search_tupdesc(typentry->typrelid);
 
 	/*
-	 * o_class_cache_search_tupdesc() builds the tupdesc via
-	 * CreateTemplateTupleDesc(), which initializes tdtypeid to RECORDOID. The
-	 * real composite type OID must be set here so that datums built from this
-	 * tupdesc carry the correct type id — record_cmp() and
-	 * lookup_rowtype_tupdesc() rely on it to avoid "record type has not been
-	 * registered" errors during recovery.
+	 * Older PostgreSQL versions leave the descriptor's type as RECORDOID.
+	 * With attribute versioning, o_class_cache_search_tupdesc() also restores
+	 * the named type identity and its attribute versions.
 	 */
 	typentry->tupDesc->tdtypeid = typentry->type_id;
 	typentry->tupDesc->tdrefcount++;
@@ -3171,6 +3171,19 @@ o_set_syscache_hooks(void)
 		SetUserIdAndSecContext(BOOTSTRAP_SUPERUSERID,
 							   save_sec_context |
 							   SECURITY_LOCAL_USERID_CHANGE);
+
+#ifdef HEAP_IS_DATUM
+
+		/*
+		 * While hooks are set there is no catalog access, and composite
+		 * descriptors come from OrioleDB's own system trees, which can lag
+		 * behind the stored values (e.g. a table's row type is not refreshed
+		 * by ALTER TABLE).  Reporting a mismatch would call format_type_be()
+		 * outside a transaction, so skip the check until the hooks are unset.
+		 */
+		save_composite_type_mismatch = composite_type_mismatch;
+		composite_type_mismatch = COMPOSITE_TYPE_MISMATCH_DISABLED;
+#endif
 		SearchCatCacheInternal_hook = o_SearchCatCacheInternal_hook;
 		SearchCatCacheList_hook = o_SearchCatCacheList_hook;
 		SysCacheGetAttr_hook = o_SysCacheGetAttr_hook;
@@ -3197,6 +3210,9 @@ o_unset_syscache_hooks(void)
 		load_enum_cache_data_hook = NULL;
 		load_domaintype_info_hook = NULL;
 		SetUserIdAndSecContext(save_userid, save_sec_context);
+#ifdef HEAP_IS_DATUM
+		composite_type_mismatch = save_composite_type_mismatch;
+#endif
 		if (CurrentResourceOwner == my_owner)
 		{
 			CurrentResourceOwner = NULL;

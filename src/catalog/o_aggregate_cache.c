@@ -201,10 +201,11 @@ o_aggregate_cache_deserialize_entry(MemoryContext mcxt, Pointer data,
 	Assert((ptr - data) + len <= length);
 	memcpy(o_agg, ptr, len);
 	ptr += len;
-	if (o_agg->data_version != ORIOLEDB_SYS_TREE_VERSION)
+	if (o_agg->data_version > ORIOLEDB_SYS_TREE_VERSION)
 		elog(FATAL,
 			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
 			 o_agg->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	o_agg->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 	if (o_agg->has_initval)
 		o_agg->agginitval = o_deserialize_string(&ptr);

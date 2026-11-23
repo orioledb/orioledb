@@ -395,10 +395,11 @@ o_proc_cache_deserialize_entry(MemoryContext mcxt, Pointer data, Size length)
 	Assert((ptr - data) + len <= length);
 	memcpy(o_proc, ptr, len);
 	ptr += len;
-	if (o_proc->data_version != ORIOLEDB_SYS_TREE_VERSION)
+	if (o_proc->data_version > ORIOLEDB_SYS_TREE_VERSION)
 		elog(FATAL,
 			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
 			 o_proc->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	o_proc->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 	o_proc->cxt = AllocSetContextCreate(mcxt, "o_proc mcxt",
 										ALLOCSET_DEFAULT_SIZES);

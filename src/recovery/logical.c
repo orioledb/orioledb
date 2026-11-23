@@ -29,6 +29,7 @@
 #include "replication/origin.h"
 #include "replication/reorderbuffer.h"
 #include "replication/snapbuild.h"
+#include "access/htup_details.h"
 #include "access/toast_compression.h"
 #include "access/detoast.h"
 #include "tuple/toast.h"
@@ -100,6 +101,8 @@ record_buffer_tuple(ReorderBuffer *reorder, HeapTuple htup, bool freeHtup)
 	changeTup->t_len = htup->t_len;
 	changeTup->t_self = htup->t_self;
 	memcpy(changeTup->t_data, htup->t_data, htup->t_len);
+	/* The reorder buffer contains table rows, not composite datums. */
+	o_heap_tuple_clear_datum(changeTup);
 	if (freeHtup)
 		heap_freetuple(htup);
 
