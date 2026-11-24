@@ -1087,6 +1087,19 @@ SELECT * FROM o_test_lockstep WHERE a in (1, 1000) ORDER BY a, b;
 SELECT * FROM o_test_lockstep WHERE a in (1, 500, 1000)
 	ORDER BY a DESC, b DESC LIMIT 2;
 
+-- Page high keys of a table without a primary key hold existing ctids
+CREATE TABLE o_test_ctid_hikey (val int) USING orioledb;
+INSERT INTO o_test_ctid_hikey SELECT i FROM generate_series(1, 5000) i;
+SELECT DISTINCT (hikey->'ctid'->>0)::int AS hikey_blkno
+	FROM orioledb_table_pages('o_test_ctid_hikey'::regclass)
+	WHERE hikey ? 'ctid' ORDER BY 1;
+SELECT count(*) FROM orioledb_table_pages('o_test_ctid_hikey'::regclass) p
+	WHERE p.hikey ? 'ctid' AND NOT EXISTS
+		(SELECT 1 FROM o_test_ctid_hikey t
+		 WHERE t.ctid::text = format('(%s,%s)', p.hikey->'ctid'->>0,
+									  p.hikey->'ctid'->>1));
+DROP TABLE o_test_ctid_hikey;
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA tableam CASCADE;
 RESET search_path;
