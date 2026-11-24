@@ -1044,7 +1044,7 @@ o_key_to_jsonb_internal(TupleDesc tupleDesc, OTupleFixedFormatSpec *spec,
 
 			case TIDOID:
 				iptr = DatumGetItemPointer(value);
-				blkno = ItemPointerGetOffsetNumberNoCheck(iptr);
+				blkno = ItemPointerGetBlockNumberNoCheck(iptr);
 				offset = ItemPointerGetOffsetNumberNoCheck(iptr);
 
 				jval.type = jbvNumeric;
