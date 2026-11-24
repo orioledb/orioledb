@@ -171,7 +171,7 @@ static OTuple find_tuple_version(BTreeDescr *desc, Page p,
 								 BTreePageItemLocator *loc,
 								 OSnapshot *oSnapshot, CommitSeqNo *tupleCsn,
 								 MemoryContext mcxt, TupleFetchCallback cb,
-								 void *arg, bool *deleted);
+								 void *arg, bool *deleted, bool *borrowed);
 static OTuple fetch_tuple_from_page(BTreeDescr *desc, Page p,
 									BTreePageItemLocator *loc,
 									void *key, BTreeKeyType kind,
@@ -743,7 +743,7 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 					*callbackStop = true;
 					return find_tuple_version(desc, p, loc, oSnapshot,
 											  out_csn, mcxt, NULL, NULL,
-											  deleted);
+											  deleted, NULL);
 				}
 
 				if (out_csn)
@@ -826,7 +826,7 @@ fetch_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			 * for the relevant version and return it.
 			 */
 			return find_tuple_version(desc, p, loc, read_o_snapshot,
-									  out_csn, mcxt, cb, arg, deleted);
+									  out_csn, mcxt, cb, arg, deleted, NULL);
 		}
 	}
 
@@ -874,18 +874,19 @@ o_find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 					 void *arg)
 {
 	return find_tuple_version(desc, p, loc, oSnapshot, tupleCsn, mcxt,
-							  cb, arg, NULL);
+							  cb, arg, NULL, NULL);
 }
 
 /*
  * The same as o_find_tuple_version(), and *deleted, if given, says whether
- * the returned version is a deletion.
+ * the returned version is a deletion.  With borrowed given, the tuple on the
+ * page itself is returned by reference; see o_find_tuple_version_borrowed().
  */
 static OTuple
 find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 				   OSnapshot *oSnapshot, CommitSeqNo *tupleCsn,
 				   MemoryContext mcxt, TupleFetchCallback cb,
-				   void *arg, bool *deleted)
+				   void *arg, bool *deleted, bool *borrowed)
 {
 	BTreeLeafTuphdr tupHdr,
 			   *tupHdrPtr;
@@ -1072,7 +1073,13 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 		return result;
 	}
 
-	if (!curTupleAllocated)
+	if (!curTupleAllocated && borrowed)
+	{
+		/* the page's own tuple: hand out a reference into the page */
+		result = curTuple;
+		*borrowed = true;
+	}
+	else if (!curTupleAllocated)
 	{
 		result_size = o_btree_len(desc, curTuple, OTupleLength);
 		/* TODO: check result tuple size */
@@ -1091,6 +1098,24 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 	Assert(!UndoLocationIsValid(undoLocation) || UNDO_REC_EXISTS(desc->undoType, undoLocation));
 	MemoryContextSwitchTo(prevMctx);
 	return result;
+}
+
+/*
+ * Like o_find_tuple_version(), but when the visible version is the tuple on
+ * the page itself, returns a reference into the page rather than a copy, and
+ * sets *borrowed.  Only for a page image private to the caller, which keeps
+ * it intact as long as the tuple is used.  A version rebuilt from undo is
+ * still allocated in mcxt, and *borrowed is left false.
+ */
+OTuple
+o_find_tuple_version_borrowed(BTreeDescr *desc, Page p,
+							  BTreePageItemLocator *loc, OSnapshot *oSnapshot,
+							  CommitSeqNo *tupleCsn, MemoryContext mcxt,
+							  bool *borrowed)
+{
+	*borrowed = false;
+	return find_tuple_version(desc, p, loc, oSnapshot, tupleCsn, mcxt, NULL,
+							  NULL, NULL, borrowed);
 }
 
 /*
