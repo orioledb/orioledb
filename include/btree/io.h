@@ -70,6 +70,7 @@ typedef enum
 
 extern void forget_stale_tree_incarnation(BTreeDescr *desc);
 extern OReadPageResult read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink, FileExtent *extent);
+extern OReadPageResult btree_finish_plain_page_read(Pointer img);
 extern void load_page(OBTreeFindPageContext *context);
 extern uint64 perform_page_io(BTreeDescr *desc, OInMemoryBlkno blkno,
 							  Page img, uint32 checkpoint_number,
