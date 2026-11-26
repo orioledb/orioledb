@@ -4,7 +4,7 @@ import time
 import re
 import shutil
 import signal
-from tempfile import mkstemp
+from tempfile import mkdtemp, mkstemp
 
 from unittest.mock import patch
 
@@ -462,6 +462,73 @@ class S3Test(S3BaseTest):
 		self.assertEqual(20000,
 		                 node.execute("SELECT COUNT(*) FROM o_test")[0][0])
 		node.stop()
+
+	def test_s3_user_tablespace_files_iteration(self):
+		node = self.node
+		node.append_conf(f"""
+			orioledb.s3_mode = true
+			orioledb.s3_host = '{self.host}:{self.port}/{self.bucket_name}'
+			orioledb.s3_region = '{self.region}'
+			orioledb.s3_accesskey = '{self.access_key_id}'
+			orioledb.s3_secretkey = '{self.secret_access_key}'
+			orioledb.s3_cainfo = '{self.s3_cainfo}'
+			orioledb.s3_desired_size = 200MB
+
+			orioledb.s3_num_workers = 3
+			orioledb.recovery_pool_size = 1
+		""")
+		node.start()
+		tmp_dir = mkdtemp()
+		self.addCleanup(shutil.rmtree, tmp_dir, ignore_errors=True)
+		ts_path = os.path.join(tmp_dir, 'user_ts1')
+		os.mkdir(ts_path)
+
+		def get_ts_data_size():
+			total_size = 0
+			for dirpath, dirnames, filenames in os.walk(ts_path):
+				for f in filenames:
+					fp = os.path.join(dirpath, f)
+					if not os.path.islink(fp):
+						total_size += self.get_file_occupied_size(fp)
+			return total_size
+
+		node.safe_psql(f"CREATE TABLESPACE user_ts1 LOCATION '{ts_path}';")
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_ts_tbl (
+				id int,
+				value text NOT NULL
+			) USING orioledb TABLESPACE user_ts1;
+			INSERT INTO o_ts_tbl (id, value)
+				(SELECT id, repeat('x', 2500) FROM generate_series(1, 10000) id);
+			CHECKPOINT;
+		""")
+		# The desired size of 200 MB keeps eviction idle, so the data
+		# stays in the user tablespace until the stop.  The eviction
+		# wait below proves something only if the data got there.
+		# Make sure that it did.
+		self.assertGreater(get_ts_data_size(), 10 * 1024 * 1024)
+		# The restarted server runs with the lower desired size, so the
+		# bgwriter must evict the user tablespace parts.
+		node.append_conf('postgresql.conf',
+		                 "\norioledb.s3_desired_size = 4MB\n")
+		node.stop(['-m', 'immediate'])
+
+		node.start()
+
+		# The initial parts counting and eviction must see the user
+		# tablespace files.  All parts are loaded after the restart, so
+		# the bgwriter evicts them and removes the local file copies.
+		# The occupied size drops below 1 MB.  If the tablespace
+		# iteration misses the user tablespace, the files keep their
+		# about 25 MB and this wait times out.
+		deadline = time.time() + 120
+		while get_ts_data_size() > 1024 * 1024:
+			self.assertLess(time.time(), deadline, "eviction timeout")
+			time.sleep(0.1)
+		self.assertEqual(10000,
+		                 node.execute("SELECT COUNT(*) FROM o_ts_tbl")[0][0])
+		node.stop(['-m', 'immediate'])
 
 	def test_s3_data_dir_load(self):
 		node = self.node
