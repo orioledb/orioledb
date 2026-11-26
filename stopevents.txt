@@ -64,3 +64,4 @@ define_index_before_update
 unique_insert_done
 unique_page_unlocked
 evict_before_invalidation
+index_build_flush_root_split
