@@ -62,3 +62,4 @@ seq_scan_parallel_join
 seq_scan_dsm_create_fail
 unique_insert_done
 unique_page_unlocked
+index_build_flush_root_split
