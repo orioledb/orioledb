@@ -48,9 +48,12 @@ SAMPLE_COUNT = 5
 
 
 class UndoImageChainTest(BaseTest):
+	# Readers that wrote something themselves; see UndoImageChainOwnWriteTest.
+	OWN_WRITE = False
 
 	def setUp(self):
 		super().setUp()
+		self.own_key = 0
 		self.node.start()
 		self.node.safe_psql('postgres',
 		                    "CREATE EXTENSION IF NOT EXISTS orioledb;")
@@ -84,6 +87,14 @@ class UndoImageChainTest(BaseTest):
 		con.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
 		view = con.execute("SELECT id, payload FROM %s ORDER BY id;" % table)
 		self.assertTrue(len(view) > 0)
+		if self.OWN_WRITE:
+			# A reader with undo of its own merges the page with its undo
+			# image instead of walking the image alone.  Each reader gets a
+			# distinct key below the table's: they must not wait on each other.
+			self.own_key -= 1
+			con.execute("INSERT INTO %s VALUES (%d, 'own');" %
+			            (table, self.own_key))
+			view = [(self.own_key, 'own')] + list(view)
 		return con, view
 
 	class _ParkedSeqScan:
@@ -548,6 +559,17 @@ class UndoImageChainTest(BaseTest):
 	def _parked_rewrite(self, table, payload):
 		with self._park_seq_scan(table):
 			self._rewrite(table, payload)
+
+
+class UndoImageChainOwnWriteTest(UndoImageChainTest):
+	"""
+	The same chains, read by transactions that have written.
+
+	A reader with undo of its own does not walk the page's undo image alone: it
+	merges its own tuples on the current page with the image.  That is another
+	code path through the same chains, and every check above has to hold on it.
+	"""
+	OWN_WRITE = True
 
 
 if __name__ == '__main__':

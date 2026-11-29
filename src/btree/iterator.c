@@ -2134,11 +2134,49 @@ o_btree_iterator_can_fetch_from_undo(BTreeDescr *desc, BTreeIterator *it,
 
 	while (!BTREE_PAGE_LOCATOR_IS_VALID(hImg, &it->undoLoc))
 	{
+		OFixedKey	bound;
+		bool		haveBound = false;
+
+		/*
+		 * The bound the current history page ended at.  A page found by
+		 * switching to another undo chain can be wider than the one we leave,
+		 * and start before this bound.
+		 */
+		if (UndoLocationIsValid(it->undoIt.baseLoc))
+		{
+			if (IT_IS_FORWARD(it))
+			{
+				if (!O_PAGE_IS(hImg, RIGHTMOST))
+				{
+					copy_fixed_hikey(desc, &bound, hImg);
+					haveBound = true;
+				}
+			}
+			else if (!it->undoIt.leftmost)
+			{
+				copy_fixed_key(desc, &bound, it->undoIt.lokey.tuple);
+				haveBound = true;
+			}
+		}
+
 		/* switch to next history page if we can */
 		if (undo_it_next_page(it->context.desc, &it->undoIt) ||
 			undo_it_switch(desc, &it->undoIt, header->undoLocation))
 		{
-			if (IT_IS_FORWARD(it))
+			if (haveBound)
+			{
+				/*
+				 * Resume past the bound, not at the page's first item: the
+				 * tuples before it were already returned from the previous
+				 * history page.
+				 */
+				btree_page_search(desc, hImg, (Pointer) &bound.tuple,
+								  BTreeKeyNonLeafKey, NULL, &it->undoLoc);
+				page_locator_find_real_item(hImg, NULL, &it->undoLoc);
+				if (IT_IS_BACKWARD(it))
+					BTREE_PAGE_LOCATOR_PREV(hImg, &it->undoLoc);
+			}
+			else if (IT_IS_FORWARD(it))
 				BTREE_PAGE_LOCATOR_FIRST(hImg, &it->undoLoc);
 			else
 				BTREE_PAGE_LOCATOR_LAST(hImg, &it->undoLoc);
