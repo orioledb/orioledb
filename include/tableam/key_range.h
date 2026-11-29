@@ -25,6 +25,11 @@
 #define O_VALUE_BOUND_UPPER 0x10
 #define O_VALUE_BOUND_COERCIBLE 0x20
 #define O_VALUE_BOUND_NON_COERCIBLE 0x40
+/*
+ * A NULL is placed against the bound in index order instead of failing it:
+ * the bound only moves a skip scan along a column without a qual of its own.
+ */
+#define O_VALUE_BOUND_NULLS_IN_ORDER 0x80
 #define O_VALUE_BOUND_DIRECTIONS (O_VALUE_BOUND_LOWER | O_VALUE_BOUND_UPPER)
 #define O_VALUE_BOUND_NO_VALUE (O_VALUE_BOUND_NULL | O_VALUE_BOUND_UNBOUNDED)
 #define O_VALUE_BOUND_MINUS_INFINITY (O_VALUE_BOUND_LOWER | O_VALUE_BOUND_UNBOUNDED)

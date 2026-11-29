@@ -270,6 +270,8 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 				if (have_next)
 				{
 					low.flags = O_VALUE_BOUND_LOWER;	/* exclusive */
+					if (arrayKeys->null_elem)
+						low.flags |= O_VALUE_BOUND_NULLS_IN_ORDER;
 					o_fill_key_bounds(key->sk_argument,
 									  OidIsValid(key->sk_subtype) ? key->sk_subtype : field->inputtype,
 									  &low, NULL, field, datoid);
@@ -303,6 +305,8 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 				if (have_prior)
 				{
 					high.flags = O_VALUE_BOUND_UPPER;	/* exclusive */
+					if (arrayKeys->null_elem)
+						high.flags |= O_VALUE_BOUND_NULLS_IN_ORDER;
 					o_fill_key_bounds(key->sk_argument,
 									  OidIsValid(key->sk_subtype) ? key->sk_subtype : field->inputtype,
 									  NULL, &high, field, datoid);
