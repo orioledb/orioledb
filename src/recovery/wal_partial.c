@@ -250,6 +250,23 @@ o_wal_partial_update_get_key(Pointer payload)
 }
 
 /*
+ * Picks the version the update is going to replace.  Replay rolls back the
+ * version of another transaction still in progress (see
+ * recovery_can_rollback_conflict()), so the row has to be built from the
+ * version below it.  Otherwise its fields would survive the rollback under
+ * this transaction, and so would the stale secondary index entries the
+ * checkpoint owes a fix-up for.
+ */
+static TupleFetchCallbackResult
+replaced_version_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
+						  void *arg, bool oxidIsFinished)
+{
+	if (oxidIsFinished || tupOxid == get_current_oxid_if_any())
+		return OTupleFetchMatch;
+	return OTupleFetchNext;
+}
+
+/*
  * Build the new version of the row from the version replay finds in the tree
  * and the fields of the payload.  Returns false, and builds nothing, when
  * there is no row or it is a newer version than the record's (see the file
@@ -271,18 +288,26 @@ o_wal_partial_update_build(OIndexDescr *primary, Pointer payload,
 	uint32		nfields;
 	List	   *buffers = NIL;
 	bool		result = true;
+	bool		deleted = false;
 	int			i;
 
 	Assert(primary->desc.type == oIndexPrimary);
 
 	key = read_key(&ptr, &rowVersion);
-	oldTuple = o_btree_find_tuple_by_key(&primary->desc, &key,
-										 BTreeKeyNonLeafKey,
-										 &o_in_progress_snapshot, NULL,
-										 CurrentMemoryContext, NULL);
+	oldTuple = o_btree_find_tuple_by_key_cb(&primary->desc, &key,
+											BTreeKeyNonLeafKey,
+											&o_in_progress_snapshot, NULL,
+											CurrentMemoryContext, NULL,
+											&deleted,
+											replaced_version_callback, NULL);
 	pfree(key.data);
 	if (O_TUPLE_IS_NULL(oldTuple))
 		return false;
+	if (deleted)
+	{
+		pfree(oldTuple.data);
+		return false;
+	}
 
 	values = palloc(sizeof(Datum) * tupdesc->natts);
 	isnull = palloc(sizeof(bool) * tupdesc->natts);
