@@ -4697,10 +4697,20 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 				}
 				else if (new_state != OINDEX_STATE_VALID)
 				{
+					MemoryContext oldcontext = CurrentMemoryContext;
+					ResourceOwner saved_owner = CurrentResourceOwner;
+					ResourceOwner try_owner;
+
 					/*
 					 * Single-worker recovery + CIC: try to build; swallow the
-					 * per-row error so recovery doesn't stall.
+					 * per-row error so recovery doesn't stall.  The startup
+					 * process releases its resource owner only at exit, so
+					 * the build gets a temporary one. build_secondary_index()
+					 * clears the retained undo locations only when it
+					 * succeeds.
 					 */
+					try_owner = ResourceOwnerCreate(saved_owner, "cic build try");
+					CurrentResourceOwner = try_owner;
 					PG_TRY();
 					{
 						build_secondary_index(changed_tablespace ?
@@ -4712,11 +4722,10 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 					PG_CATCH();
 					{
 						ErrorData  *edata;
-						MemoryContext oldcontext = CurrentMemoryContext;
 
+						MemoryContextSwitchTo(oldcontext);
 						edata = CopyErrorData();
 						FlushErrorState();
-						MemoryContextSwitchTo(oldcontext);
 						ereport(LOG,
 								(errmsg("CIC replay: build of BUILDING secondary "
 										"(%u,%u,%u) deferred: %s",
@@ -4725,8 +4734,19 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 										new_o_table->indices[ix_num].oids.relnode,
 										edata->message)));
 						FreeErrorData(edata);
+						for (int i = 0; i < (int) UndoLogsCount; i++)
+							clear_my_snapshot_retain_location((UndoLogType) i);
 					}
 					PG_END_TRY();
+
+					ResourceOwnerRelease(try_owner, RESOURCE_RELEASE_BEFORE_LOCKS,
+										 false, false);
+					ResourceOwnerRelease(try_owner, RESOURCE_RELEASE_LOCKS,
+										 false, false);
+					ResourceOwnerRelease(try_owner, RESOURCE_RELEASE_AFTER_LOCKS,
+										 false, false);
+					CurrentResourceOwner = saved_owner;
+					ResourceOwnerDelete(try_owner);
 				}
 				else
 					build_secondary_index(changed_tablespace ?

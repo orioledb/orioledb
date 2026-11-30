@@ -714,3 +714,66 @@ class ConcurrentIndexTest(BaseTest):
 				master.stop()
 			except Exception:
 				pass
+
+	def test_cic_streaming_replica_failing_expr_single_process(self):
+		"""
+		Same failing expression, but the replica replays in single-process
+		mode, so the startup process builds the BUILDING index itself.  It
+		must log the failed build and keep replaying.
+		"""
+		master = self.node
+		master.start()
+		try:
+			replica = self.getReplica()
+			# More recovery workers than max_worker_processes has slots for:
+			# recovery falls back to single-process mode.
+			replica.append_conf("orioledb.recovery_pool_size = 12\n")
+			with replica.start():
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_cic_bad (a int, b int) USING orioledb;
+					INSERT INTO o_cic_bad VALUES (1, 0);
+				""")
+				self.catchup_orioledb(replica)
+
+				_, _, err = master.psql(
+				    "CREATE INDEX CONCURRENTLY o_cic_bad_idx "
+				    "ON o_cic_bad ((a/b));")
+				self.assertIn(b"division by zero", err)
+
+				master.safe_psql("INSERT INTO o_cic_bad VALUES (5, 1);")
+				self.catchup_orioledb(replica)
+
+				cnt = replica.execute("SELECT count(*) FROM o_cic_bad;")[0][0]
+				self.assertEqual(cnt, 2)
+				with open(replica.pg_log_file) as f:
+					log = f.read()
+				self.assertIn("unable to start recovery workers", log)
+				self.assertIn("CIC replay: build of BUILDING secondary", log)
+
+				master.safe_psql("""
+					CREATE TABLE o_cic_churn (id int PRIMARY KEY, v int)
+						USING orioledb;
+					INSERT INTO o_cic_churn
+						SELECT i, 0 FROM generate_series(1, 2000) i;
+				""")
+				self.catchup_orioledb(replica)
+				retain_sql = ("SELECT minProcRetainLocation "
+				              "FROM orioledb_get_undo_meta() "
+				              "WHERE undo_type = 'row';")
+				retain_before = replica.execute(retain_sql)[0][0]
+				for _ in range(20):
+					master.safe_psql("UPDATE o_cic_churn SET v = v + 1;")
+				self.catchup_orioledb(replica)
+				retain_after = replica.execute(retain_sql)[0][0]
+				self.assertGreater(retain_after, retain_before)
+
+				replica.stop()
+				with open(replica.pg_log_file) as f:
+					log = f.read()
+				self.assertNotIn("terminated by signal", log)
+		finally:
+			try:
+				master.stop()
+			except Exception:
+				pass
