@@ -2986,6 +2986,11 @@ checkpoint_block_tree_eviction(BTreeDescr *desc)
 /*
  * May an evictor take this tree apart?  Not while the checkpointer works on
  * it, nor once it has announced that it is about to load it.
+ *
+ * Trees are told apart without the tablespace, as tree_is_under_checkpoint()
+ * does.  Two trees of one database share a relnode only across tablespaces
+ * after OID wraparound, and a false match only makes eviction pass a tree
+ * over until the checkpointer moves on.
  */
 bool
 tree_is_held_by_checkpoint(BTreeDescr *desc)
