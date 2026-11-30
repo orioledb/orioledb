@@ -149,6 +149,7 @@ List	   *reindex_list = NIL;
 static Query *savedDataQuery = NULL;
 static IndexBuildResult o_pkey_result = {0};
 bool		o_in_add_column = false;
+Oid			o_add_column_early_reloid = InvalidOid;
 int			o_add_column_early_fieldnum = -1;
 static CreateStmt *create_stmt = NULL;
 static List *o_added_columns = NIL;
@@ -1805,6 +1806,11 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	}
 	else if (IsA(pstmt->utilityStmt, AlterTableStmt))
 	{
+		/* ADD COLUMN state must not outlive the statement */
+		o_in_add_column = false;
+		o_add_column_early_reloid = InvalidOid;
+		o_add_column_early_fieldnum = -1;
+
 		/*
 		 * We don't need to check the lists for NIL list_free_deep() already
 		 * does that.
@@ -5772,6 +5778,7 @@ o_ddl_cleanup(void)
 	 */
 	o_added_columns = NIL;
 	o_in_add_column = false;
+	o_add_column_early_reloid = InvalidOid;
 	o_add_column_early_fieldnum = -1;
 	create_stmt = NULL;
 	memset(&o_movedb_data, 0, sizeof(o_movedb_data));
