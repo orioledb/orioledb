@@ -1854,6 +1854,9 @@ load_page(OBTreeFindPageContext *context)
 	put_page_image(blkno, buf);
 	ppool_ucm_init(desc->ppool, blkno);
 
+	/* The merge hint was about siblings this page no longer has in memory */
+	btree_page_clear_merge_hint(O_GET_IN_MEMORY_PAGE(blkno));
+
 	/*
 	 * Stamp the page's identity from the descriptor of the tree we are
 	 * descending, not from the parent's page descriptor: the parent was
