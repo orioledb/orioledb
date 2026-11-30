@@ -1077,6 +1077,19 @@ SELECT * FROM o_test_add_col_view ORDER BY i;
 DROP VIEW o_test_add_col_view CASCADE;
 DROP TABLE o_test_view_source CASCADE;
 
+-- ADD COLUMN of a domain type with a constant DEFAULT must fill existing rows
+CREATE DOMAIN o_d_plain AS int;
+CREATE DOMAIN o_d_def AS int DEFAULT 7;
+CREATE TABLE o_test_domain_add (a int PRIMARY KEY) USING orioledb;
+INSERT INTO o_test_domain_add VALUES (1);
+ALTER TABLE o_test_domain_add ADD COLUMN c o_d_plain DEFAULT 1;
+ALTER TABLE o_test_domain_add ADD COLUMN e o_d_def DEFAULT 3;
+ALTER TABLE o_test_domain_add ADD COLUMN f o_d_def;
+INSERT INTO o_test_domain_add (a) VALUES (2);
+SELECT * FROM o_test_domain_add ORDER BY a;
+DROP TABLE o_test_domain_add;
+DROP DOMAIN o_d_plain, o_d_def;
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA ddl CASCADE;
 RESET search_path;

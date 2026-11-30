@@ -830,7 +830,9 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 												&missingIsNull);
 		attrmiss_temp.am_present = true;
 
-		if (!old_field || (!old_field->hasmissing && !missingIsNull))
+		if (!old_field ||
+			(!missingIsNull &&
+			 (!old_field->hasmissing || fieldnum == o_add_column_early_fieldnum)))
 		{
 			attrmiss = &attrmiss_temp;
 
@@ -847,7 +849,16 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 			field->hasmissing = !missingIsNull;
 		}
 	}
-	o_in_add_column = false;
+
+	/*
+	 * The early call for a domain column runs before the column's own DEFAULT
+	 * is stored, so keep the flag for the call that sees it, and let that
+	 * call override the missing value recorded here (for this column only).
+	 */
+	if (old_field)
+		o_in_add_column = false;
+	else
+		o_add_column_early_fieldnum = fieldnum;
 
 	oldcxt = MemoryContextSwitchTo(tbl_cxt);
 
