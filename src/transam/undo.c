@@ -1388,6 +1388,10 @@ walk_undo_range(UndoLogType undoType,
 		location = next;
 	}
 
+	/* Rollback may have deferred merging the last page it touched */
+	if (stage == OUndoCallbackStageAbort)
+		btree_undo_flush_pending_merge();
+
 	return location;
 }
 

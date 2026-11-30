@@ -48,6 +48,7 @@ static bool update_leaf_header_in_undo_if_exists(UndoLogType undoType,
 												 UndoLocation location);
 static bool get_prev_leaf_header_from_undo_if_exists(UndoLogType undoType,
 													 BTreeLeafTuphdr *tuphdr);
+static BTreeDescr *get_tree_descr(ORelOids oids, OIndexType type);
 static void update_leaf_header_in_undo(UndoLogType undoType,
 									   BTreeLeafTuphdr *tuphdr,
 									   UndoLocation location);
@@ -315,6 +316,95 @@ undo_merge_is_undo_refused(BTreeDescr *desc)
 
 	return pg_atomic_read_u64(&meta->minProcReservedLocation) ==
 		mergeSkipUndoFrontier;
+}
+
+/*
+ * Rollback walks a transaction's undo backwards, so it usually removes a run
+ * of rows from one leaf.  Once the leaf turns sparse, trying to merge it
+ * after every row of the run is wasted work: the page is still shrinking,
+ * and the merge that fails at one row is likely to fail at the next.  So a
+ * sparse leaf only becomes the pending merge here, and the merge is tried
+ * when the walk moves on to another page or ends.  The page is found again
+ * by the key of the last row rolled back on it.
+ */
+typedef struct
+{
+	bool		valid;
+	ORelOids	oids;
+	OIndexType	type;
+	OInMemoryBlkno blkno;
+	uint32		pageChangeCount;
+	BTreeKeyType keyType;
+	OFixedKey	key;			/* keyType == BTreeKeyNonLeafKey */
+	OFixedTuple tuple;			/* keyType == BTreeKeyLeafTuple */
+} PendingUndoMerge;
+
+static PendingUndoMerge pendingUndoMerge = {0};
+
+void
+btree_undo_forget_pending_merge(void)
+{
+	pendingUndoMerge.valid = false;
+}
+
+static void
+try_merge_after_undo(BTreeDescr *desc, OInMemoryBlkno blkno)
+{
+	bool		undoSpaceLacking;
+
+	if (btree_try_merge_and_unlock_extended(desc, blkno, true, true,
+											&undoSpaceLacking))
+		undo_merge_forget_undo_refusal();
+	else if (undoSpaceLacking)
+		undo_merge_remember_undo_refusal(desc);
+	else
+		undo_merge_forget_undo_refusal();
+	Assert(get_reserved_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType)) == 0);
+}
+
+/*
+ * Try the pending merge, if any.  No page may be locked.
+ */
+void
+btree_undo_flush_pending_merge(void)
+{
+	PendingUndoMerge *pm = &pendingUndoMerge;
+	OBTreeFindPageContext context;
+	OFindPageResult findResult;
+	BTreeDescr *desc;
+	OInMemoryBlkno blkno;
+	Page		p;
+
+	if (!pm->valid)
+		return;
+	pm->valid = false;
+
+	Assert(!have_locked_pages());
+
+	desc = get_tree_descr(pm->oids, pm->type);
+	if (!desc)
+		return;
+
+	init_page_find_context(&context, desc, COMMITSEQNO_INPROGRESS,
+						   BTREE_PAGE_FIND_MODIFY);
+	o_set_syscache_hooks();
+	findResult = refind_page(&context,
+							 pm->keyType == BTreeKeyLeafTuple ?
+							 (Pointer) &pm->tuple.tuple :
+							 (Pointer) &pm->key.tuple,
+							 pm->keyType, 0, pm->blkno, pm->pageChangeCount);
+	o_unset_syscache_hooks();
+	if (findResult != OFindPageResultSuccess)
+		return;
+
+	blkno = context.items[context.index].blkno;
+	p = O_GET_IN_MEMORY_PAGE(blkno);
+	if (blkno != desc->rootInfo.rootPageBlkno &&
+		!undo_merge_is_undo_refused(desc) &&
+		is_page_worth_merging(desc, p))
+		try_merge_after_undo(desc, blkno);
+	else
+		unlock_page(blkno);
 }
 
 /*
@@ -1122,6 +1212,10 @@ modify_undo_callback(UndoLogType undoType, UndoLocation location,
 	BTreeKeyType keyType;
 	OFindPageResult findResult;
 	bool		undoReserved = false;
+	bool		worthMerging;
+	PendingUndoMerge next;
+	ORelOids	treeOids;
+	OIndexType	treeType;
 
 	Assert(stage == OUndoCallbackStageAbort);
 
@@ -1254,24 +1348,46 @@ retry:
 		release_undo_size(desc->undoType);
 
 	MARK_DIRTY(desc, blkno);
-	if (blkno != desc->rootInfo.rootPageBlkno &&
-		!undo_merge_is_undo_refused(desc) &&
-		is_page_worth_merging(desc, p))
-	{
-		bool		undoSpaceLacking;
 
-		/* We can try to merge this page */
-		if (btree_try_merge_and_unlock_extended(context.desc, blkno, true, true,
-												&undoSpaceLacking))
-			undo_merge_forget_undo_refusal();
-		else if (undoSpaceLacking)
-			undo_merge_remember_undo_refusal(desc);
+	/*
+	 * Take what the pending merge needs from desc now: merging another page
+	 * below fetches that page's descriptor, which may process invalidations
+	 * and free this one.
+	 */
+	worthMerging = (blkno != desc->rootInfo.rootPageBlkno &&
+					is_page_worth_merging(desc, p));
+	if (worthMerging)
+	{
+		next.oids = desc->oids;
+		next.type = desc->type;
+		next.blkno = blkno;
+		next.pageChangeCount = O_PAGE_GET_CHANGE_COUNT(p);
+		next.keyType = keyType;
+		if (keyType == BTreeKeyLeafTuple)
+			copy_fixed_tuple(desc, &next.tuple, tuple);
 		else
-			undo_merge_forget_undo_refusal();
-		Assert(get_reserved_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType)) == 0);
+			copy_fixed_key(desc, &next.key, tuple);
+	}
+	treeOids = desc->oids;
+	treeType = desc->type;
+	unlock_page(blkno);
+
+	/* The walk left the pending page: merge it now */
+	if (pendingUndoMerge.valid &&
+		(pendingUndoMerge.blkno != blkno ||
+		 !ORelOidsIsEqual(pendingUndoMerge.oids, treeOids) ||
+		 pendingUndoMerge.type != treeType))
+		btree_undo_flush_pending_merge();
+
+	if (worthMerging)
+	{
+		pendingUndoMerge = next;
+		pendingUndoMerge.key.tuple.data = pendingUndoMerge.key.fixedData;
+		pendingUndoMerge.tuple.tuple.data = pendingUndoMerge.tuple.fixedData;
+		pendingUndoMerge.valid = true;
 	}
 	else
-		unlock_page(blkno);
+		btree_undo_forget_pending_merge();
 }
 
 /*
