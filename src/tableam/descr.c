@@ -522,9 +522,13 @@ o_btree_load_shmem_internal(BTreeDescr *desc, bool checkpoint)
 	else
 	{
 		/*
-		 * Whoever holds the shared root info holds pages: an evictor takes
-		 * the entry out before it hands them back, under the insert lock this
-		 * lookup goes through.
+		 * The entry may name pages already freed.  The first lookup above
+		 * takes no insert lock, and evict_btree() frees the root and the meta
+		 * page before it deletes the entry.  Nothing here writes to them: the
+		 * tree init below only copies seq buf pointers and tags from the meta
+		 * page.  Whoever uses the tree next finds out on its own: find_page()
+		 * sees the change count evict_btree() bumped on the root and reloads,
+		 * and a meta page pin is refused.
 		 */
 		Assert(OInMemoryBlknoIsValid(sharedRootInfo->rootInfo.rootPageBlkno));
 		Assert(OInMemoryBlknoIsValid(sharedRootInfo->rootInfo.metaPageBlkno));
