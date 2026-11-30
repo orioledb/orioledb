@@ -7,6 +7,9 @@ import threading
 import time
 
 from .base_test import BaseTest
+from .base_test import ThreadQueryExecutor
+from .base_test import wait_checkpointer_stopevent
+from .base_test import wait_stopevent
 
 SETUP = """
 	CREATE EXTENSION IF NOT EXISTS orioledb;
@@ -191,6 +194,64 @@ class WalPartialUpdateTest(BaseTest):
 			for t in threads:
 				t.join(timeout=60)
 		self.assertEqual(errors, [])
+
+		expected = node.execute(CHECK)[0][0]
+		node.stop(['-m', 'immediate'])
+		node.start()
+		self.assertEqual(node.execute(CHECK)[0][0], expected)
+		self.check_index(node)
+		node.stop()
+
+	def test_partial_update_sk_fixup(self):
+		"""
+		The checkpoint images the primary key with an update that hasn't
+		reached the secondary index yet, so recovery fixes the index up.  A
+		record of an earlier update of other fields is replayed over that
+		image before the fix-up runs.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql(SETUP)
+
+		ctl = node.connect()
+		con = node.connect()
+		con.execute("SET application_name = 's_upd';")
+		con.commit()
+		pid = con.execute("SELECT pg_backend_pid();")[0][0]
+		con.commit()
+
+		# Park the checkpointer after replay start, before the table's trees
+		ctl.execute("SELECT pg_stopevent_set('checkpoint_table_start',\n"
+		            "format(E'$.table.reloid == \\045s',\n"
+		            "'o_upd'::regclass::oid)::jsonpath);")
+		ctl.commit()
+		con_ck = node.connect()
+		t_ck = ThreadQueryExecutor(con_ck, "CHECKPOINT;")
+		t_ck.start()
+		wait_checkpointer_stopevent(node)
+
+		node.safe_psql("UPDATE o_upd SET b = 'bb', d = 'dd' WHERE id = 307;")
+
+		ctl.execute("SELECT pg_stopevent_set('sk_modify_pending', "
+		            "'$applicationName == \"s_upd\"');")
+		ctl.commit()
+		t = ThreadQueryExecutor(con,
+		                        "UPDATE o_upd SET a = a + 1 WHERE id = 307;")
+		t.start()
+		wait_stopevent(node, pid)
+
+		ctl.execute("SELECT pg_stopevent_reset('checkpoint_table_start');")
+		ctl.commit()
+		t_ck.join()
+		ctl.execute("SELECT pg_stopevent_reset('sk_modify_pending');")
+		ctl.commit()
+		t.join()
+		con.commit()
+		con.close()
+		con_ck.close()
+		ctl.close()
 
 		expected = node.execute(CHECK)[0][0]
 		node.stop(['-m', 'immediate'])
