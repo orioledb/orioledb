@@ -2266,11 +2266,11 @@ iterate_internal_page(BTreeSeqScan *scan)
 		{
 			if (DOWNLINK_IS_ON_DISK(downlink))
 			{
-				if (scan->poscan)
-					pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
-
 				if (scan->ordered)
 				{
+					if (scan->poscan)
+						pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
+
 					/*
 					 * Ordered scan: read the on-disk leaf right here, in key
 					 * order, instead of deferring it to the physically-sorted
@@ -2295,6 +2295,14 @@ iterate_internal_page(BTreeSeqScan *scan)
 
 				add_on_disk_downlink(scan, downlink, scan->context.imgReadCsn,
 									 scan->pageFullyInRange);
+
+				/*
+				 * Stay a writer until the downlink is in the shared array:
+				 * switch_to_disk_scan() sorts it once the count drops to
+				 * zero, and a downlink published after that is never read.
+				 */
+				if (scan->poscan)
+					pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
 			}
 			else if (DOWNLINK_IS_IN_MEMORY(downlink))
 			{
