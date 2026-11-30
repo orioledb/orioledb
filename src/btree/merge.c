@@ -26,6 +26,7 @@
 #include "utils/stopevent.h"
 #include "transam/undo.h"
 
+#include "funcapi.h"
 #include "miscadmin.h"
 
 /*
@@ -38,6 +39,23 @@
  * then we will try to merge the node page.
  */
 #define O_MERGE_NODE_FREE_RATIO (0.7)
+
+/*
+ * This backend's merge attempts and why they ended as they did.  Read by
+ * orioledb_merge_stats() in tests.
+ */
+typedef struct
+{
+	int64		attempts;
+	int64		merged;
+	int64		noUndo;			/* no room in the page-level undo log */
+	int64		noRoom;			/* the siblings could not take the page */
+	int64		other;			/* locks, IO, a split or a checkpoint */
+	int64		skippedHint;	/* declined by the page's merge hint */
+	int64		skippedUndo;	/* declined, as the undo log still has no room */
+} OMergeStats;
+
+static OMergeStats mergeStats;
 
 static bool can_be_merged(BTreeDescr *desc, Page left, Page right,
 						  CommitSeqNo csn);
@@ -383,6 +401,12 @@ btree_page_set_merge_hint(Page p, LocationIndex siblingCapacity)
 }
 
 void
+btree_merge_count_skip_undo(void)
+{
+	mergeStats.skippedUndo++;
+}
+
+void
 btree_page_clear_merge_hint(Page p)
 {
 	if (O_PAGE_IS(p, LEAF))
@@ -429,7 +453,9 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 	bool		needsUndo = desc->undoType != UndoLogNone;
 	LocationIndex mergeBound = 0;
 	bool		boundKnown = false;
+	bool		refusedForRoom = false;
 
+	mergeStats.attempts++;
 	if (undoSpaceLacking)
 		*undoSpaceLacking = false;
 
@@ -442,6 +468,7 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 												 false))
 	{
 		/* unable to reserve undo location, no opportunity to resume */
+		mergeStats.noUndo++;
 		if (undoSpaceLacking)
 			*undoSpaceLacking = true;
 		unlock_page(blkno);
@@ -454,6 +481,7 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 	if (level >= ORIOLEDB_MAX_DEPTH)
 	{
+		mergeStats.other++;
 		unlock_page(blkno);
 		if (needsUndo)
 			release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
@@ -520,6 +548,7 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 	 */
 	if (findResult != OFindPageResultSuccess)
 	{
+		mergeStats.other++;
 		if (needsUndo)
 			release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
 		return false;
@@ -765,7 +794,10 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 		{
 			/* The siblings refused the merge: remember that */
 			if (boundKnown)
+			{
 				btree_page_set_merge_hint(target, mergeBound);
+				refusedForRoom = true;
+			}
 			unlock_page(parent_blkno);
 			unlock_page(target_blkno);
 			break;
@@ -792,6 +824,13 @@ btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 	if (needsUndo)
 		release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
+
+	if (success)
+		mergeStats.merged++;
+	else if (refusedForRoom)
+		mergeStats.noRoom++;
+	else
+		mergeStats.other++;
 
 	Assert(!have_locked_pages());
 	return success;
@@ -1026,6 +1065,36 @@ is_page_worth_merging(BTreeDescr *desc, Page p)
 		return true;
 
 	hint = PAGE_GET_MERGE_HINT(p);
-	return hint == 0 ||
-		page_occupied_space(p) <= (hint - 1) * MAXIMUM_ALIGNOF;
+	if (hint == 0 || page_occupied_space(p) <= (hint - 1) * MAXIMUM_ALIGNOF)
+		return true;
+
+	mergeStats.skippedHint++;
+	return false;
+}
+
+PG_FUNCTION_INFO_V1(orioledb_merge_stats);
+
+/*
+ * This backend's merge counters.  Test-only; the SQL function exists only
+ * in IS_DEV builds.
+ */
+Datum
+orioledb_merge_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[7];
+	bool		nulls[7] = {0};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	values[0] = Int64GetDatum(mergeStats.attempts);
+	values[1] = Int64GetDatum(mergeStats.merged);
+	values[2] = Int64GetDatum(mergeStats.noUndo);
+	values[3] = Int64GetDatum(mergeStats.noRoom);
+	values[4] = Int64GetDatum(mergeStats.other);
+	values[5] = Int64GetDatum(mergeStats.skippedHint);
+	values[6] = Int64GetDatum(mergeStats.skippedUndo);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }
