@@ -16,6 +16,7 @@
 #include "orioledb.h"
 
 #include "btree/find.h"
+#include "btree/merge.h"
 #include "btree/split.h"
 #include "btree/page_chunks.h"
 #include "btree/undo.h"
@@ -506,6 +507,8 @@ perform_page_split(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 	o_btree_page_calculate_statistics(desc, left_page);
 	o_btree_page_calculate_statistics(desc, right_page);
+	btree_page_clear_merge_hint(left_page);
+	btree_page_clear_merge_hint(right_page);
 
 	MARK_DIRTY(desc, blkno);
 	MARK_DIRTY(desc, new_blkno);
