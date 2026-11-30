@@ -830,7 +830,9 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 
 		if (!old_field ||
 			(!missingIsNull &&
-			 (!old_field->hasmissing || fieldnum == o_add_column_early_fieldnum)))
+			 (!old_field->hasmissing ||
+			  (RelationGetRelid(rel) == o_add_column_early_reloid &&
+			   fieldnum == o_add_column_early_fieldnum))))
 		{
 			attrmiss = &attrmiss_temp;
 
@@ -854,9 +856,16 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 	 * call override the missing value recorded here (for this column only).
 	 */
 	if (old_field)
+	{
 		o_in_add_column = false;
+		o_add_column_early_reloid = InvalidOid;
+		o_add_column_early_fieldnum = -1;
+	}
 	else
+	{
+		o_add_column_early_reloid = RelationGetRelid(rel);
 		o_add_column_early_fieldnum = fieldnum;
+	}
 
 	oldcxt = MemoryContextSwitchTo(tbl_cxt);
 

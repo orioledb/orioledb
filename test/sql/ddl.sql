@@ -1087,6 +1087,20 @@ ALTER TABLE o_test_domain_add ADD COLUMN e o_d_def DEFAULT 3;
 ALTER TABLE o_test_domain_add ADD COLUMN f o_d_def;
 INSERT INTO o_test_domain_add (a) VALUES (2);
 SELECT * FROM o_test_domain_add ORDER BY a;
+-- SET DEFAULT after ADD COLUMN without DEFAULT must not touch existing rows
+ALTER TABLE o_test_domain_add ALTER COLUMN f SET DEFAULT 9;
+SELECT * FROM o_test_domain_add ORDER BY a;
+CREATE TABLE o_test_domain_add2 (a int PRIMARY KEY) USING orioledb;
+INSERT INTO o_test_domain_add2 VALUES (1);
+ALTER TABLE o_test_domain_add2 ADD COLUMN x int DEFAULT 4;
+CREATE TABLE o_test_domain_add3 (a int PRIMARY KEY) USING orioledb;
+ALTER TABLE o_test_domain_add3 ADD COLUMN g o_d_def;
+ALTER TABLE o_test_domain_add2 ALTER COLUMN x SET DEFAULT 5;
+SELECT * FROM o_test_domain_add2;
+ALTER TABLE o_test_domain_add2 ADD COLUMN y int;
+ALTER TABLE o_test_domain_add2 ALTER COLUMN y SET DEFAULT 5;
+SELECT * FROM o_test_domain_add2;
+DROP TABLE o_test_domain_add2, o_test_domain_add3;
 DROP TABLE o_test_domain_add;
 DROP DOMAIN o_d_plain, o_d_def;
 
