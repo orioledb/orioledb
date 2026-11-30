@@ -677,6 +677,53 @@ class ConcurrentIndexTest(BaseTest):
 			except Exception:
 				pass
 
+	def test_cic_streaming_replica_failing_expr_undo_retain(self):
+		"""
+		Same failing expression as test_cic_streaming_replica_failing_expr.
+		The recovery worker whose build fails must not keep the replica's
+		undo retain location from advancing.
+		"""
+		master = self.node
+		master.start()
+		try:
+			with self.getReplica().start() as replica:
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_cic_bad (a int, b int) USING orioledb;
+					INSERT INTO o_cic_bad VALUES (1, 0);
+					CREATE TABLE o_cic_churn (id int PRIMARY KEY, v int)
+						USING orioledb;
+					INSERT INTO o_cic_churn
+						SELECT i, 0 FROM generate_series(1, 2000) i;
+				""")
+				self.catchup_orioledb(replica)
+
+				_, _, err = master.psql(
+				    "CREATE INDEX CONCURRENTLY o_cic_bad_idx "
+				    "ON o_cic_bad ((a/b));")
+				self.assertIn(b"division by zero", err)
+				master.safe_psql("INSERT INTO o_cic_bad VALUES (5, 1);")
+				self.catchup_orioledb(replica)
+				with open(replica.pg_log_file) as f:
+					log = f.read()
+				self.assertNotIn("unable to start recovery workers", log)
+				self.assertIn("CIC replay: build of BUILDING secondary", log)
+
+				undo_sql = ("SELECT lastUsedLocation, minProcRetainLocation "
+				            "FROM orioledb_get_undo_meta() "
+				            "WHERE undo_type = 'row';")
+				used_before = replica.execute(undo_sql)[0][0]
+				for _ in range(20):
+					master.safe_psql("UPDATE o_cic_churn SET v = v + 1;")
+				self.catchup_orioledb(replica)
+				retain_after = replica.execute(undo_sql)[0][1]
+				self.assertGreater(retain_after, used_before)
+		finally:
+			try:
+				master.stop()
+			except Exception:
+				pass
+
 	def test_cic_streaming_replica_failing_expr(self):
 		"""
 		CIC on the primary may fail at validate-scan when the index

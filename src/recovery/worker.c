@@ -582,6 +582,13 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 											deferred_oids.relnode,
 											edata->message)));
 							FreeErrorData(edata);
+
+							/*
+							 * build_secondary_index() clears the retained
+							 * undo locations only when it succeeds.
+							 */
+							for (int i = 0; i < (int) UndoLogsCount; i++)
+								clear_my_snapshot_retain_location((UndoLogType) i);
 						}
 						PG_END_TRY();
 
