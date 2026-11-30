@@ -656,6 +656,7 @@ typedef struct OIndexDescr OIndexDescr;
 /* ddl.c */
 extern List *reindex_list;
 extern bool o_in_add_column;
+extern Oid	o_add_column_early_reloid;
 extern int	o_add_column_early_fieldnum;
 
 extern void orioledb_setup_ddl_hooks(void);
