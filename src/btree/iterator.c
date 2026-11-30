@@ -1451,7 +1451,7 @@ o_btree_iterator_fetch(BTreeIterator *it, CommitSeqNo *tupleCsn,
 			cmp = o_btree_cmp(desc, &it->prevTuple.tuple, BTreeKeyLeafTuple,
 							  &result, BTreeKeyLeafTuple);
 
-			Assert((IT_IS_FORWARD(it) && cmp < 0) || cmp > 0);
+			Assert(IT_IS_FORWARD(it) ? cmp < 0 : cmp > 0);
 		}
 		copy_fixed_tuple(desc, &it->prevTuple, result);
 	}
