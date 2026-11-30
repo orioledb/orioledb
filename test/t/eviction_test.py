@@ -180,10 +180,28 @@ class EvictionTest(BaseTest):
 		    "	FROM generate_series(1, 20000) g;\n"
 		    "CHECKPOINT;")
 
-	def _victim_resident(self, node):
-		return node.execute(
+	def _victim_resident(self, con):
+		return con.execute(
 		    "SELECT count(*) FROM orioledb_table_pages('o_victim'::regclass);"
 		)[0][0] > 0
+
+	def _load_victim(self, con):
+		"""
+		Read o_victim through its primary key until its tree is loaded.
+
+		A point read loads the tree; a sequential scan of an evicted tree need
+		not.  Nothing keeps the tree loaded after the read, and the pool is
+		full, so whatever loads pages before the check may evict it again:
+		read again then.
+		"""
+		con.execute("SET enable_seqscan = off;")
+		for _ in range(100):
+			self.assertEqual(
+			    con.execute("SELECT v FROM o_victim WHERE id = 1;")[0][0],
+			    'v' * 100)
+			if self._victim_resident(con):
+				return True
+		return False
 
 	def test_eviction_ignores_open_transactions(self):
 		"""
@@ -202,14 +220,9 @@ class EvictionTest(BaseTest):
 		holder = node.connect()
 		try:
 			holder.begin()
-			# A point read through the primary key loads the tree; a
-			# sequential scan of an evicted tree need not.  The pressure below
-			# has to find it resident, or the test proves nothing.
-			holder.execute("SET enable_seqscan = off;")
-			self.assertEqual(
-			    holder.execute("SELECT v FROM o_victim WHERE id = 1;")[0][0],
-			    'v' * 100)
-			self.assertTrue(self._victim_resident(node))
+			# The pressure below has to find the tree resident, or the test
+			# proves nothing.
+			self.assertTrue(self._load_victim(holder))
 
 			evicted = self._press_until(
 			    node, lambda: not self._victim_resident(node), 120)
@@ -310,9 +323,13 @@ class EvictionTest(BaseTest):
 		    "checkpoint_timeout = 1h\n")
 		node.start()
 		self._victim_and_churn(node)
-		# Resident, so that it is its root the pressure evicts.
-		node.execute("SET enable_seqscan = off;"
-		             " SELECT v FROM o_victim WHERE id = 1;")
+		# Resident, so that it is its root the pressure evicts.  And modified
+		# since the last checkpoint: evicting a tree that is not leaves no
+		# evicted data behind, and a checkpoint passes such a tree by without
+		# loading it, so a test waiting for the checkpointer inside it would
+		# wait in vain.
+		node.safe_psql(
+		    "UPDATE o_victim SET v = repeat('u', 100) WHERE id = 1;")
 		return node
 
 	def test_eviction_waits_for_checkpointer(self):
@@ -333,8 +350,9 @@ class EvictionTest(BaseTest):
 		try:
 			chkp = Thread(target=lambda: node.safe_psql('CHECKPOINT;'))
 			chkp.start()
-			if not self._wait_parked(ctrl, 'checkpoint_index_start', []):
-				self.skipTest("checkpointer never reached the victim")
+			self.assertTrue(
+			    self._wait_parked(ctrl, 'checkpoint_index_start', []),
+			    "checkpointer never reached the victim")
 
 			presser, stop, failed = self._start_pressure(node)
 			deadline = time.time() + 20
