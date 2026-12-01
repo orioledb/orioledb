@@ -443,14 +443,24 @@ class EvictionTest(BaseTest):
 		info, then walk_page_evict_root() sends the invalidation message.
 		Between the two, the checkpointer's descriptor cache still holds
 		the old rootInfo pointing to the freed meta page.  Without the
-		fix in o_btree_load_shmem_checkpoint_start, the checkpoint uses
-		the stale meta page and corrupts data or crashes.
+		fix in o_btree_load_shmem_checkpoint_start, the checkpointer
+		reaches init_seq_buf_pages with a meta page that belongs to
+		another tree, hitting Assert("!OInMemoryBlknoIsValid(pages[0])").
+		When the assert fires it takes down the checkpointer, which
+		restarts the whole cluster.
+
+		The freed meta page is quickly reused under pool pressure, so the
+		data the checkpointer reads as seq-buf state is really tuple data
+		from another tree.  On a non-assert build this can silently
+		corrupt pages on disk, which later surfaces as
+		Assert("blkno < orioledb_buffers_count") in orioledb_tbl_check.
 		"""
 		node = self._eviction_node()
 		ctrl = node.connect()
 		presser = None
 		chkp = None
 		done = []
+		chkp_err = []
 		try:
 			ctrl.execute("SELECT pg_stopevent_set('evict_before_invalidation',"
 			             " '$.treeName == \"o_victim_pkey\"');")
@@ -463,28 +473,41 @@ class EvictionTest(BaseTest):
 				    f"no eviction of the victim parked: {failed[:1]}")
 
 			def checkpoint():
-				node.safe_psql('CHECKPOINT;')
-				done.append(True)
+				try:
+					node.safe_psql('CHECKPOINT;')
+					done.append(True)
+				except Exception as e:  # noqa: BLE001
+					chkp_err.append(e)
 
 			chkp = Thread(target=checkpoint)
 			chkp.start()
 			chkp.join(timeout=self.PARK_TIMEOUT)
 		finally:
-			ctrl.execute(
-			    "SELECT pg_stopevent_reset('evict_before_invalidation');")
+			try:
+				ctrl.execute(
+				    "SELECT pg_stopevent_reset('evict_before_invalidation');")
+			except Exception:  # noqa: BLE001 - server may have crashed
+				pass
 			if presser is not None:
 				presser.join(timeout=self.PARK_TIMEOUT)
 			if chkp is not None:
 				chkp.join(timeout=self.PARK_TIMEOUT)
-			ctrl.close()
+			try:
+				ctrl.close()
+			except Exception:  # noqa: BLE001
+				pass
 
+		self.assertEqual(chkp_err, [],
+		                 f"checkpoint crashed the server: {chkp_err}")
 		self.assertEqual(done, [True])
 		self.assertEqual(
 		    node.execute("SELECT count(*), sum(id) FROM o_victim"
 		                 " WHERE id > 0;")[0], (20, 210))
-		self.assertTrue(
-		    node.execute("SELECT orioledb_tbl_check('o_victim'::regclass);")[0]
-		    [0])
+		for table in ('o_victim', 'o_churn'):
+			self.assertTrue(
+			    node.execute(
+			        f"SELECT orioledb_tbl_check('{table}'::regclass);")[0][0],
+			    f"{table} failed tbl_check after checkpoint")
 		node.stop()
 
 	def test_writer_waits_for_eviction(self):
