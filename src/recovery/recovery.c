@@ -1661,7 +1661,92 @@ o_recovery_pause_sync(void)
 								pg_atomic_read_u64(&worker_ptrs[i].commitPtr));
 	}
 
+	/* Log pre-drain state for flake diagnosis. */
+	{
+		XLogRecPtr	pre_drain_ptr = recovery_get_current_ptr();
+		CommitSeqNo pre_drain_csn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
+
+		elog(WARNING, "o_recovery_pause_sync: pre-drain current_ptr=%X/%X "
+			 "recovery_ptr=%X/%X nextCSN=" UINT64_FORMAT
+			 " finished_list_empty=%d",
+			 LSN_FORMAT_ARGS(pre_drain_ptr),
+			 LSN_FORMAT_ARGS(pg_atomic_read_u64(recovery_ptr)),
+			 pre_drain_csn,
+			 dlist_is_empty(&finished_list));
+
+		if (!dlist_is_empty(&finished_list))
+		{
+			dlist_iter	pre_iter;
+
+			dlist_foreach(pre_iter, &finished_list)
+			{
+				RecoveryXidState *fl_state = dlist_container(RecoveryXidState,
+															 finished_list_node,
+															 pre_iter.cur);
+
+				elog(WARNING, "o_recovery_pause_sync: pre-drain entry oxid="
+					 UINT64_FORMAT " ptr=%X/%X csn=" UINT64_FORMAT,
+					 fl_state->oxid, LSN_FORMAT_ARGS(fl_state->ptr),
+					 fl_state->csn);
+			}
+		}
+	}
+
 	update_proc_retain_undo_location(-1);
+
+	/* Log post-drain state. */
+	{
+		CommitSeqNo post_drain_csn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
+
+		elog(WARNING, "o_recovery_pause_sync: post-drain nextCSN="
+			 UINT64_FORMAT " finished_list_empty=%d",
+			 post_drain_csn,
+			 dlist_is_empty(&finished_list));
+	}
+
+	if (!dlist_is_empty(&finished_list))
+	{
+		dlist_iter	fl_iter;
+		XLogRecPtr	fl_listPtr = recovery_get_current_ptr();
+
+		dlist_foreach(fl_iter, &finished_list)
+		{
+			RecoveryXidState *fl_state = dlist_container(RecoveryXidState,
+														 finished_list_node,
+														 fl_iter.cur);
+
+			elog(WARNING, "o_recovery_pause_sync: undrained oxid="
+				 UINT64_FORMAT " ptr=%X/%X csn=" UINT64_FORMAT
+				 " listPtr=%X/%X",
+				 fl_state->oxid, LSN_FORMAT_ARGS(fl_state->ptr),
+				 fl_state->csn, LSN_FORMAT_ARGS(fl_listPtr));
+		}
+	}
+
+	/* Verify CSN assignment for all tracked oxids. */
+	{
+		HASH_SEQ_STATUS hash_seq;
+		RecoveryXidState *state;
+
+		hash_seq_init(&hash_seq, recovery_xid_state_hash);
+		while ((state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)
+		{
+			CommitSeqNo stored_csn;
+
+			if (state->in_finished_list)
+				continue;
+
+			stored_csn = oxid_get_csn(state->oxid, false);
+			if (stored_csn == COMMITSEQNO_INPROGRESS &&
+				state->csn != COMMITSEQNO_INPROGRESS)
+			{
+				elog(WARNING, "o_recovery_pause_sync: oxid=" UINT64_FORMAT
+					 " state->csn=" UINT64_FORMAT " but stored csn="
+					 UINT64_FORMAT " (INPROGRESS after drain)",
+					 state->oxid, state->csn, stored_csn);
+			}
+		}
+	}
 
 	ptr = pg_atomic_read_u64(recovery_ptr);
 	if (XLogRecPtrIsValid(ptr))
