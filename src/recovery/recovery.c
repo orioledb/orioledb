@@ -61,6 +61,7 @@
 #include "postmaster/startup.h"
 #include "pgstat.h"
 #include "replication/message.h"
+#include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/shm_mq.h"
 #include "storage/standby.h"
@@ -4156,14 +4157,14 @@ cleanup_database_old_files_cb(Oid tablespace, Oid dbOid,
 	struct dirent *file;
 	bool		fsync_db_dir = false;
 
-	dir = opendir(db_path);
+	dir = AllocateDir(db_path);
 	if (dir == NULL)
 		return;
 
 	while (errno = 0, (file = readdir(dir)) != NULL)
 		fsync_db_dir |= cleanup_old_file(tablespace, dbOid, db_path,
 										 file->d_name, c);
-	closedir(dir);
+	FreeDir(dir);
 	if (fsync_db_dir)
 		fsync_fname_ext(db_path, true, false, FATAL);
 }

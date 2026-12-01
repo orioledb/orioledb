@@ -24,6 +24,7 @@
 #include "common/relpath.h"
 #include "nodes/miscnodes.h"
 #include "recovery/recovery.h"
+#include "storage/fd.h"
 #include "utils/syscache.h"
 
 #include <sys/stat.h>
@@ -86,7 +87,7 @@ o_tablespaces_foreach_prefix(OTablespacesPrefixCallback callback, void *arg,
 	strlcat(path, ORIOLEDB_DATA_DIR, MAXPGPATH);
 	callback(DEFAULTTABLESPACE_OID, path, arg);
 
-	dir = opendir(PG_TBLSPC_DIR);
+	dir = AllocateDir(PG_TBLSPC_DIR);
 	if (dir == NULL)
 	{
 		ereport(elevel,
@@ -168,7 +169,7 @@ o_tablespaces_foreach_prefix(OTablespacesPrefixCallback callback, void *arg,
 		callback(tablespace, path, arg);
 	}
 	saved_errno = errno;
-	closedir(dir);
+	FreeDir(dir);
 	if (saved_errno != 0)
 	{
 		errno = saved_errno;
@@ -188,7 +189,7 @@ o_tablespace_foreach_database(Oid tablespace, const char *prefix,
 	struct dirent *file;
 	int			saved_errno;
 
-	dir = opendir(prefix);
+	dir = AllocateDir(prefix);
 	if (dir == NULL)
 		return false;
 
@@ -206,7 +207,7 @@ o_tablespace_foreach_database(Oid tablespace, const char *prefix,
 	}
 
 	saved_errno = errno;
-	closedir(dir);
+	FreeDir(dir);
 	if (saved_errno != 0)
 	{
 		errno = saved_errno;

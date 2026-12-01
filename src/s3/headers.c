@@ -30,6 +30,7 @@
 #include "common/hashfn.h"
 #include "common/pg_prng.h"
 #include "pgstat.h"
+#include "storage/fd.h"
 
 #define S3_HEADER_BUFFERS_PER_GROUP 4
 #define S3_HEADER_BUFFERS_PER_GROUP_NUM_BITS 2
@@ -1063,13 +1064,13 @@ iterate_database_files_cb(Oid tablespace, Oid dbOid, const char *db_path,
 	DIR		   *dir;
 	struct dirent *file;
 
-	dir = opendir(db_path);
+	dir = AllocateDir(db_path);
 	if (dir == NULL)
 		return;
 
 	while (errno = 0, (file = readdir(dir)) != NULL)
 		iterate_file(tablespace, dbOid, file->d_name, files_arg->callback);
-	closedir(dir);
+	FreeDir(dir);
 }
 
 static void
