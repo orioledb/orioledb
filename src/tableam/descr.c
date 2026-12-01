@@ -651,6 +651,14 @@ o_btree_load_shmem_checkpoint_start(BTreeDescr *desc)
 	key.tablespace = desc->oids.spcoid;
 	LWLockRelease(acquire_shared_root_info_insert_lock(&key));
 
+	/*
+	 * The cached descriptor may still point to a meta page freed by an
+	 * eviction whose invalidation message has not arrived yet.  Force a fresh
+	 * shared-root-info lookup.
+	 */
+	desc->rootInfo.rootPageBlkno = OInvalidInMemoryBlkno;
+	desc->rootInfo.metaPageBlkno = OInvalidInMemoryBlkno;
+
 	return o_btree_load_shmem_internal(desc, false);
 }
 
