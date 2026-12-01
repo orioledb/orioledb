@@ -1,0 +1,111 @@
+name: extent-hunt
+
+# Hunts the o_churn corruption behind the evict_stale_descr_test failures:
+# every cell repeats testgrescheck_part_1 with orioledb.debug_check_extent_alloc
+# on, and keeps the data directory of the first failure.
+
+on:
+  push:
+    branches: ["akorotkov/extent-double-alloc-hunt"]
+  workflow_dispatch:
+    inputs:
+      copies:
+        description: 'Jobs per matrix cell'
+        required: false
+        default: '2'
+      passes:
+        description: 'testgrescheck_part_1 passes per job'
+        required: false
+        default: '4'
+
+permissions:
+  contents: read
+
+jobs:
+  matrix:
+    runs-on: blacksmith-2vcpu-ubuntu-2404
+    outputs:
+      matrix: ${{ steps.gen.outputs.matrix }}
+    steps:
+      - id: gen
+        shell: python
+        env:
+          COPIES: ${{ github.event.inputs.copies || '2' }}
+        run: |
+          import itertools, json, os
+          copies = max(1, int(os.environ["COPIES"] or 1))
+          cells = [
+              {"cpu": cpu, "compiler": comp, "pg_version": pg,
+               "check_type": ct, "run": run}
+              for (cpu, comp), pg, ct, run in itertools.product(
+                  [("amd64", "gcc"), ("arm64", "clang")], [16, 17, 18],
+                  ["normal", "check_page"], range(1, copies + 1))
+          ]
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"matrix={json.dumps({'include': cells})}\n")
+
+  hunt:
+    needs: matrix
+    name: "hunt (${{ matrix.cpu }}, ${{ matrix.pg_version }}, ${{ matrix.compiler }}, ${{ matrix.check_type }}) #${{ matrix.run }}"
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.matrix.outputs.matrix) }}
+    runs-on: ${{ matrix.cpu == 'arm64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'blacksmith-8vcpu-ubuntu-2404' }}
+    env:
+      LLVM_VER: 18
+      CPU: ${{ matrix.cpu }}
+      CHECK_TYPE: ${{ matrix.check_type }}
+      PG_VERSION: ${{ matrix.pg_version }}
+      COMPILER: ${{ matrix.compiler }}
+    steps:
+      - name: Checkout extension code into workspace directory
+        uses: actions/checkout@v6
+        with:
+          path: orioledb
+
+      - name: Get the required tag name
+        shell: bash
+        run: |
+          echo "PGTAG=$(grep '^${{ matrix.pg_version }}: ' orioledb/.pgtags | cut -d' ' -f2-)" >> $GITHUB_ENV
+
+      - name: Checkout PostgreSQL code into workspace directory
+        uses: actions/checkout@v6
+        with:
+          repository: orioledb/postgres
+          ref: ${{ env.PGTAG }}
+          path: postgresql
+
+      - name: Setup prerequisites
+        run: bash ./orioledb/ci/setup/prerequisites.sh
+
+      - name: Build
+        run: bash ./orioledb/ci/setup/build.sh
+
+      - name: Install post build prerequisites
+        run: bash ./orioledb/ci/setup/post_build_prerequisites.sh
+
+      - name: Hunt
+        timeout-minutes: 300
+        env:
+          PASSES: ${{ github.event.inputs.passes || '4' }}
+        run: bash ./orioledb/ci/extent_hunt.sh
+
+      - name: Check output
+        run: bash ./orioledb/ci/check_output.sh
+        if: ${{ failure() }}
+
+      - name: Upload the failed test with its data directory
+        uses: actions/upload-artifact@v7
+        if: ${{ failure() }}
+        with:
+          name: hunt_${{ matrix.pg_version }}_${{ matrix.cpu }}_${{ matrix.check_type }}_r${{ matrix.run }}
+          path: |
+            ./orioledb/hunt/
+            ./orioledb/test/tmp_check_t/evict_stale_descr-*/
+            ./orioledb/test/tmp_check_t/*/logs/*log
+          retention-days: 21
+          if-no-files-found: ignore
+
+      - name: Show stuck processes
+        run: bash ./orioledb/ci/list_stuck.sh
+        if: ${{ always() }}
