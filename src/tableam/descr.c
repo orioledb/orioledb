@@ -653,11 +653,12 @@ o_btree_load_shmem_checkpoint_start(BTreeDescr *desc)
 
 	/*
 	 * The cached descriptor may still point to a meta page freed by an
-	 * eviction whose invalidation message has not arrived yet.  Force a fresh
-	 * shared-root-info lookup.
+	 * eviction whose invalidation message has not arrived yet.  Detect this
+	 * via the meta page change count and force a fresh shared-root-info
+	 * lookup only when needed.
 	 */
-	desc->rootInfo.rootPageBlkno = OInvalidInMemoryBlkno;
-	desc->rootInfo.metaPageBlkno = OInvalidInMemoryBlkno;
+	if (!BTREE_META_PAGE_IS_OURS(desc))
+		forget_stale_tree_incarnation(desc);
 
 	return o_btree_load_shmem_internal(desc, false);
 }
