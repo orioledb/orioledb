@@ -54,8 +54,17 @@ typedef struct
 	BTreeDescr *desc;
 	bool		hasError;
 	bool		emit_transient_notices;
+
+	/*
+	 * A page the walk had to unlock changed meanwhile, so the walk's position
+	 * in it means nothing any more.
+	 */
+	bool		treeChanged;
 	OBTreeFindPageContext context;
 } BTreeCheckStatus;
+
+/* How many times check_btree() walks again while the tree keeps changing */
+#define CHECK_WALK_MAX_ATTEMPTS 100
 
 static int	file_extent_cmp(const void *p1, const void *p2);
 static void check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
@@ -87,6 +96,7 @@ check_btree(BTreeDescr *desc, bool force_file_check, bool wait_for_checkpoint)
 	bool		is_compressed = OCompressIsValid(desc->compress);
 	uint32		checkpoint_number = 0;
 	bool		copy_blkno;
+	int			attempt;
 
 	memset(&status, 0, sizeof(BTreeCheckStatus));
 	memset(&free_extents, 0, sizeof(ExtentsArray));
@@ -103,43 +113,60 @@ check_btree(BTreeDescr *desc, bool force_file_check, bool wait_for_checkpoint)
 	status.emit_transient_notices = !wait_for_checkpoint;
 	init_page_find_context(&status.context, desc, COMMITSEQNO_INPROGRESS, BTREE_PAGE_FIND_MODIFY);
 
-	/*
-	 * get_checkpoint_number() returns false while the checkpointer holds the
-	 * per-tree state.  With wait_for_checkpoint, retry until it moves past;
-	 * otherwise the caller is a debug entry point and gets the legacy NOTICE.
-	 */
-	while (!get_checkpoint_number(desc, desc->rootInfo.rootPageBlkno,
-								  &checkpoint_number, &copy_blkno))
+	for (attempt = 1;; attempt++)
 	{
-		if (!wait_for_checkpoint)
+		/*
+		 * get_checkpoint_number() returns false while the checkpointer holds
+		 * the per-tree state.  With wait_for_checkpoint, retry until it moves
+		 * past; otherwise the caller is a debug entry point and gets the
+		 * legacy NOTICE.
+		 */
+		while (!get_checkpoint_number(desc, desc->rootInfo.rootPageBlkno,
+									  &checkpoint_number, &copy_blkno))
 		{
-			elog(NOTICE, "Tree is under checkpoint now");
-			return false;
+			if (!wait_for_checkpoint)
+			{
+				elog(NOTICE, "Tree is under checkpoint now");
+				return false;
+			}
+
+			/*
+			 * Holding the per-tree lock here would block the checkpointer we
+			 * are waiting on, so drop it across the latch wait and reacquire
+			 * after. Sys trees serialize against the checkpointer via
+			 * oSysTreesLock.
+			 */
+			if (is_sys_tree)
+				LWLockRelease(&checkpoint_state->oSysTreesLock);
+			else
+				o_tables_rel_unlock_extended(&desc->oids, AccessExclusiveLock, true);
+			(void) WaitLatch(MyLatch,
+							 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
+							 10L, WAIT_EVENT_PG_SLEEP);
+			ResetLatch(MyLatch);
+			CHECK_FOR_INTERRUPTS();
+			if (is_sys_tree)
+				LWLockAcquire(&checkpoint_state->oSysTreesLock, LW_EXCLUSIVE);
+			else
+				o_tables_rel_lock_extended(&desc->oids, AccessExclusiveLock, true);
 		}
 
-		/*
-		 * Holding the per-tree lock here would block the checkpointer we are
-		 * waiting on, so drop it across the latch wait and reacquire after.
-		 * Sys trees serialize against the checkpointer via oSysTreesLock.
-		 */
-		if (is_sys_tree)
-			LWLockRelease(&checkpoint_state->oSysTreesLock);
-		else
-			o_tables_rel_unlock_extended(&desc->oids, AccessExclusiveLock, true);
-		(void) WaitLatch(MyLatch,
-						 WL_LATCH_SET | WL_TIMEOUT | WL_EXIT_ON_PM_DEATH,
-						 10L, WAIT_EVENT_PG_SLEEP);
-		ResetLatch(MyLatch);
-		CHECK_FOR_INTERRUPTS();
-		if (is_sys_tree)
-			LWLockAcquire(&checkpoint_state->oSysTreesLock, LW_EXCLUSIVE);
-		else
-			o_tables_rel_lock_extended(&desc->oids, AccessExclusiveLock, true);
+		Assert(checkpoint_number > 0);
+
+		status.treeChanged = false;
+		check_walk_btree(&status, desc->rootInfo.rootPageBlkno, OInvalidInMemoryBlkno);
+		if (!status.treeChanged)
+			break;
+
+		if (attempt >= CHECK_WALK_MAX_ATTEMPTS)
+		{
+			elog(NOTICE, "BTree kept changing while being checked");
+			status.hasError = true;
+			break;
+		}
+		status.hasError = false;
+		status.busy.size = status.busy.blocksCount = 0;
 	}
-
-	Assert(checkpoint_number > 0);
-
-	check_walk_btree(&status, desc->rootInfo.rootPageBlkno, OInvalidInMemoryBlkno);
 
 	if (status.hasError)
 		return false;
@@ -658,6 +685,23 @@ add_extent(ExtentsArray *arr, FileExtent extent)
 	arr->blocksCount += extent.len;
 }
 
+/*
+ * Points loc to the item of non-leaf page p holding the given downlink.
+ */
+static bool
+find_downlink(Page p, uint64 downlink, BTreePageItemLocator *loc)
+{
+	BTREE_PAGE_FOREACH_ITEMS(p, loc)
+	{
+		BTreeNonLeafTuphdr *tuphdr;
+
+		tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(p, loc);
+		if (tuphdr->downlink == downlink)
+			return true;
+	}
+	return false;
+}
+
 static void
 check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 				 OInMemoryBlkno parentPagenum)
@@ -691,6 +735,14 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 		}
 	}
 
+	/*
+	 * Both descending into a child and loading one unlock this page, and
+	 * whatever runs meanwhile -- including the page pool maintenance our own
+	 * loads trigger -- may merge its children or move or free it.  A locator
+	 * kept across that may point anywhere, even past the page, so find the
+	 * position again, or give up the walk if that is impossible:
+	 * check_btree() starts it again.
+	 */
 	if (!O_PAGE_IS(p, LEAF))
 	{
 		BTreePageItemLocator loc;
@@ -703,8 +755,25 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 
 			if (DOWNLINK_IS_IN_MEMORY(tuphdr->downlink))
 			{
-				check_walk_btree(status, DOWNLINK_GET_IN_MEMORY_BLKNO(tuphdr->downlink),
+				uint32		changeCount = O_PAGE_GET_CHANGE_COUNT(p);
+				uint64		downlink = tuphdr->downlink;
+
+				check_walk_btree(status, DOWNLINK_GET_IN_MEMORY_BLKNO(downlink),
 								 blkno);
+				if (status->treeChanged)
+					break;
+
+				/*
+				 * The child stayed locked until this page was locked again,
+				 * so its downlink must still be here, unless this page was
+				 * freed.
+				 */
+				if (O_PAGE_GET_CHANGE_COUNT(p) != changeCount ||
+					!find_downlink(p, downlink, &loc))
+				{
+					status->treeChanged = true;
+					break;
+				}
 			}
 			else if (DOWNLINK_IS_IN_IO(tuphdr->downlink))
 			{
@@ -715,6 +784,18 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 			{
 				context->items[context->index].locator = loc;
 				load_page(context);
+
+				/*
+				 * load_page() found this page again and left it locked, with
+				 * the locator pointing to the loaded child.
+				 */
+				if (context->items[context->index].blkno != blkno)
+				{
+					status->treeChanged = true;
+					blkno = context->items[context->index].blkno;
+					break;
+				}
+				loc = context->items[context->index].locator;
 				continue;
 			}
 			BTREE_PAGE_LOCATOR_NEXT(p, &loc);
