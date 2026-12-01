@@ -67,6 +67,7 @@ typedef enum
 	OReadPageResultChecksumFailed
 } OReadPageResult;
 
+extern void forget_stale_tree_incarnation(BTreeDescr *desc);
 extern OReadPageResult read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink, FileExtent *extent);
 extern void load_page(OBTreeFindPageContext *context);
 extern uint64 perform_page_io(BTreeDescr *desc, OInMemoryBlkno blkno,

@@ -16,6 +16,7 @@
 #include "orioledb.h"
 
 #include "btree/find.h"
+#include "btree/io.h"
 #include "btree/page_chunks.h"
 #include "btree/undo.h"
 #include "recovery/recovery.h"
@@ -1120,10 +1121,7 @@ o_btree_load_shmem_pinned(BTreeDescr *desc)
 		first = false;
 
 		CHECK_FOR_INTERRUPTS();
-		desc->rootInfo.rootPageBlkno = OInvalidInMemoryBlkno;
-		desc->rootInfo.metaPageBlkno = OInvalidInMemoryBlkno;
-		desc->rootInfo.rootPageChangeCount = 0;
-		desc->rootInfo.metaPageChangeCount = 0;
+		forget_stale_tree_incarnation(desc);
 		o_btree_load_shmem(desc);
 	}
 }

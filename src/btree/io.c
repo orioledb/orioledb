@@ -2057,7 +2057,7 @@ prewrite_image_check(Page p)
  * messages, and it reaches pages from the clock sweep rather than through a
  * descent.
  */
-static void
+void
 forget_stale_tree_incarnation(BTreeDescr *desc)
 {
 	desc->rootInfo.rootPageBlkno = OInvalidInMemoryBlkno;
