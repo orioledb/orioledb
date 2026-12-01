@@ -565,6 +565,7 @@ extern XLogRecPtr replay_until_lsn;
 extern XLogRecPtr debug_recovery_crash_lsn;
 extern int	debug_commit_window_ms;
 extern bool debug_checkpoint_error;
+extern bool debug_check_extent_alloc;
 #endif
 
 /* For page eviction/read checkpoint test only */

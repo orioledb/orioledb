@@ -1163,6 +1163,117 @@ get_free_disk_offset(BTreeDescr *desc)
 	return result;
 }
 
+#ifdef IS_DEV
+
+static inline bool
+file_extents_overlap(FileExtent a, FileExtent b)
+{
+	return a.off < b.off + b.len && b.off < a.off + a.len;
+}
+
+/*
+ * Look for a page of desc's tree that still uses the extent just allocated:
+ * a resident page written there, or an internal page whose downlink points
+ * there.  Either means the extent is handed out twice.  Pages are read
+ * without locks, so a hit is re-read from the live page before it is
+ * reported.
+ */
+static void
+debug_check_extent_unused(BTreeDescr *desc, FileExtent *extent)
+{
+	OInMemoryBlkno blkno;
+	char		img[ORIOLEDB_BLCKSZ];
+	BTreeMetaPage *meta = BTREE_GET_META(desc);
+
+	if (!BTREE_META_PAGE_IS_OURS(desc))
+		elog(PANIC, "extent (%lu, %u) of tree (%u, %u, %u) allocated through "
+			 "meta page %u, which belongs to another tree now",
+			 (unsigned long) extent->off, (unsigned) extent->len,
+			 desc->oids.datoid, desc->oids.reloid, desc->oids.relnode,
+			 desc->rootInfo.metaPageBlkno);
+
+	for (blkno = 0; blkno < orioledb_buffers_count; blkno++)
+	{
+		OrioleDBPageDesc *page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
+		Page		p = O_GET_IN_MEMORY_PAGE(blkno);
+		BTreePageItemLocator loc;
+		uint64		state1,
+					state2;
+		FileExtent	pageExtent;
+
+		if (page_desc->oids.datoid != desc->oids.datoid ||
+			page_desc->oids.relnode != desc->oids.relnode ||
+			page_desc->type != desc->type)
+			continue;
+
+		/* the page being written holds the new extent already */
+		pageExtent = page_desc->fileExtent;
+		if (&page_desc->fileExtent != extent &&
+			FileExtentIsValid(pageExtent) &&
+			file_extents_overlap(pageExtent, *extent))
+		{
+			pg_read_barrier();
+			if (page_desc->oids.relnode == desc->oids.relnode &&
+				page_desc->fileExtent.off == pageExtent.off &&
+				page_desc->fileExtent.len == pageExtent.len)
+				elog(PANIC, "extent (%lu, %u) of tree (%u, %u, %u) is also the "
+					 "extent of resident page %u (numFreeBlocks " UINT64_FORMAT
+					 ", datafileLength " UINT64_FORMAT ", free buf %u)",
+					 (unsigned long) extent->off, (unsigned) extent->len,
+					 desc->oids.datoid, desc->oids.reloid, desc->oids.relnode,
+					 blkno, pg_atomic_read_u64(&meta->numFreeBlocks),
+					 pg_atomic_read_u64(&meta->datafileLength[0]),
+					 meta->freeBuf.tag.num);
+		}
+
+		state1 = pg_atomic_read_u64(&O_PAGE_HEADER(p)->state);
+		if (O_PAGE_STATE_READ_IS_BLOCKED(state1))
+			continue;
+		pg_read_barrier();
+		memcpy(img, p, ORIOLEDB_BLCKSZ);
+		pg_read_barrier();
+		state2 = pg_atomic_read_u64(&O_PAGE_HEADER(p)->state);
+		if ((state1 & PAGE_STATE_CHANGE_COUNT_MASK) !=
+			(state2 & PAGE_STATE_CHANGE_COUNT_MASK) ||
+			O_PAGE_STATE_READ_IS_BLOCKED(state2) ||
+			page_desc->oids.relnode != desc->oids.relnode ||
+			O_PAGE_IS(img, LEAF))
+			continue;
+
+		BTREE_PAGE_FOREACH_ITEMS(img, &loc)
+		{
+			BTreeNonLeafTuphdr *tuphdr;
+			FileExtent	childExtent;
+			uint64		downlink;
+
+			tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(img, &loc);
+			downlink = tuphdr->downlink;
+			if (!DOWNLINK_IS_ON_DISK(downlink))
+				continue;
+			childExtent.off = DOWNLINK_GET_DISK_OFF(downlink);
+			childExtent.len = DOWNLINK_GET_DISK_LEN(downlink);
+			if (!file_extents_overlap(childExtent, *extent))
+				continue;
+
+			/* confirm on the live page */
+			tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(p, &loc);
+			if (tuphdr->downlink == downlink &&
+				page_desc->oids.relnode == desc->oids.relnode)
+				elog(PANIC, "extent (%lu, %u) of tree (%u, %u, %u) is also "
+					 "referenced by a downlink of internal page %u "
+					 "(numFreeBlocks " UINT64_FORMAT ", datafileLength "
+					 UINT64_FORMAT ", free buf %u)",
+					 (unsigned long) extent->off, (unsigned) extent->len,
+					 desc->oids.datoid, desc->oids.reloid, desc->oids.relnode,
+					 blkno, pg_atomic_read_u64(&meta->numFreeBlocks),
+					 pg_atomic_read_u64(&meta->datafileLength[0]),
+					 meta->freeBuf.tag.num);
+		}
+	}
+}
+
+#endif							/* IS_DEV */
+
 /*
  * Fills free file extent for B-tree.
  *
@@ -1230,6 +1341,11 @@ get_free_disk_extent(BTreeDescr *desc, uint32 chkpNum,
 		*extent = get_extent(desc, FileExtentLen(page_size));
 	}
 	pg_atomic_fetch_add_u64(&BTREE_GET_META(desc)->extentsChangeCount, 1);
+
+#ifdef IS_DEV
+	if (debug_check_extent_alloc && FileExtentIsValid(*extent))
+		debug_check_extent_unused(desc, extent);
+#endif
 
 	return FileExtentIsValid(*extent);
 }

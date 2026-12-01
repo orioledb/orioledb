@@ -83,6 +83,9 @@ class EvictStaleDescrTest(BaseTest):
 		    # small enough to drive the pool into either mode on demand.
 		    "orioledb.main_buffers = 8MB\n"
 		    "orioledb.bgwriter_num_workers = 1\n"
+		    # Catch a file extent handed out twice when it happens, not in
+		    # the orioledb_tbl_check() at the end.
+		    "orioledb.debug_check_extent_alloc = true\n"
 		    "checkpoint_timeout = 1h\n"
 		    "max_wal_size = 4GB\n")
 		self.reasons = {

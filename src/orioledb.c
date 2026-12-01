@@ -183,6 +183,7 @@ XLogRecPtr	debug_recovery_crash_lsn = InvalidXLogRecPtr;
 static char *debug_recovery_crash_lsn_string;
 int			debug_commit_window_ms = 0;
 bool		debug_checkpoint_error = false;
+bool		debug_check_extent_alloc = false;
 #endif
 
 /* For page eviction/read checkpoint test only */
@@ -1398,6 +1399,18 @@ _PG_init(void)
 							 " checkpoint leaves behind.  Never set this on a"
 							 " real cluster.",
 							 &debug_checkpoint_error,
+							 false,
+							 PGC_SIGHUP,
+							 0,
+							 NULL,
+							 NULL,
+							 NULL);
+	DefineCustomBoolVariable("orioledb.debug_check_extent_alloc",
+							 "Checks that a newly allocated file extent is not in"
+							 " use by a page of the same tree.",
+							 "Scans the whole page pool on every allocation, so"
+							 " it is for tests only.",
+							 &debug_check_extent_alloc,
 							 false,
 							 PGC_SIGHUP,
 							 0,
