@@ -55,6 +55,12 @@ typedef struct
 	BTreeDescr *desc;
 	bool		hasError;
 	bool		emit_transient_notices;
+
+	/*
+	 * A page the walk had to unlock changed meanwhile, so the walk's position
+	 * in it means nothing any more.
+	 */
+	bool		treeChanged;
 	OBTreeFindPageContext context;
 } BTreeCheckStatus;
 
@@ -166,7 +172,21 @@ check_btree(BTreeDescr *desc, bool force_file_check, bool wait_for_checkpoint)
 		/* Fix for S3 mode */
 		data_file_len = pg_atomic_read_u64(&metaPageBlkno->datafileLength[0]);
 
+		status.treeChanged = false;
 		check_walk_btree(&status, desc->rootInfo.rootPageBlkno, OInvalidInMemoryBlkno);
+
+		if (status.treeChanged)
+		{
+			if (attempt >= CHECK_EXTENTS_MAX_ATTEMPTS)
+			{
+				elog(NOTICE, "BTree kept changing while being checked");
+				status.hasError = true;
+				break;
+			}
+			status.hasError = false;
+			status.busy.size = status.busy.blocksCount = 0;
+			continue;
+		}
 
 		if (status.hasError)
 			return false;
@@ -856,6 +876,23 @@ add_extent(ExtentsArray *arr, FileExtent extent)
 	arr->blocksCount += extent.len;
 }
 
+/*
+ * Points loc to the item of non-leaf page p holding the given downlink.
+ */
+static bool
+find_downlink(Page p, uint64 downlink, BTreePageItemLocator *loc)
+{
+	BTREE_PAGE_FOREACH_ITEMS(p, loc)
+	{
+		BTreeNonLeafTuphdr *tuphdr;
+
+		tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(p, loc);
+		if (tuphdr->downlink == downlink)
+			return true;
+	}
+	return false;
+}
+
 static void
 check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 				 OInMemoryBlkno parentPagenum)
@@ -889,6 +926,14 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 		}
 	}
 
+	/*
+	 * Both descending into a child and loading one unlock this page, and
+	 * whatever runs meanwhile -- including the page pool maintenance our own
+	 * loads trigger -- may merge its children or move or free it.  A locator
+	 * kept across that may point anywhere, even past the page, so find the
+	 * position again, or give up the walk if that is impossible:
+	 * check_btree() starts it again.
+	 */
 	if (!O_PAGE_IS(p, LEAF))
 	{
 		BTreePageItemLocator loc;
@@ -901,8 +946,25 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 
 			if (DOWNLINK_IS_IN_MEMORY(tuphdr->downlink))
 			{
-				check_walk_btree(status, DOWNLINK_GET_IN_MEMORY_BLKNO(tuphdr->downlink),
+				uint32		changeCount = O_PAGE_GET_CHANGE_COUNT(p);
+				uint64		downlink = tuphdr->downlink;
+
+				check_walk_btree(status, DOWNLINK_GET_IN_MEMORY_BLKNO(downlink),
 								 blkno);
+				if (status->treeChanged)
+					break;
+
+				/*
+				 * The child stayed locked until this page was locked again,
+				 * so its downlink must still be here, unless this page was
+				 * freed.
+				 */
+				if (O_PAGE_GET_CHANGE_COUNT(p) != changeCount ||
+					!find_downlink(p, downlink, &loc))
+				{
+					status->treeChanged = true;
+					break;
+				}
 			}
 			else if (DOWNLINK_IS_IN_IO(tuphdr->downlink))
 			{
@@ -913,6 +975,18 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 			{
 				context->items[context->index].locator = loc;
 				load_page(context);
+
+				/*
+				 * load_page() found this page again and left it locked, with
+				 * the locator pointing to the loaded child.
+				 */
+				if (context->items[context->index].blkno != blkno)
+				{
+					status->treeChanged = true;
+					blkno = context->items[context->index].blkno;
+					break;
+				}
+				loc = context->items[context->index].locator;
 				continue;
 			}
 			BTREE_PAGE_LOCATOR_NEXT(p, &loc);
