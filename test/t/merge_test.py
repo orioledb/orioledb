@@ -17,9 +17,9 @@ from .base_test import ThreadQueryExecutor
 from .base_test import wait_checkpointer_stopevent
 from .base_test import wait_stopevent
 
-# Sessions that drive test_merge_into_concurrently_dropped_tree.  They must
-# never park at merge_after_target_unlock: they are the ones that release it.
-DRIVER_APP = 'merge_test_driver'
+# The only session test_merge_into_concurrently_dropped_tree lets park at
+# merge_after_target_unlock.
+PRESSER_APP = 'merge_test_presser'
 
 # Under Valgrind every step of that test costs tens of times more, so the wait
 # for someone to reach the merge window has to be given that much more room --
@@ -106,32 +106,22 @@ class MergeTest(BaseTest):
 		# to evict every sparse o_mNN page before the stopevent is armed.
 		# Reload one leaf per tree so the presser can evict them.
 		with node.connect() as warmer:
-			warmer.execute("SET application_name = '%s';" % DRIVER_APP)
 			for i in range(NTABLES):
 				warmer.execute("SELECT 1 FROM o_m%02d ORDER BY id LIMIT 1;" %
 				               i)
 
 		presser = node.connect()
+		presser.execute("SET application_name = '%s';" % PRESSER_APP)
 
-		# Everything that runs page pool maintenance reaches this window, so
-		# 'true' parks whoever gets there first -- including this test's own
-		# sessions, and a test session that parks is a deadlock: the steps
-		# that would release the event are the ones that never run.  Both
-		# halves of that were seen on the same test: a CI job hung for 36
-		# minutes with four processes parked here (the checkpointer, the
-		# bgwriter, an autovacuum worker and the backend running the warm-up
-		# loop, which used to sit *after* this call), and the deadline below
-		# reported "nothing parked in the merge window" when the parked
-		# process was one the test was not waiting for.
-		#
-		# So exclude the sessions that drive the test, by name, and let
-		# everything else park: the presser, which is the scan this test means
-		# to catch in the window, and the checkpointer, which reaches it just
-		# as legitimately.  The bgwriter is out of the picture entirely now,
-		# being switched off above.
-		ctrl.execute("SET application_name = '%s';" % DRIVER_APP)
+		# Everything that runs page pool maintenance reaches this window, but
+		# only the presser may park in it.  It scans o_filler, so it holds no
+		# lock on the o_mNN tables.  Anything else parked there can hold what
+		# the DROP below waits for, and the event is only reset after the
+		# DROP: an autovacuum worker analyzing an o_mNN table holds its
+		# relation lock, and the checkpointer holds the tree's checkpoint lock
+		# that the DROP's undo callback takes.  CI hung on both.
 		ctrl.execute("SELECT pg_stopevent_set('merge_after_target_unlock', "
-		             "'$applicationName != \"%s\"');" % DRIVER_APP)
+		             "'$applicationName == \"%s\"');" % PRESSER_APP)
 
 		running = {'go': True}
 
@@ -182,7 +172,6 @@ class MergeTest(BaseTest):
 			# the merging tree is one of these; the presser holds no lock on any
 			names = ", ".join("o_m%02d" % i for i in range(NTABLES))
 			with node.connect() as dropper:
-				dropper.execute("SET application_name = '%s';" % DRIVER_APP)
 				dropper.execute("DROP TABLE %s;" % names)
 				dropper.commit()
 
