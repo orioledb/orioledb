@@ -3368,6 +3368,21 @@ walk_page_evict_root(BTreeDescr *desc, OInMemoryBlkno blkno,
 	}
 
 	result = evict_btree(desc, checkpoint_number);
+
+	if (result && STOPEVENTS_ENABLED())
+	{
+		JsonbParseState *state = NULL;
+		Jsonb	   *params;
+		MemoryContext mctx = MemoryContextSwitchTo(stopevents_cxt);
+
+		pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+		btree_desc_stopevent_params_internal(desc, &state);
+		params = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+		MemoryContextSwitchTo(mctx);
+
+		STOPEVENT(STOPEVENT_EVICT_BEFORE_INVALIDATION, params);
+	}
+
 	o_invalidate_oids(oids);
 
 	/*

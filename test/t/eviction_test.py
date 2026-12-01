@@ -435,6 +435,58 @@ class EvictionTest(BaseTest):
 		    [0])
 		node.stop()
 
+	def test_checkpoint_stale_descriptor(self):
+		"""
+		A checkpoint must not trust a cached descriptor after eviction.
+
+		evict_btree() frees the tree's pages and removes its shared root
+		info, then walk_page_evict_root() sends the invalidation message.
+		Between the two, the checkpointer's descriptor cache still holds
+		the old rootInfo pointing to the freed meta page.  Without the
+		fix in o_btree_load_shmem_checkpoint_start, the checkpoint uses
+		the stale meta page and corrupts data or crashes.
+		"""
+		node = self._eviction_node()
+		ctrl = node.connect()
+		presser = None
+		chkp = None
+		done = []
+		try:
+			ctrl.execute("SELECT pg_stopevent_set('evict_before_invalidation',"
+			             " '$.treeName == \"o_victim_pkey\"');")
+			presser, stop, failed = self._start_pressure(node)
+			parked = self._wait_parked(ctrl, 'evict_before_invalidation',
+			                           failed)
+			stop.append(True)
+			if not parked:
+				self.skipTest(
+				    f"no eviction of the victim parked: {failed[:1]}")
+
+			def checkpoint():
+				node.safe_psql('CHECKPOINT;')
+				done.append(True)
+
+			chkp = Thread(target=checkpoint)
+			chkp.start()
+			chkp.join(timeout=self.PARK_TIMEOUT)
+		finally:
+			ctrl.execute(
+			    "SELECT pg_stopevent_reset('evict_before_invalidation');")
+			if presser is not None:
+				presser.join(timeout=self.PARK_TIMEOUT)
+			if chkp is not None:
+				chkp.join(timeout=self.PARK_TIMEOUT)
+			ctrl.close()
+
+		self.assertEqual(done, [True])
+		self.assertEqual(
+		    node.execute("SELECT count(*), sum(id) FROM o_victim"
+		                 " WHERE id > 0;")[0], (20, 210))
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_victim'::regclass);")[0]
+		    [0])
+		node.stop()
+
 	def test_writer_waits_for_eviction(self):
 		"""
 		A write that reaches a tree being evicted lands in the tree read back.
