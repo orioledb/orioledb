@@ -17,10 +17,6 @@ if [ -n "${JEPSEN_JDWP_PORT:-}" ]; then
 fi
 
 (
-	if [ -n "${JEPSEN_SUPPRESS_STDOUT:-}" ]; then
-		exec >/dev/null
-	fi
-
 	set -x
 	java \
 		-ea -cp "/opt/jepsen/*" \

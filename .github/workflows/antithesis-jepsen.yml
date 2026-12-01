@@ -26,7 +26,8 @@ concurrency:
 env:
   PG_MAJOR: "17"
   SNOUTY_CONTAINER_ENGINE: docker
-  SNOUTY_VERSION: "0.6.1"
+  SNOUTY_SETTINGS_TRUST: all
+  SNOUTY_VERSION: "0.11.0"
 
 jobs:
   build-validate-launch:
@@ -87,7 +88,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          target="x86_64-unknown-linux-gnu"
+          target="x86_64-unknown-linux-musl"
           archive="snouty-${target}.tar.xz"
           release_url="https://github.com/antithesishq/snouty/releases/download/v${SNOUTY_VERSION}"
           download_dir="$(mktemp -d)"
@@ -117,24 +118,6 @@ jobs:
 
       - name: Set up Docker Compose
         uses: docker/setup-compose-action@4eb059ff7f16592f9c84d5ca339c53cb7c5064e2 # v2.3.0
-
-      # snouty 0.6.1 invokes Compose using the legacy docker-compose name,
-      # while current GitHub runners expose Compose as a Docker CLI plugin.
-      - name: Add docker-compose compatibility command for snouty
-        run: |
-          set -euo pipefail
-
-          install_dir="${RUNNER_TEMP}/docker-compose/bin"
-          mkdir -p "$install_dir"
-          cat > "${install_dir}/docker-compose" <<'EOF'
-          #!/usr/bin/env sh
-          exec docker compose "$@"
-          EOF
-          chmod 0755 "${install_dir}/docker-compose"
-          echo "$install_dir" >> "$GITHUB_PATH"
-
-          docker compose version
-          "${install_dir}/docker-compose" version
 
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0

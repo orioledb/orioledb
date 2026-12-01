@@ -16,6 +16,11 @@ Options:
   --skip-service-build  Service images were already built and loaded by CI
   --resolved-ref SHA    Use a SHA already resolved after a fresh CI fetch
   -h, --help            Show this help
+
+Environment:
+  ANTITHESIS_FILTER_LOGS_MATCHING
+                     RE2 pattern for antithesis.filter_logs_matching
+                     (default: suppress Jepsen worker op log lines)
 EOF
 }
 
@@ -59,6 +64,7 @@ fi
 
 target_branch="${positionals[0]:-main}"
 duration_minutes="${positionals[1]:-480}"
+default_filter_logs_matching='INFO \[[^\]]+\] jepsen worker \d+ - jepsen\.print'
 
 if ! git check-ref-format --branch "$target_branch" >/dev/null; then
 	echo "Error: invalid branch name: $target_branch" >&2
@@ -162,6 +168,7 @@ for index in "${!modes[@]}"; do
 			--source "$source_name" \
 			--duration "${duration_minutes}m" \
 			--recipients "${ANTITHESIS_REPORT_EMAIL}" \
+			--param antithesis.filter_logs_matching="${ANTITHESIS_FILTER_LOGS_MATCHING:-$default_filter_logs_matching}" \
 			--param antithesis.integrations.slack.callback_url="${ANTITHESIS_SLACK_CALLBACK_URL}" \
 			--param antithesis.integrations.slack.token="${ANTITHESIS_SLACK_TOKEN}" \
 			--webhook basic_test

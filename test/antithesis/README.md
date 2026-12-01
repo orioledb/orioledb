@@ -41,6 +41,7 @@ Build via `make build` (see details under Usage)
 - [antithesis-jepsen.yml](../../.github/workflows/antithesis-jepsen.yml) runs nightly
 - Executes two 4h simulation runs, one for `jepsen-RC` and `jepsen-RR`
 - Can be invoked on demand for ad-hoc checks.
+- Suppresses jepsen op logs by default (see `ANTITHESIS_FILTER_LOGS_MATCHING` in `launch-jepsen.sh`) to avoid excessive logging. For details and how to recover the filtered logs during debug sessions, see [Retroactive Logging](https://antithesis.com/docs/product/launching_tests/?sid=f7dd.69&sterm=logging&marks=logging#retroactive-logging)
 
 ``` bash
 gh workflow run antithesis-jepsen.yml \
