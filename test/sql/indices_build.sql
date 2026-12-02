@@ -502,6 +502,27 @@ SELECT orioledb_tbl_indices('o_indices10'::regclass);
 DROP INDEX o_indices10_idx1;
 SELECT orioledb_tbl_indices('o_indices10'::regclass);
 
+-- Dropping the primary key rebuilds the secondary indexes; each one must
+-- get its own tuple count
+CREATE TABLE o_indices11
+(
+	key int NOT NULL,
+	val int,
+	PRIMARY KEY (key)
+) USING orioledb;
+INSERT INTO o_indices11 SELECT i, i FROM generate_series(1, 5000) AS i;
+CREATE INDEX o_indices11_a ON o_indices11 (val) WHERE val <= 10;
+CREATE INDEX o_indices11_b ON o_indices11 (val) WHERE val <= 100;
+CREATE INDEX o_indices11_c ON o_indices11 (val) WHERE val <= 1000;
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+ALTER TABLE o_indices11 DROP CONSTRAINT o_indices11_pkey;
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+ALTER TABLE o_indices11 ADD PRIMARY KEY (key);
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 
