@@ -142,7 +142,7 @@ typedef struct oIdxBuildState
 
 static void _o_index_end_parallel(oIdxLeader *btleader);
 static void _o_index_leader_participate_as_worker(oIdxBuildState *buildstate);
-static Size _o_index_parallel_estimate_shared(Size o_table_size);
+static Size _o_index_parallel_estimate_shared(Size o_table_size, int nindices);
 static void build_secondary_index_worker_sort(oIdxSpool *btspool, void *btshared,
 											  Sharedsort **sharedsort, int worker_sortmem,
 											  bool progress);
@@ -1332,7 +1332,8 @@ _o_index_begin_parallel(oIdxBuildState *buildstate, bool isconcurrent, int reque
 	 * Estimate size for our own PARALLEL_KEY_BTREE_SHARED workspace, and
 	 * PARALLEL_KEY_TUPLESORT tuplesort workspace
 	 */
-	estbtshared = _o_index_parallel_estimate_shared(o_table_size + old_o_table_size);
+	estbtshared = _o_index_parallel_estimate_shared(o_table_size + old_o_table_size,
+													btspool->descr->nIndices);
 	shm_toc_estimate_chunk(estimator, estbtshared);
 	shm_toc_estimate_keys(estimator, 1);
 
@@ -1452,7 +1453,8 @@ _o_index_begin_parallel(oIdxBuildState *buildstate, bool isconcurrent, int reque
 	btshared->nparticipantsdone = 0;
 	btshared->participantfailed = false;
 	btshared->reltuples = 0.0;
-	memset(btshared->indtuples, 0, INDEX_MAX_KEYS * sizeof(double));
+	memset(o_index_shared_indtuples(btshared), 0,
+		   sizeof(double) * btspool->descr->nIndices);
 	orioledb_parallelscan_initialize_inner((ParallelTableScanDesc) &(btshared->poscan));
 
 	shm_toc_insert(toc, PARALLEL_KEY_BTREE_SHARED, btshared);
@@ -1626,12 +1628,15 @@ _o_index_end_parallel(oIdxLeader *btleader)
  * OrioleDB index build.
  */
 static Size
-_o_index_parallel_estimate_shared(Size o_table_size)
+_o_index_parallel_estimate_shared(Size o_table_size, int nindices)
 {
 	Size		size = add_size(BUFFERALIGN(sizeof(oIdxShared)), o_table_size);
 
 	/* c.f. shm_toc_allocate as to why BUFFERALIGN is used */
-	return size;
+	size = MAXALIGN(size);
+
+	/* the per-index tuple counts, see o_index_shared_indtuples() */
+	return add_size(size, mul_size(sizeof(double), nindices));
 }
 
 /*
@@ -1985,7 +1990,7 @@ build_secondary_index_worker_sort(oIdxSpool *btspool, void *bt_shared, Sharedsor
 	elog(DEBUG3, "Worker %d finished scan and local sort", btshared->nparticipantsdone);
 
 	btshared->reltuples += heaptuples;
-	btshared->indtuples[0] += indtuples[0];
+	o_index_shared_indtuples(btshared)[0] += indtuples[0];
 	SpinLockRelease(&btshared->mutex);
 
 	/* Notify leader */
@@ -2282,7 +2287,7 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 	{
 		/* We are on leader. Wait until workers end their scans */
 		_o_index_parallel_heapscan(&buildstate);
-		index_tuples[0] = buildstate.btleader->btshared->indtuples[0];
+		index_tuples[0] = o_index_shared_indtuples(buildstate.btleader->btshared)[0];
 		heap_tuples = buildstate.btleader->btshared->reltuples;
 	}
 
@@ -2448,7 +2453,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	btshared->reltuples += heaptuples;
 	for (i = PrimaryIndexNumber; i < nIndices; i++)
 	{
-		btshared->indtuples[i] += indtuples[i];
+		o_index_shared_indtuples(btshared)[i] += indtuples[i];
 	}
 	SpinLockRelease(&btshared->mutex);
 
@@ -2717,7 +2722,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 	{
 		/* We are on leader. Wait until workers end their scans */
 		_o_index_parallel_heapscan(&buildstate);
-		index_tuples[0] = buildstate.btleader->btshared->indtuples[0];
+		index_tuples[0] = o_index_shared_indtuples(buildstate.btleader->btshared)[0];
 		heap_tuples = buildstate.btleader->btshared->reltuples;
 	}
 
@@ -2761,7 +2766,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 			for (i = 0; i < descr->nIndices; i++)
 			{
 				if (index_tuples[i] == 0)
-					index_tuples[i] = buildstate.btleader->btshared->indtuples[i];
+					index_tuples[i] = o_index_shared_indtuples(buildstate.btleader->btshared)[i];
 			}
 		}
 
