@@ -1,5 +1,5 @@
 [tools]
-babashka = "1.13.222"
+babashka = "1.13.230"
 "cargo:snouty" = "0.11.0"
 jq = "1.8.2"
 rust = "1.100.0"

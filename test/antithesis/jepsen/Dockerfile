@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 
 # BEGIN build image
-FROM clojure:temurin-21-lein-2.11.2-bookworm-slim AS build
+FROM clojure:temurin-21-lein-2.13.1-bookworm-slim AS build
 
 ARG JEPSEN_POSTGRES_REF=main
 
@@ -11,19 +11,19 @@ RUN apt-get update \
 
 WORKDIR /src
 
-# 2026-07-29: use antithesis-instrumented sql workload
+# 2026-12-02: use antithesis-instrumented sql workload
 RUN git clone --depth=1 https://github.com/pmbauer/jepsen-sql.git sql \
     && cd sql \
-    # pin to v0.1.1sb-SNAPSHOT
-    && git checkout fc117a6e6c10b7408dfe49dad6bd6cadbcb0541a \
+    # pin to v0.1.2sb-SNAPSHOT
+    && git checkout c0d38928eb6831886532be6515d5702af9828f7a \
     && lein install
 
-# 2026-07-29: use antithesis-instrumented postgres driver
+# 2026-12-02: use antithesis-instrumented postgres driver
 WORKDIR /src/jepsen-postgres
 RUN git init \
     && git remote add origin https://github.com/pmbauer/jepsen-postgres.git \
     && git fetch --depth=1 origin "${JEPSEN_POSTGRES_REF}" \
-    && git checkout 1b99cd9dd11df56a2e45ec7c5638dae82c54446f \
+    && git checkout 185e9e1b7500ed295a40634ee8b17642ea2bb13e \
     && cd postgres \
     && lein jar \
     && mkdir -p /opt/jepsen \
@@ -71,14 +71,14 @@ RUN rm -rf \
 FROM debian:bookworm-slim AS babashka
 
 ARG TARGETARCH
-ARG BABASHKA_VERSION=1.13.219
+ARG BABASHKA_VERSION=1.13.230
 
 RUN apt-get update \
     && apt-get install --yes --no-install-recommends ca-certificates curl \
     && rm -rf /var/lib/apt/lists/* \
     && case "${TARGETARCH}" in \
-         amd64) bb_arch=amd64; bb_sha256=9ac1fe988d7001625b30ef3e3307e67f8545505a7cb49a4aa179f578115a3e09 ;; \
-         arm64) bb_arch=aarch64; bb_sha256=e8d7a9c66c364b80627a43cb6ba5c14fb6ac7e4af114e8e5d80f97551ccdfe11 ;; \
+         amd64) bb_arch=amd64; bb_sha256=ffa98e905c75b6b13eb0b644b778219205180569bfe6004a3e35c3a9798a145d ;; \
+         arm64) bb_arch=aarch64; bb_sha256=d3935b08e8e2e81d1dd56be0ad72715cf1ebcd01cae6f8a6c909b5e4faa23884 ;; \
          *) echo "unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
        esac \
     && curl -fsSL -o /tmp/babashka.tar.gz \
