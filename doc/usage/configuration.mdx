@@ -28,8 +28,8 @@ The shared memory ring buffer size for older versions of rows and pages.
 Each undo type's circular buffer is at least `max_procs * 2 *
 O_MAX_UNDO_RECORD_SIZE` bytes, so the actual buffer at startup may be larger than
 what this GUC requested when `max_procs` is high.  With `orioledb.undo_numa_chunks`
-on, the row-level undo buffer is at least 16/13 of that, to leave room for the
-undo reserved per NUMA node.
+on, the row-level and page-level undo buffers of regular tables are at least
+16/13 of that, to leave room for the undo reserved per NUMA node.
 
 ### `orioledb.undo_numa_chunks`
 
