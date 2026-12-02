@@ -2695,22 +2695,25 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 
 		for (i = PrimaryIndexNumber; i < o_table->nindices; i++)
 		{
+			/*
+			 * index_tuples[] is numbered like descr->indices[], which starts
+			 * with a ctid primary when the table has no primary key.
+			 */
+			int			ix = o_table->has_primary ? i : i + 1;
+			OTableIndex *table_index = &o_table->indices[i];
+			Relation	indexRelation;
+
 			if (i == 0 && result)
 			{
 				result->heap_tuples = heap_tuples;
-				result->index_tuples = index_tuples[i];
+				result->index_tuples = index_tuples[ix];
 			}
-			if (i != 0 || o_table->has_primary)
-			{
-				OTableIndex *table_index = &o_table->indices[i];
-				Relation	indexRelation;
 
-				indexRelation = index_open(table_index->oids.reloid,
-										   ShareUpdateExclusiveLock);
+			indexRelation = index_open(table_index->oids.reloid,
+									   ShareUpdateExclusiveLock);
 
-				index_update_stats(indexRelation, false, index_tuples[i]);
-				index_close(indexRelation, ShareUpdateExclusiveLock);
-			}
+			index_update_stats(indexRelation, false, index_tuples[ix]);
+			index_close(indexRelation, ShareUpdateExclusiveLock);
 		}
 
 		/* Make the updated catalog row versions visible */

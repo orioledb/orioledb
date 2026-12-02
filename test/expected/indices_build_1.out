@@ -23709,6 +23709,47 @@ SELECT orioledb_tbl_indices('o_indices10'::regclass);
  
 (1 row)
 
+-- Dropping the primary key rebuilds the secondary indexes; each one must
+-- get its own tuple count
+CREATE TABLE o_indices11
+(
+	key int NOT NULL,
+	val int,
+	PRIMARY KEY (key)
+) USING orioledb;
+INSERT INTO o_indices11 SELECT i, i FROM generate_series(1, 5000) AS i;
+CREATE INDEX o_indices11_a ON o_indices11 (val) WHERE val <= 10;
+CREATE INDEX o_indices11_b ON o_indices11 (val) WHERE val <= 100;
+CREATE INDEX o_indices11_c ON o_indices11 (val) WHERE val <= 1000;
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+    relname    | reltuples 
+---------------+-----------
+ o_indices11_a |        10
+ o_indices11_b |       100
+ o_indices11_c |      1000
+(3 rows)
+
+ALTER TABLE o_indices11 DROP CONSTRAINT o_indices11_pkey;
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+    relname    | reltuples 
+---------------+-----------
+ o_indices11_a |        10
+ o_indices11_b |       100
+ o_indices11_c |      1000
+(3 rows)
+
+ALTER TABLE o_indices11 ADD PRIMARY KEY (key);
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices11\__' ORDER BY relname;
+    relname    | reltuples 
+---------------+-----------
+ o_indices11_a |        10
+ o_indices11_b |       100
+ o_indices11_c |      1000
+(3 rows)
+
 RESET enable_seqscan;
 RESET enable_bitmapscan;
 -- Test table rewrite after adding new column with default
@@ -24779,7 +24820,7 @@ SELECT orioledb_parallel_debug_stop();
 (1 row)
 
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to 25 other objects
+NOTICE:  drop cascades to 26 other objects
 DETAIL:  drop cascades to table o_indices0
 drop cascades to table o_indices1
 drop cascades to table o_indices2
@@ -24793,6 +24834,7 @@ drop cascades to table o_indices8
 drop cascades to table o_indices8_ctid
 drop cascades to table o_indices9
 drop cascades to table o_indices10
+drop cascades to table o_indices11
 drop cascades to table o_test_default_volatile
 drop cascades to table o_test_add_serial
 drop cascades to table o_test_pkey_mixed_build
