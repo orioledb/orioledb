@@ -89,7 +89,8 @@ typedef struct oIdxShared
 	 *
 	 * reltuples is the total number of input heap tuples.
 	 *
-	 * indtuples is the total number of tuples that made it into the index.
+	 * The total number of tuples that made it into each index is kept after
+	 * the serialized tables; see o_index_shared_indtuples().
 	 */
 	int			nparticipantsdone;
 
@@ -103,7 +104,6 @@ typedef struct oIdxShared
 	int			nrecoveryworkersjoined;
 
 	double		reltuples;
-	double		indtuples[INDEX_MAX_KEYS];
 
 	/* Oriole-specific */
 	void		(*worker_heap_sort_fn) (oIdxSpool *, void *, Sharedsort **, int worker_sortmem, bool progress);
@@ -115,6 +115,19 @@ typedef struct oIdxShared
 	char		o_table_serialized[FLEXIBLE_ARRAY_MEMBER];
 	/* old_o_table_serialized follows */
 } oIdxShared;
+
+/*
+ * One tuple count per index of the table being built, after the serialized
+ * tables.  A table can have more indexes than any fixed-size array allows.
+ */
+static inline double *
+o_index_shared_indtuples(oIdxShared *btshared)
+{
+	return (double *) ((char *) btshared +
+					   MAXALIGN(offsetof(oIdxShared, o_table_serialized) +
+								btshared->o_table_size +
+								btshared->old_o_table_size));
+}
 
 extern void o_index_parallel_report_participant_failure(shm_toc *toc);
 extern bool o_index_parallel_participant_failed(oIdxShared *btshared);

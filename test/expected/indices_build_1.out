@@ -24710,6 +24710,40 @@ CREATE INDEX ON t_bridge(t);
 CREATE INDEX ON t_bridge(t);
 CREATE INDEX ON t_bridge(t);
 REINDEX TABLE t_bridge;
+-- A parallel rebuild keeps a tuple count for each index; this table has
+-- more indexes than INDEX_MAX_KEYS
+DO $$
+BEGIN
+	EXECUTE format('CREATE TABLE o_indices_many (id int NOT NULL, %s) USING orioledb',
+				   (SELECT string_agg(format('c%s int', i), ', ')
+					FROM generate_series(1, 40) i));
+	FOR i IN 1..40 LOOP
+		EXECUTE format('CREATE INDEX o_indices_many_c%s ON o_indices_many (c%s)',
+					   i, i);
+	END LOOP;
+	EXECUTE format('INSERT INTO o_indices_many SELECT g, %s FROM generate_series(1, 20000) g',
+				   (SELECT string_agg('g', ', ') FROM generate_series(1, 40)));
+END $$;
+BEGIN;
+SET LOCAL maintenance_work_mem = '8GB';
+SET LOCAL max_parallel_maintenance_workers = 2;
+SET LOCAL min_parallel_table_scan_size = 0;
+ALTER TABLE o_indices_many ADD PRIMARY KEY (id);
+COMMIT;
+SELECT relname, reltuples FROM pg_class
+	WHERE relname LIKE 'o_indices_many\_%' AND reltuples <> 20000
+	ORDER BY relname;
+ relname | reltuples 
+---------+-----------
+(0 rows)
+
+SELECT orioledb_tbl_check('o_indices_many'::regclass, true);
+ orioledb_tbl_check 
+--------------------
+ t
+(1 row)
+
+DROP TABLE o_indices_many;
 -- Parallel bridged index build must not leak BTreeSeqScans
 SET min_parallel_table_scan_size = 0;
 CREATE TABLE t_bridge_parallel (i int) USING orioledb
