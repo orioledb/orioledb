@@ -272,7 +272,9 @@ class UndoNumaChunksTest(BaseTest):
 			except Exception as e:
 				failures.append(f"worker {worker}: {e}")
 
-		ctl.execute("SELECT pg_stopevent_set('undo_credit_refill', 'true');")
+		# Row-level undo only: page-level undo has a credit of its own.
+		ctl.execute("SELECT pg_stopevent_set('undo_credit_refill',"
+		            " '$.undoType == 0');")
 		threads = [
 		    threading.Thread(target=update, args=(worker, ))
 		    for worker in range(workers)
