@@ -348,9 +348,11 @@ tree_structure(StringInfo buf,
 /*
  * These diagnostics print the contents of B-tree leaf tuples through the type
  * output functions -- the rows themselves, straight off the pages, with no
- * regard for what the caller is allowed to read.  Ordinary SQL on the same
- * relation goes through table privileges and through row-level security; a
- * diagnostic that skips both hands a role the rows it was refused.
+ * regard for what the caller is allowed to read.  orioledb_table_pages()
+ * prints the high key of every page, which is a key of the table or of one of
+ * its indexes.  Ordinary SQL on the same relation goes through table
+ * privileges and through row-level security; a diagnostic that skips both
+ * hands a role the rows it was refused.
  *
  * Require table-level SELECT, which is what reading every column takes.  A
  * column grant is deliberately not enough: the output covers all of them.
@@ -1204,6 +1206,8 @@ orioledb_table_pages(PG_FUNCTION_ARGS)
 	rsinfo->setDesc = tupdesc;
 
 	MemoryContextSwitchTo(oldcontext);
+
+	check_structure_privileges(relid);
 
 	rel = relation_open(relid, AccessShareLock);
 	descr = relation_get_descr(rel);;

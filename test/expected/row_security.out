@@ -320,11 +320,16 @@ SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
 ERROR:  permission denied for table o_diag
 SELECT row_security_schema.orioledb_idx_structure('o_diag'::regclass, 'o_diag_pkey', 'nue');
 ERROR:  permission denied for table o_diag
+-- orioledb_table_pages() prints the high key of every page
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
+ERROR:  permission denied for table o_diag
 SET SESSION AUTHORIZATION DEFAULT;
 GRANT SELECT (id) ON o_diag TO regress_diag_nopriv;
 SET SESSION AUTHORIZATION regress_diag_nopriv;
 -- a column grant is not enough: every column is printed
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
+ERROR:  permission denied for table o_diag
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
 ERROR:  permission denied for table o_diag
 SET SESSION AUTHORIZATION DEFAULT;
 GRANT SELECT ON o_diag TO regress_diag_nopriv;
@@ -341,9 +346,18 @@ SELECT count(*) FROM o_diag;
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
 ERROR:  permission denied for relation o_diag
 DETAIL:  Row-level security applies to this relation, and OrioleDB structure diagnostics cannot apply it.
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
+ERROR:  permission denied for relation o_diag
+DETAIL:  Row-level security applies to this relation, and OrioleDB structure diagnostics cannot apply it.
 SET SESSION AUTHORIZATION DEFAULT;
 -- the owner bypasses a policy that is not forced, so nothing changes for it
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue') IS NOT NULL;
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT count(*) > 0 FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
  ?column? 
 ----------
  t
