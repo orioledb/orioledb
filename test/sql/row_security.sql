@@ -204,12 +204,15 @@ SET SESSION AUTHORIZATION regress_diag_nopriv;
 -- no privilege at all on the table
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
 SELECT row_security_schema.orioledb_idx_structure('o_diag'::regclass, 'o_diag_pkey', 'nue');
+-- orioledb_table_pages() prints the high key of every page
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
 SET SESSION AUTHORIZATION DEFAULT;
 
 GRANT SELECT (id) ON o_diag TO regress_diag_nopriv;
 SET SESSION AUTHORIZATION regress_diag_nopriv;
 -- a column grant is not enough: every column is printed
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
 SET SESSION AUTHORIZATION DEFAULT;
 
 GRANT SELECT ON o_diag TO regress_diag_nopriv;
@@ -219,10 +222,12 @@ SET SESSION AUTHORIZATION regress_diag_nopriv;
 -- SELECT is granted now, but a policy applies and the diagnostic cannot
 SELECT count(*) FROM o_diag;
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue');
+SELECT * FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
 SET SESSION AUTHORIZATION DEFAULT;
 
 -- the owner bypasses a policy that is not forced, so nothing changes for it
 SELECT row_security_schema.orioledb_tbl_structure('o_diag'::regclass, 'nue') IS NOT NULL;
+SELECT count(*) > 0 FROM row_security_schema.orioledb_table_pages('o_diag'::regclass);
 
 -- the S3 credentials are hidden from a role that may not read all settings
 SET SESSION AUTHORIZATION regress_diag_nopriv;
