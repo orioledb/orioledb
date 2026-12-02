@@ -94,6 +94,7 @@
 #define UNDO_NODES_MAX_CPUS		1024
 #define UNDO_CHUNKS_PER_NODE	2
 #define UNDO_CREDIT_REFILL		(1024 * 1024)
+#define UNDO_CREDIT_TYPES		2	/* regular and its page-level undo */
 
 /*
  * Neither the chunks nor the credit of the nodes may take more than a small
@@ -159,7 +160,7 @@ typedef union UndoNodeCreditPadded
 typedef struct UndoNode
 {
 	UndoNodeStatePadded state;
-	UndoNodeCreditPadded credit;
+	UndoNodeCreditPadded credit[UNDO_CREDIT_TYPES];
 	UndoChunkPadded chunks[UNDO_CHUNKS_PER_NODE];
 } UndoNode;
 
@@ -190,7 +191,7 @@ static UndoLocation undoTxLastLocation = InvalidUndoLocation;
 static bool undoWritingChunk = false;
 
 /* The node whose credit we refill, if any */
-static UndoNode *undoRefillingNode = NULL;
+static UndoNodeCreditPadded *undoRefillingCredit = NULL;
 
 static void set_my_reserved_location(UndoLogType undoType, bool forRecord);
 static Pointer get_undo_record_shared(UndoLogType undoType,
@@ -549,7 +550,7 @@ undo_shmem_needs(void)
 	o_undo_circular_sizes[UndoLogRegular] = Max(o_undo_circular_sizes[UndoLogRegular], minRegularSize);
 	o_undo_circular_sizes[UndoLogRegular] = TYPEALIGN(ORIOLEDB_BLCKSZ, o_undo_circular_sizes[UndoLogRegular]);
 	o_undo_circular_sizes[UndoLogRegularPageLevel] = regular_block_undo_circular_buffer_fraction * undo_circular_buffer_size;
-	o_undo_circular_sizes[UndoLogRegularPageLevel] = Max(o_undo_circular_sizes[UndoLogRegularPageLevel], max_procs * 2 * O_MAX_UNDO_RECORD_SIZE);
+	o_undo_circular_sizes[UndoLogRegularPageLevel] = Max(o_undo_circular_sizes[UndoLogRegularPageLevel], minRegularSize);
 	o_undo_circular_sizes[UndoLogRegularPageLevel] = TYPEALIGN(ORIOLEDB_BLCKSZ, o_undo_circular_sizes[UndoLogRegularPageLevel]);
 	o_undo_circular_sizes[UndoLogSystem] = system_undo_circular_buffer_fraction * undo_circular_buffer_size;
 	o_undo_circular_sizes[UndoLogSystem] = Max(o_undo_circular_sizes[UndoLogSystem], max_procs * 2 * O_MAX_UNDO_RECORD_SIZE);
@@ -652,8 +653,11 @@ undo_nodes_init(UndoNodes *un)
 
 		pg_atomic_init_u32(&node->state.s.current, 0);
 		SpinLockInit(&node->state.s.lock);
-		pg_atomic_init_u64(&node->credit.s.credit, 0);
-		pg_atomic_init_u32(&node->credit.s.refilling, 0);
+		for (i = 0; i < UNDO_CREDIT_TYPES; i++)
+		{
+			pg_atomic_init_u64(&node->credit[i].s.credit, 0);
+			pg_atomic_init_u32(&node->credit[i].s.refilling, 0);
+		}
 		for (i = 0; i < UNDO_CHUNKS_PER_NODE; i++)
 		{
 			pg_atomic_init_u64(&node->chunks[i].chunk.cursor, 0);
@@ -668,6 +672,25 @@ undo_chunks_enabled(UndoLogType undoType)
 {
 	return undoType == UndoLogRegular && undo_numa_chunks &&
 		undoNodes != NULL && !is_recovery_process();
+}
+
+/*
+ * Every modification reserves page-level undo for a split it rarely does, so
+ * that reservation goes through the node credit too, even though page-level
+ * records still come from the shared lastUsedLocation.
+ */
+static inline bool
+undo_credit_enabled(UndoLogType undoType)
+{
+	return (undoType == UndoLogRegular ||
+			undoType == UndoLogRegularPageLevel) && undo_numa_chunks &&
+		undoNodes != NULL && !is_recovery_process();
+}
+
+static inline UndoNodeCreditPadded *
+undo_node_credit(UndoNode *node, UndoLogType undoType)
+{
+	return &node->credit[undoType == UndoLogRegular ? 0 : 1];
 }
 
 static int
@@ -2785,10 +2808,10 @@ undo_node_credit_refill(UndoLogType undoType)
 static void
 undo_node_refill_done(void)
 {
-	if (undoRefillingNode)
+	if (undoRefillingCredit)
 	{
-		pg_atomic_write_u32(&undoRefillingNode->credit.s.refilling, 0);
-		undoRefillingNode = NULL;
+		pg_atomic_write_u32(&undoRefillingCredit->s.refilling, 0);
+		undoRefillingCredit = NULL;
 	}
 }
 
@@ -2803,11 +2826,11 @@ static void
 undo_node_credit_add(UndoLogType undoType, UndoNode *node, Size size)
 {
 	Size		limit = 2 * undo_node_credit_refill(undoType);
-	uint64		credit = pg_atomic_add_fetch_u64(&node->credit.s.credit, size);
+	uint64		credit = pg_atomic_add_fetch_u64(&undo_node_credit(node, undoType)->s.credit, size);
 
 	while (credit > limit)
 	{
-		if (pg_atomic_compare_exchange_u64(&node->credit.s.credit, &credit, limit))
+		if (pg_atomic_compare_exchange_u64(&undo_node_credit(node, undoType)->s.credit, &credit, limit))
 		{
 			pg_atomic_fetch_sub_u64(&get_undo_meta_by_type(undoType)->advanceReservedLocation,
 									credit - limit);
@@ -2823,7 +2846,7 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 	Assert(size <= 2 * O_MAX_UNDO_RECORD_SIZE);
 	Assert(reserved_undo_sizes[(int) undoType] <= 2 * O_MAX_UNDO_RECORD_SIZE);
 
-	if (undo_chunks_enabled(undoType))
+	if (undo_credit_enabled(undoType))
 	{
 		UndoNode   *node = &undoNodes->nodes[undo_cpu_node()];
 		Size		refill = undo_node_credit_refill(undoType);
@@ -2835,12 +2858,12 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 
 		for (;;)
 		{
-			uint64		credit = pg_atomic_read_u64(&node->credit.s.credit);
+			uint64		credit = pg_atomic_read_u64(&undo_node_credit(node, undoType)->s.credit);
 			bool		refilled;
 
 			while (credit >= need)
 			{
-				if (pg_atomic_compare_exchange_u64(&node->credit.s.credit,
+				if (pg_atomic_compare_exchange_u64(&undo_node_credit(node, undoType)->s.credit,
 												   &credit, credit - need))
 				{
 					reserved_undo_sizes[(int) undoType] += need;
@@ -2855,9 +2878,9 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 			 * from the shared reservation directly in the meantime.
 			 */
 			if (need > refill ||
-				pg_atomic_exchange_u32(&node->credit.s.refilling, 1) != 0)
+				pg_atomic_exchange_u32(&undo_node_credit(node, undoType)->s.refilling, 1) != 0)
 				break;
-			undoRefillingNode = node;
+			undoRefillingCredit = undo_node_credit(node, undoType);
 
 			/* What's reserved lands in reserved_undo_sizes until moved */
 			refilled = reserve_undo_size_shared(undoType,
@@ -2867,7 +2890,8 @@ reserve_undo_size_extended(UndoLogType undoType, Size size,
 			{
 				/* Not while holding page locks */
 				if (waitForUndoLocation && STOPEVENTS_ENABLED())
-					STOPEVENT(STOPEVENT_UNDO_CREDIT_REFILL, NULL);
+					STOPEVENT(STOPEVENT_UNDO_CREDIT_REFILL,
+							  undo_write_stopevent_params(undoType));
 				reserved_undo_sizes[(int) undoType] -= refill;
 				undo_node_credit_add(undoType, node, refill);
 			}
@@ -3167,12 +3191,11 @@ release_undo_size(UndoLogType undoType)
 	Assert(pg_atomic_read_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation) == InvalidUndoLocation);
 
 	/* An error might have interrupted a refill */
-	if (undoType == UndoLogRegular)
-		undo_node_refill_done();
+	undo_node_refill_done();
 
 	if (reserved_undo_sizes[(int) undoType] != 0)
 	{
-		if (undo_chunks_enabled(undoType))
+		if (undo_credit_enabled(undoType))
 			undo_node_credit_add(undoType,
 								 &undoNodes->nodes[undo_cpu_node()],
 								 reserved_undo_sizes[(int) undoType]);
