@@ -155,6 +155,11 @@ static OTuple fetch_our_tuple_from_page(BTreeDescr *desc, Page p,
 										OSnapshot *oSnapshot,
 										TupleFetchCallback cb, void *arg,
 										bool *callbackStop);
+static OTuple find_tuple_version(BTreeDescr *desc, Page p,
+								 BTreePageItemLocator *loc,
+								 OSnapshot *oSnapshot, CommitSeqNo *tupleCsn,
+								 MemoryContext mcxt, TupleFetchCallback cb,
+								 void *arg, bool *deleted);
 static OTuple fetch_tuple_from_page(BTreeDescr *desc, Page p,
 									BTreePageItemLocator *loc,
 									void *key, BTreeKeyType kind,
@@ -243,6 +248,9 @@ iterator_materialize_cur_key(BTreeIterator *it)
  * Fetches tuple from the tree with given CSN snapshot.  Tuple is allocated
  * in the given context.  Leaf page is found using the given hint (if provided).
  * Given hint is adjusted with relevant leaf page.
+ *
+ * *deleted, if given, says whether the returned version is a deletion.  Only
+ * a callback or COMMITSEQNO_NON_DELETED lets a deletion be returned.
  */
 OTuple
 o_btree_find_tuple_by_key_cb(BTreeDescr *desc, void *key,
@@ -718,17 +726,16 @@ fetch_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 {
 	OTuple		result;
 
+	if (deleted)
+		*deleted = false;
+
 	if (BTREE_PAGE_LOCATOR_IS_VALID(p, loc))
 	{
-		BTreeLeafTuphdr *tupHdr;
 		OTuple		curTuple;
 		int			cmp;
 
-		BTREE_PAGE_READ_LEAF_ITEM(tupHdr, curTuple, p, loc);
+		BTREE_PAGE_READ_LEAF_TUPLE(curTuple, p, loc);
 		cmp = o_btree_cmp(desc, key, kind, &curTuple, BTreeKeyLeafTuple);
-
-		if (deleted)
-			*deleted = (tupHdr->deleted != BTreeLeafTupleNonDeleted);
 
 		if (cmp == 0)
 		{
@@ -736,8 +743,8 @@ fetch_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			 * The matching tuple is found.  Traverse the row-level undo chain
 			 * for the relevant version and return it.
 			 */
-			return o_find_tuple_version(desc, p, loc, read_o_snapshot,
-										out_csn, mcxt, cb, arg);
+			return find_tuple_version(desc, p, loc, read_o_snapshot,
+									  out_csn, mcxt, cb, arg, deleted);
 		}
 	}
 
@@ -783,6 +790,20 @@ o_find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 					 OSnapshot *oSnapshot, CommitSeqNo *tupleCsn,
 					 MemoryContext mcxt, TupleFetchCallback cb,
 					 void *arg)
+{
+	return find_tuple_version(desc, p, loc, oSnapshot, tupleCsn, mcxt,
+							  cb, arg, NULL);
+}
+
+/*
+ * The same as o_find_tuple_version(), and *deleted, if given, says whether
+ * the returned version is a deletion.
+ */
+static OTuple
+find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
+				   OSnapshot *oSnapshot, CommitSeqNo *tupleCsn,
+				   MemoryContext mcxt, TupleFetchCallback cb,
+				   void *arg, bool *deleted)
 {
 	BTreeLeafTuphdr tupHdr,
 			   *tupHdrPtr;
@@ -975,6 +996,9 @@ o_find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 	{
 		result = curTuple;
 	}
+
+	if (deleted)
+		*deleted = (tupHdr.deleted != BTreeLeafTupleNonDeleted);
 
 	Assert(!UndoLocationIsValid(undoLocation) || UNDO_REC_EXISTS(desc->undoType, undoLocation));
 	MemoryContextSwitchTo(prevMctx);
