@@ -27,6 +27,7 @@
 #include "tableam/tree.h"
 #include "transam/oxid.h"
 #include "tuple/slot.h"
+#include "utils/stopevent.h"
 #include "workers/interrupt.h"
 
 #include "miscadmin.h"
@@ -477,6 +478,7 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 						Assert(ORelOidsIsValid(oids));
 
 						tuple.data = data + data_pos;
+						STOPEVENT(STOPEVENT_RECOVERY_WORKER_APPLY, NULL);
 						apply_modify_record(descr, indexDescr,
 											type,
 											tuple);
@@ -809,6 +811,7 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 			}
 			data_pos = MAXALIGN(data_pos);
 		}
+		pg_atomic_fetch_add_u64(&worker_ptrs[id].appliedChunks, 1);
 		update_recovery_undo_loc_flush(false, id);
 	}
 	if (descr)

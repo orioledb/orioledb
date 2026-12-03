@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import os
 import unittest
 import testgres
 import logging
 import time
 
 from .base_test import BaseTest
+from .base_test import ThreadQueryExecutor
 
 from testgres.enums import NodeStatus
 from testgres.exceptions import QueryException
@@ -125,3 +127,72 @@ class RecoveryWorkerTest(BaseTest):
 		    "SELECT pg_isolation_test_session_is_blocked(%d, '{%d}');" %
 		    (blocked_pid, block_pid))[0][0] == False:
 			continue
+
+	def test_restartpoint_waits_for_worker(self):
+		"""
+		A recovery worker applies a change after the standby's restartpoint
+		has written the page.  The restartpoint must not pin replay past the
+		change, or the standby loses it when it restarts.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (id int PRIMARY KEY) USING orioledb;
+			INSERT INTO o_test VALUES (0);
+		""")
+		replica = self.getReplica()
+		replica.start()
+		self.catchup_orioledb(replica)
+
+		replica.safe_psql("SELECT pg_stopevent_set('recovery_worker_apply', "
+		                  "'$backendType == \"orioledb recovery worker\"');")
+		node.safe_psql("INSERT INTO o_test VALUES (1);")
+		replica.poll_query_until(
+		    "SELECT coalesce(array_length(waiter_pids, 1), 0) > 0 "
+		    "FROM pg_stopevents() WHERE stopevent = 'recovery_worker_apply'",
+		    sleep_time=0.1,
+		    max_attempts=300)
+
+		# A checkpoint record for the restartpoint, after the insert
+		node.safe_psql("CHECKPOINT;")
+		lsn = node.execute("SELECT pg_current_wal_lsn();")[0][0]
+		# pg_last_wal_replay_lsn() waits for the workers, so wait for the
+		# startup process to have nothing left to replay
+		replica.poll_query_until(
+		    f"SELECT pg_last_wal_receive_lsn() >= '{lsn}'::pg_lsn AND "
+		    "EXISTS (SELECT FROM pg_stat_activity "
+		    "WHERE backend_type = 'startup' "
+		    "AND wait_event = 'RecoveryWalStream')",
+		    sleep_time=0.1,
+		    max_attempts=300)
+
+		since = os.path.getsize(replica.pg_log_file)
+		con = replica.connect()
+		t = ThreadQueryExecutor(con, "CHECKPOINT;")
+		t.start()
+
+		# The restartpoint either waits for the worker or, without waiting,
+		# writes o_test while the worker is parked
+		deadline = time.time() + 5
+		while time.time() < deadline:
+			with open(replica.pg_log_file, errors='replace') as f:
+				f.seek(since)
+				if "waits for recovery workers" in f.read():
+					break
+			time.sleep(0.1)
+
+		replica.safe_psql(
+		    "SELECT pg_stopevent_reset('recovery_worker_apply');")
+		t.join()
+		con.close()
+
+		replica.restart()
+		replica.poll_query_until("SELECT orioledb_recovery_synchronized()",
+		                         max_attempts=60)
+		self.assertEqual(replica.execute("SELECT * FROM o_test ORDER BY id;"),
+		                 [(0, ), (1, )])
+		replica.stop()
+		node.stop()
