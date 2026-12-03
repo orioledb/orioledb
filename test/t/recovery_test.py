@@ -2151,6 +2151,12 @@ class RecoveryTest(BaseTest):
 
 		node.poll_query_until(
 		    "SELECT count(*) = 0 FROM pg_class WHERE relname LIKE 'o_test_%%'")
+		# The drop unlinks the files in a commit callback, after the commit
+		# is already visible, so the pg_class poll can return before that.
+		for _ in range(300):
+			if len(os.listdir(db_dir)) == 0:
+				break
+			time.sleep(0.1)
 		self.assertEqual(len(sorted(os.listdir(db_dir))), 0)
 
 		self.assertEqual(
