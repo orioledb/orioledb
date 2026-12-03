@@ -442,6 +442,7 @@ undo_shmem_init(Pointer buf, bool found)
 	int			i;
 
 	undo_metas = (UndoMeta *) ptr;
+	Assert(ptr == (Pointer) CACHELINEALIGN(ptr));
 	ptr += CACHELINEALIGN(sizeof(UndoMeta) * (int) UndoLogsCount);
 
 	pending_truncates_meta = (PendingTruncatesMeta *) ptr;
