@@ -1216,7 +1216,7 @@ o_btree_modify_delete(BTreeModifyInternalContext *context)
 
 	END_CRIT_SECTION();
 
-	if (!OXidIsValid(context->opOxid) && is_page_too_sparse(desc, page))
+	if (!OXidIsValid(context->opOxid) && is_page_worth_merging(desc, page))
 	{
 		(void) btree_try_merge_and_unlock(desc, blkno, false, false);
 		unlock_release(context, false);

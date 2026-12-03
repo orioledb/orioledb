@@ -182,7 +182,8 @@ typedef struct
 	uint32		flags:6,
 
 	/*
-	 * For non-leafs, level of page in the tree.  Unused for leafs.
+	 * For non-leafs, level of page in the tree.  For leafs, a hint on when a
+	 * failed merge is worth retrying; see btree_page_set_merge_hint().
 	 */
 				field1:11,
 
@@ -318,6 +319,8 @@ typedef struct PartialPageState PartialPageState;
 
 #define PAGE_GET_LEVEL(p) (O_PAGE_IS(p, LEAF) ? 0 : ((BTreePageHeader *)(p))->field1)
 #define PAGE_SET_LEVEL(p, level) (AssertMacro(!O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field1 = (level))
+#define PAGE_GET_MERGE_HINT(p) (AssertMacro(O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field1)
+#define PAGE_SET_MERGE_HINT(p, h) (AssertMacro(O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field1 = (h))
 #define PAGE_GET_N_ONDISK(p) (AssertMacro(!O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field2)
 #define PAGE_SET_N_ONDISK(p, n) (AssertMacro(!O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field2 = (n))
 #define PAGE_INC_N_ONDISK(p) (AssertMacro(!O_PAGE_IS(p, LEAF)), ((BTreePageHeader *)(p))->field2++)

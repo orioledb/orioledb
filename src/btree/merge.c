@@ -26,6 +26,7 @@
 #include "utils/stopevent.h"
 #include "transam/undo.h"
 
+#include "funcapi.h"
 #include "miscadmin.h"
 
 /*
@@ -38,6 +39,23 @@
  * then we will try to merge the node page.
  */
 #define O_MERGE_NODE_FREE_RATIO (0.7)
+
+/*
+ * This backend's merge attempts and why they ended as they did.  Read by
+ * orioledb_merge_stats() in tests.
+ */
+typedef struct
+{
+	int64		attempts;
+	int64		merged;
+	int64		noUndo;			/* no room in the page-level undo log */
+	int64		noRoom;			/* the siblings could not take the page */
+	int64		other;			/* locks, IO, a split or a checkpoint */
+	int64		skippedHint;	/* declined by the page's merge hint */
+	int64		skippedUndo;	/* declined, as the undo log still has no room */
+} OMergeStats;
+
+static OMergeStats mergeStats;
 
 static bool can_be_merged(BTreeDescr *desc, Page left, Page right,
 						  CommitSeqNo csn);
@@ -308,6 +326,92 @@ btree_try_merge_pages(BTreeDescr *desc,
 	return true;
 }
 
+/*
+ * can_be_merged() refuses while the target holds more than its sibling can
+ * take: free(sibling) + vacated(sibling) + vacated(target) < data(target).
+ * So, ignoring the target's own vacated bytes, a merge with this sibling
+ * cannot succeed before the target's occupied space drops to the sibling's
+ * free plus vacated space.  Track the largest such bound over the siblings
+ * tried.
+ */
+static inline void
+merge_note_sibling_capacity(Page sibling, LocationIndex *bound, bool *known)
+{
+	int			capacity;
+
+	if (!*known)
+		return;
+
+	/* Only leaf pages keep a vacated-bytes counter. */
+	if (!O_PAGE_IS(sibling, LEAF))
+	{
+		*known = false;
+		return;
+	}
+
+	capacity = (int) BTREE_PAGE_FREE_SPACE(sibling) +
+		(int) PAGE_GET_N_VACATED(sibling);
+	capacity = Min(capacity, ORIOLEDB_BLCKSZ);
+
+	*bound = Max(*bound, (LocationIndex) capacity);
+}
+
+/*
+ * Space a leaf's tuples take, not counting what compaction would reclaim.
+ */
+static inline int
+page_occupied_space(Page p)
+{
+	int			occupied;
+
+	occupied = ORIOLEDB_BLCKSZ - (int) BTREE_PAGE_FREE_SPACE(p) -
+		(int) PAGE_GET_N_VACATED(p);
+	return Max(occupied, 0);
+}
+
+/*
+ * A sparse leaf that failed to merge stays sparse while rows keep leaving it,
+ * and each of them would try again: a rollback deleting rows one by one from
+ * the page it inserted them into is the worst case.  So a leaf whose merge
+ * failed for lack of room in its siblings remembers, in its header, the
+ * occupied space at or below which a retry may succeed, and
+ * is_page_worth_merging() declines the page until then.
+ *
+ * The siblings may get emptier later, which this hint cannot see.  So it
+ * never waits for more than ORIOLEDB_BLCKSZ / 8 bytes to leave the page:
+ * a stale hint delays a merge, it doesn't prevent it.  The eviction walk
+ * ignores the hint, and the hint is dropped when the page is split, merged
+ * into or read back from disk.
+ *
+ * field1 holds the bound in MAXIMUM_ALIGNOF units, plus one; zero means no
+ * hint.  It is written under the page lock: it shares a word with the flags
+ * and the vacated bytes counter.
+ */
+static void
+btree_page_set_merge_hint(Page p, LocationIndex siblingCapacity)
+{
+	int			retryAt;
+
+	Assert(O_PAGE_IS(p, LEAF));
+
+	retryAt = Max((int) siblingCapacity,
+				  page_occupied_space(p) - ORIOLEDB_BLCKSZ / 8);
+	retryAt = Max(retryAt, 0);
+	PAGE_SET_MERGE_HINT(p, retryAt / MAXIMUM_ALIGNOF + 1);
+}
+
+void
+btree_merge_count_skip_undo(void)
+{
+	mergeStats.skippedUndo++;
+}
+
+void
+btree_page_clear_merge_hint(Page p)
+{
+	if (O_PAGE_IS(p, LEAF))
+		PAGE_SET_MERGE_HINT(p, 0);
+}
 
 /*
  * Returns true if page is successfully merged to the left or to the right.
@@ -315,6 +419,19 @@ btree_try_merge_pages(BTreeDescr *desc,
 bool
 btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 						   bool nested, bool wait_io)
+{
+	return btree_try_merge_and_unlock_extended(desc, blkno, nested, wait_io,
+											   NULL);
+}
+
+/*
+ * Likewise btree_try_merge_and_unlock(), but also report whether the merge
+ * was refused for lack of page-level undo space.
+ */
+bool
+btree_try_merge_and_unlock_extended(BTreeDescr *desc, OInMemoryBlkno blkno,
+									bool nested, bool wait_io,
+									bool *undoSpaceLacking)
 {
 	BTreePageItemLocator target_loc,
 				left_loc,
@@ -334,6 +451,13 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 	uint32		parent_change_count;
 	bool		success = false;
 	bool		needsUndo = desc->undoType != UndoLogNone;
+	LocationIndex mergeBound = 0;
+	bool		boundKnown = false;
+	bool		refusedForRoom = false;
+
+	mergeStats.attempts++;
+	if (undoSpaceLacking)
+		*undoSpaceLacking = false;
 
 	/*
 	 * Reserve the required undo size.  We are holding the page lock, so we
@@ -344,6 +468,9 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 												 false))
 	{
 		/* unable to reserve undo location, no opportunity to resume */
+		mergeStats.noUndo++;
+		if (undoSpaceLacking)
+			*undoSpaceLacking = true;
 		unlock_page(blkno);
 		Assert(!have_locked_pages());
 		return false;
@@ -354,6 +481,7 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 	if (level >= ORIOLEDB_MAX_DEPTH)
 	{
+		mergeStats.other++;
 		unlock_page(blkno);
 		if (needsUndo)
 			release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
@@ -420,6 +548,7 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 	 */
 	if (findResult != OFindPageResultSuccess)
 	{
+		mergeStats.other++;
 		if (needsUndo)
 			release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
 		return false;
@@ -434,6 +563,8 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 				   *left_tuph;
 		bool		merge_parent,
 					merged = false;
+
+		boundKnown = false;
 
 		if (!page_is_locked(parent_blkno))
 		{
@@ -501,6 +632,10 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 		merge_parent = (nested && find_context.index > 0);
 
+		/* Only a leaf gets a merge hint, see btree_page_set_merge_hint() */
+		boundKnown = (level == 0);
+		mergeBound = 0;
+
 		/*
 		 * Step 4: try to merge to the right.  On success, all page lock are
 		 * released.  On failure, target and parent page locks are held.
@@ -552,13 +687,22 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 												   &right_loc, right_blkno,
 												   false);
 					if (!merged)
+					{
+						merge_note_sibling_capacity(right, &mergeBound, &boundKnown);
 						unlock_page(right_blkno);
+					}
 				}
 				else
 				{
 					merged = false;
+					boundKnown = false;
 					unlock_page(right_blkno);
 				}
+			}
+			else
+			{
+				/* Downlink is on disk or in IO we chose not to wait for.  */
+				boundKnown = false;
 			}
 		}
 
@@ -597,6 +741,7 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 				 */
 				if (!try_lock_page(left_blkno))
 				{
+					boundKnown = false;
 					unlock_page(parent_blkno);
 					unlock_page(target_blkno);
 					target_blkno = OInvalidInMemoryBlkno;
@@ -626,18 +771,33 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 												   &target_loc, target_blkno,
 												   false);
 					if (!merged)
+					{
+						merge_note_sibling_capacity(left, &mergeBound, &boundKnown);
 						unlock_page(left_blkno);
+					}
 				}
 				else
 				{
 					merged = false;
+					boundKnown = false;
 					unlock_page(left_blkno);
 				}
+			}
+			else
+			{
+				/* Downlink is on disk or in IO we chose not to wait for.  */
+				boundKnown = false;
 			}
 		}
 
 		if (!merged)
 		{
+			/* The siblings refused the merge: remember that */
+			if (boundKnown)
+			{
+				btree_page_set_merge_hint(target, mergeBound);
+				refusedForRoom = true;
+			}
 			unlock_page(parent_blkno);
 			unlock_page(target_blkno);
 			break;
@@ -664,6 +824,13 @@ btree_try_merge_and_unlock(BTreeDescr *desc, OInMemoryBlkno blkno,
 
 	if (needsUndo)
 		release_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
+
+	if (success)
+		mergeStats.merged++;
+	else if (refusedForRoom)
+		mergeStats.noRoom++;
+	else
+		mergeStats.other++;
 
 	Assert(!have_locked_pages());
 	return success;
@@ -835,6 +1002,7 @@ merge_pages(BTreeDescr *desc, OInMemoryBlkno left_blkno,
 	btree_page_reorg(desc, left, items, i, rightHikeySize, rightHikey);
 
 	o_btree_page_calculate_statistics(desc, left);
+	btree_page_clear_merge_hint(left);
 
 	left_header->rightLink = InvalidRightLink;
 	left_header->prevInsertOffset = InvalidOffsetNumber;
@@ -878,4 +1046,55 @@ is_page_too_sparse(BTreeDescr *desc, Page p)
 		space_free = BTREE_PAGE_FREE_SPACE(p);
 		return ((double) space_free / ORIOLEDB_BLCKSZ) >= O_MERGE_NODE_FREE_RATIO;
 	}
+}
+
+/*
+ * is_page_too_sparse(), unless the page's merge hint says that a merge would
+ * fail again.  For the paths that run on every modification of the page; the
+ * eviction walk retries regardless.
+ */
+bool
+is_page_worth_merging(BTreeDescr *desc, Page p)
+{
+	int			hint;
+
+	if (!is_page_too_sparse(desc, p))
+		return false;
+
+	if (!O_PAGE_IS(p, LEAF))
+		return true;
+
+	hint = PAGE_GET_MERGE_HINT(p);
+	if (hint == 0 || page_occupied_space(p) <= (hint - 1) * MAXIMUM_ALIGNOF)
+		return true;
+
+	mergeStats.skippedHint++;
+	return false;
+}
+
+PG_FUNCTION_INFO_V1(orioledb_merge_stats);
+
+/*
+ * This backend's merge counters.  Test-only; the SQL function exists only
+ * in IS_DEV builds.
+ */
+Datum
+orioledb_merge_stats(PG_FUNCTION_ARGS)
+{
+	TupleDesc	tupdesc;
+	Datum		values[7];
+	bool		nulls[7] = {0};
+
+	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
+		elog(ERROR, "return type must be a row type");
+
+	values[0] = Int64GetDatum(mergeStats.attempts);
+	values[1] = Int64GetDatum(mergeStats.merged);
+	values[2] = Int64GetDatum(mergeStats.noUndo);
+	values[3] = Int64GetDatum(mergeStats.noRoom);
+	values[4] = Int64GetDatum(mergeStats.other);
+	values[5] = Int64GetDatum(mergeStats.skippedHint);
+	values[6] = Int64GetDatum(mergeStats.skippedUndo);
+
+	PG_RETURN_DATUM(HeapTupleGetDatum(heap_form_tuple(tupdesc, values, nulls)));
 }

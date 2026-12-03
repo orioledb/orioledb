@@ -19,6 +19,7 @@
 #include "btree/find.h"
 #include "btree/io.h"
 #include "btree/scan.h"
+#include "btree/undo.h"
 #include "catalog/cic_spool.h"
 #include "catalog/o_tables.h"
 #include "catalog/o_sys_cache.h"
@@ -2320,6 +2321,7 @@ orioledb_error_cleanup_hook(void)
 	ppool_run_clock_depth = 0;
 	btree_io_error_cleanup();
 	o_reset_syscache_hooks();
+	btree_undo_forget_pending_merge();
 	o_ddl_cleanup();
 	if (orioledb_s3_mode)
 		s3_headers_error_cleanup();

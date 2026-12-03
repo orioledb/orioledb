@@ -860,6 +860,35 @@ class MergeTest(BaseTest):
 		    node.execute("SELECT orioledb_tbl_check('o_merge'::regclass)")[0]
 		    [0])
 
+	def test_rollback_merges_once_per_page(self):
+		"""
+		Rollback removes a transaction's rows page by page.  A leaf it empties
+		gets one merge attempt, not one per row removed after it turned sparse.
+		"""
+		node = self.node
+		con = node.connect()
+		con.execute("INSERT INTO o_merge"
+		            " (SELECT id FROM generate_series(1, 20000) id);")
+		con.commit()
+		con.execute("INSERT INTO o_merge"
+		            " (SELECT id FROM generate_series(20001, 120000) id);")
+		before = con.execute(
+		    "SELECT attempts, merged FROM orioledb_merge_stats();")[0]
+		con.rollback()
+		after = con.execute(
+		    "SELECT attempts, merged FROM orioledb_merge_stats();")[0]
+		con.close()
+
+		attempts = after[0] - before[0]
+		merged = after[1] - before[1]
+		self.assertGreater(merged, 100)
+		self.assertLessEqual(attempts, merged + merged // 10)
+		self.assertEqual(
+		    node.execute("SELECT COUNT(*) FROM o_merge;")[0][0], 20000)
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_merge'::regclass)")[0]
+		    [0])
+
 	def test_merge_free_extent_concurrent_checkpoint(self):
 		"""
 		btree_try_merge_pages() captures the right page's checkpoint number while

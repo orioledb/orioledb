@@ -299,6 +299,8 @@ extern void modify_undo_callback(UndoLogType undoType,
 								 OXid oxid,
 								 OUndoCallbackStage stage,
 								 bool changeCountsValid);
+extern void btree_undo_flush_pending_merge(void);
+extern void btree_undo_forget_pending_merge(void);
 extern void lock_undo_callback(UndoLogType undoType, UndoLocation location,
 							   UndoStackItem *baseItem,
 							   OXid oxid, OUndoCallbackStage stage,
