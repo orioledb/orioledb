@@ -46,6 +46,8 @@ is_recovery_in_progress(void)
 extern XLogRecPtr recovery_get_effective_replay_ptr(void);
 extern XLogRecPtr recovery_restart_held_ptr(void);
 extern bool recovery_is_safe_mode(void);
+extern XLogRecPtr recovery_checkpoint_pin(XLogRecPtr replayPtr);
+extern void recovery_wait_checkpoint_pin(XLogRecPtr redoPtr);
 
 extern bool orioledb_recovery_stops_before_hook(XLogReaderState *record,
 												TransactionId *recordXid,
