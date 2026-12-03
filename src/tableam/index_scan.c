@@ -176,7 +176,13 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 			valid = false;
 	}
 
-	for (i = 0; i < so->numArrayKeys; i++)
+	/*
+	 * Array membership test.  Like the checks above, it runs only while the
+	 * tuple is still valid.  A binary search wastes time on a tuple that the
+	 * bounds already rejected.  Such a tuple usually has a NULL in the array
+	 * column.
+	 */
+	for (i = 0; valid && i < so->numArrayKeys; i++)
 	{
 		BTArrayKeyInfo *arrayKey = arrayKeys + i;
 		ScanKey		key = so->keyData + arrayKey->scan_key;
@@ -213,6 +219,19 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 			OComparator *comparator;
 
 			Assert(arrayKey->num_elems > 0);
+
+			/*
+			 * btree operators are strict.  A NULL matches no element, and
+			 * preprocessing already removed the NULL elements.  The
+			 * comparator must not see the NULL.  For a by-reference type, the
+			 * comparator reads the NULL as a value and dereferences a null
+			 * pointer.
+			 */
+			if (isnull)
+			{
+				valid = false;
+				break;
+			}
 
 			/*
 			 * The array elements are sorted in index-column order, so the
@@ -854,6 +873,20 @@ o_iterate_index(OIndexDescr *indexDescr, OScanState *ostate,
 
 							if (!key->exclusion_fn)
 								continue;
+
+							/*
+							 * Index operators are strict.  A NULL satisfies
+							 * no scan key, so it matches no key and conflicts
+							 * with no row.  The operator must not see it. For
+							 * a by-reference type, the operator reads it as a
+							 * value and dereferences a null pointer. For a
+							 * by-value type, it reads the NULL as zero.
+							 */
+							if (isnull)
+							{
+								tup_is_valid = false;
+								break;
+							}
 
 							cmp = o_call_exclusion_fn(key->exclusion_fn, key->value, value, indexDescr->fields[i].collation);
 
