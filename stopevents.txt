@@ -16,6 +16,7 @@ modify_start
 page_read
 page_split
 recovery_start
+recovery_worker_apply
 scan_end
 split_fail
 step_left
