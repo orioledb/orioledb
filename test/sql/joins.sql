@@ -2,18 +2,19 @@ CREATE SCHEMA joins;
 SET SESSION search_path = 'joins';
 CREATE EXTENSION orioledb;
 
+-- Autoanalyze of these tables would flip the join plans below.
 CREATE TABLE o_joins1
 (
 	id1 float8 NOT NULL,
 	id2 text NOT NULL,
 	PRIMARY KEY(id1, id2)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 CREATE TABLE o_joins2
 (
 	id1 float8 NOT NULL,
 	id2 text NOT NULL,
 	PRIMARY KEY(id1, id2)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 
 INSERT INTO o_joins1
 SELECT a, repeat('x', b) || repeat ('z', c)
@@ -72,7 +73,7 @@ CREATE TABLE o_joins1
 	id2 text NOT NULL,
 	id1 float8 NOT NULL,
 	PRIMARY KEY (id1, id2)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 INSERT INTO o_joins1 (SELECT id2, id1 FROM o_joins2);
 
 SET enable_hashjoin = off;
@@ -95,7 +96,7 @@ CREATE TABLE o_joins1
 (
 	id1 float8 NOT NULL,
 	id2 text NOT NULL
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 CREATE UNIQUE INDEX o_joins1_idx ON o_joins1 (id1, id2 DESC);
 INSERT INTO o_joins1 (SELECT id1, id2 FROM o_joins2);
 
@@ -121,7 +122,7 @@ CREATE TABLE o_joins1
 (
 	id2 text NOT NULL,
 	id1 float8 NOT NULL
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 CREATE UNIQUE INDEX o_joins1_idx ON o_joins1 (id1 DESC, id2 DESC);
 INSERT INTO o_joins1 (SELECT id2, id1 FROM o_joins2);
 
