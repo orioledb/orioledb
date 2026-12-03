@@ -14,6 +14,11 @@
 #ifndef __UNDO_H__
 #define __UNDO_H__
 
+/*
+ * Fields are grouped into cache lines by how they are accessed.  The
+ * locations every undo record and every reservation advance get a line each,
+ * so that their atomics don't invalidate fields that every snapshot reads.
+ */
 typedef struct
 {
 	/*---
@@ -73,7 +78,7 @@ typedef struct
 	 *	   - advance shared meta->lastUsedLocation by the value of the
 	 *		 reservation size.
 	 */
-	pg_atomic_uint64 lastUsedLocation;
+	pg_atomic_uint64 lastUsedLocation pg_attribute_aligned(PG_CACHE_LINE_SIZE);
 
 	/*
 	 * advanceReservedLocation is used for preliminary reservation of RAM undo
@@ -92,7 +97,7 @@ typedef struct
 	 * buffer - revert modifications on advanceReservedLocation and return
 	 * failure.
 	 */
-	pg_atomic_uint64 advanceReservedLocation;
+	pg_atomic_uint64 advanceReservedLocation pg_attribute_aligned(PG_CACHE_LINE_SIZE);
 
 	/*-----
 	 * Eviction of undo log from the RAM buffer to the file range on disk is
@@ -110,8 +115,16 @@ typedef struct
 	 * equals to writeInProgressLocation`, then there is no in-progress
 	 * eviction process at the moment.
 	 */
-	pg_atomic_uint64 writeInProgressLocation;
+	pg_atomic_uint64 writeInProgressLocation pg_attribute_aligned(PG_CACHE_LINE_SIZE);
 	pg_atomic_uint64 writtenLocation;
+
+	/*
+	 * writeInProgressChangeCount is used together with a
+	 * wait_for_even_write_in_progress_changecount() method to fix concurrency
+	 * between undo_write() and evict_undo_to_disk() methods (protects shared
+	 * meta' write/written locations).
+	 */
+	uint32		writeInProgressChangeCount;
 
 	/*
 	 * lastUsedUndoLocationWhenUpdatedMinLocation is modified by the
@@ -124,7 +137,7 @@ typedef struct
 	 * 1/10 of the undo log is passed. NOTE: location values in shared meta
 	 * may lag behind each process's data' actual undoRetainLocations.
 	 */
-	pg_atomic_uint64 lastUsedUndoLocationWhenUpdatedMinLocation;
+	pg_atomic_uint64 lastUsedUndoLocationWhenUpdatedMinLocation pg_attribute_aligned(PG_CACHE_LINE_SIZE);
 
 	/*
 	 * minProcTransactionRetainLocation is used for transaction rollback. It
@@ -156,11 +169,29 @@ typedef struct
 	pg_atomic_uint64 minProcReservedLocation;
 
 	/*
+	 * minUndoLocationsMutex is primarily used by update_min_undo_locations()
+	 * method, also is used by evict_undo_to_disk() method to protect shared
+	 * meta' fields, but is released for eviction writes; also is used in some
+	 * cases to protect shared meta' retain* locations and write/written
+	 * locations.
+	 */
+	slock_t		minUndoLocationsMutex;
+
+	/*
+	 * minUndoLocationsChangeCount gets increased by
+	 * update_min_undo_locations() method. minUndoLocationsChangeCount is used
+	 * together with wait_for_even_min_undo_locations_changecount() method to
+	 * fix concurrency between update_min_undo_locations() method and
+	 * set_my_reserved_location() & set_my_snapshot_retain_location() methods.
+	 */
+	uint32		minUndoLocationsChangeCount;
+
+	/*
 	 * [checkpointRetainStartLocation; checkpointRetainEndLocation) represents
 	 * the undo range retained for the checkpoint.  This range allows the
 	 * rollback of any transaction that was in-progress during checkpointing.
 	 */
-	pg_atomic_uint64 checkpointRetainStartLocation;
+	pg_atomic_uint64 checkpointRetainStartLocation pg_attribute_aligned(PG_CACHE_LINE_SIZE);
 	pg_atomic_uint64 checkpointRetainEndLocation;
 
 	/*
@@ -190,24 +221,6 @@ typedef struct
 	pg_atomic_uint64 cleanedCheckpointEndLocation;
 
 	/*
-	 * minUndoLocationsMutex is primarily used by update_min_undo_locations()
-	 * method, also is used by evict_undo_to_disk() method to protect shared
-	 * meta' fields, but is released for eviction writes; also is used in some
-	 * cases to protect shared meta' retain* locations and write/written
-	 * locations.
-	 */
-	slock_t		minUndoLocationsMutex;
-
-	/*
-	 * minUndoLocationsChangeCount gets increased by
-	 * update_min_undo_locations() method. minUndoLocationsChangeCount is used
-	 * together with wait_for_even_min_undo_locations_changecount() method to
-	 * fix concurrency between update_min_undo_locations() method and
-	 * set_my_reserved_location() & set_my_snapshot_retain_location() methods.
-	 */
-	uint32		minUndoLocationsChangeCount;
-
-	/*
 	 * sysXidUndoLocationChangeCount is a counter used for caching in
 	 * get_current_replication_catalog_retain_undo_location(). When trying to
 	 * use cached value it checks if this counter is not modified since last
@@ -215,14 +228,6 @@ typedef struct
 	 * without reading actual system tree.
 	 */
 	uint32		sysXidUndoLocationChangeCount;
-
-	/*
-	 * writeInProgressChangeCount is used together with a
-	 * wait_for_even_write_in_progress_changecount() method to fix concurrency
-	 * between undo_write() and evict_undo_to_disk() methods (protects shared
-	 * meta' write/written locations).
-	 */
-	uint32		writeInProgressChangeCount;
 
 	int			undoWriteTrancheId; /* tranche-group ID of the LWLock */
 
