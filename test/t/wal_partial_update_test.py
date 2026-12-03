@@ -260,6 +260,55 @@ class WalPartialUpdateTest(BaseTest):
 		self.check_index(node)
 		node.stop()
 
+	def test_partial_update_own_newer_version(self):
+		"""
+		The checkpoint images a version the replayed transaction made after
+		the record, in a subtransaction it then rolls back.  The record must
+		not take fields from that version.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql(SETUP)
+
+		ctl = node.connect()
+		con = node.connect()
+
+		# Park the checkpointer after replay start, before the table's trees
+		ctl.execute("SELECT pg_stopevent_set('checkpoint_table_start',\n"
+		            "format(E'$.table.reloid == \\045s',\n"
+		            "'o_upd'::regclass::oid)::jsonpath);")
+		ctl.commit()
+		con_ck = node.connect()
+		t_ck = ThreadQueryExecutor(con_ck, "CHECKPOINT;")
+		t_ck.start()
+		wait_checkpointer_stopevent(node)
+
+		con.execute("UPDATE o_upd SET b = 'bb' WHERE id = 307;")
+		con.execute("SAVEPOINT s;")
+		con.execute("UPDATE o_upd SET a = a + 1, c = 0 WHERE id = 307;")
+
+		ctl.execute("SELECT pg_stopevent_reset('checkpoint_table_start');")
+		ctl.commit()
+		t_ck.join()
+
+		con.execute("ROLLBACK TO SAVEPOINT s;")
+		con.commit()
+		con.close()
+		con_ck.close()
+		ctl.close()
+
+		expected = node.execute(CHECK)[0][0]
+		node.stop(['-m', 'immediate'])
+		node.start()
+		self.assertEqual(
+		    node.execute("SELECT a, b, c FROM o_upd WHERE id = 307;"),
+		    [(307, 'bb', 307 / 3.0)])
+		self.assertEqual(node.execute(CHECK)[0][0], expected)
+		self.check_index(node)
+		node.stop()
+
 	def wait_log(self, node, text, since, timeout=120):
 		deadline = time.time() + timeout
 		while time.time() < deadline:

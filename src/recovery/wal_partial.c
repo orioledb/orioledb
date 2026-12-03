@@ -256,12 +256,23 @@ o_wal_partial_update_get_key(Pointer payload)
  * version below it.  Otherwise its fields would survive the rollback under
  * this transaction, and so would the stale secondary index entries the
  * checkpoint owes a fix-up for.
+ *
+ * Replay also rolls back a version of this very transaction that isn't older
+ * than the record's (see o_update_copy_callback()): the checkpoint imaged it
+ * after the record was made.  Its fields could come from a subtransaction
+ * rolled back later, and a rollback to the savepoint would restore them from
+ * the undo record replay makes.
  */
 static TupleFetchCallbackResult
 replaced_version_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 						  void *arg, bool oxidIsFinished)
 {
-	if (oxidIsFinished || tupOxid == get_current_oxid_if_any())
+	uint32		rowVersion = *((uint32 *) arg);
+
+	if (oxidIsFinished)
+		return OTupleFetchMatch;
+	if (tupOxid == get_current_oxid_if_any() &&
+		o_tuple_get_version(tuple) < rowVersion)
 		return OTupleFetchMatch;
 	return OTupleFetchNext;
 }
@@ -299,7 +310,8 @@ o_wal_partial_update_build(OIndexDescr *primary, Pointer payload,
 											&o_in_progress_snapshot, NULL,
 											CurrentMemoryContext, NULL,
 											&deleted,
-											replaced_version_callback, NULL);
+											replaced_version_callback,
+											&rowVersion);
 	pfree(key.data);
 	if (O_TUPLE_IS_NULL(oldTuple))
 		return false;
