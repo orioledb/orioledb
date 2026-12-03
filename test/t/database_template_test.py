@@ -9,31 +9,6 @@ from testgres.exceptions import QueryException
 
 class DatabaseTemplateTest(BaseTest):
 
-	def test_create_database_copy_replica_restart(self):
-		master = self.node
-		master.start()
-		replica = self.getReplica()
-		replica.start()
-		master.safe_psql("CREATE DATABASE source;")
-		master.safe_psql(
-		    'source', """
-			CREATE EXTENSION orioledb;
-			CREATE TABLE test(id int) USING orioledb;
-			INSERT INTO test VALUES (1);
-		""")
-		self.catchup_orioledb(replica)
-
-		master.safe_psql("CREATE DATABASE copied TEMPLATE source;")
-		for restart in (False, True):
-			if restart:
-				replica.restart()
-			self.catchup_orioledb(replica)
-			replica.poll_query_until("SELECT orioledb_recovery_synchronized()",
-			                         dbname='copied',
-			                         max_attempts=60)
-			self.assertEqual(replica.execute('copied', "SELECT * FROM test"),
-			                 [(1, )])
-
 	TEMPLATE_DDL = """
         CREATE EXTENSION orioledb;
 
@@ -225,3 +200,39 @@ class DatabaseTemplateTest(BaseTest):
 				self.check_orioledb_data(replica, "orioledb_template")
 				self.check_orioledb_data(master, "orioledb")
 				self.check_orioledb_data(replica, "orioledb")
+
+	def test_create_database_copy_replica_restart(self):
+		"""
+		The standby replays DATABASE_TEMPLATE_CHECKPOINT in the middle of the
+		container that also holds the copy's system-tree inserts.  The
+		checkpoint it runs must not let a restart skip the rest of that
+		container.
+		"""
+		master = self.node
+		master.start()
+		replica = self.getReplica()
+		replica.start()
+		master.safe_psql("CREATE DATABASE source;")
+		master.safe_psql(
+		    'source', """
+			CREATE EXTENSION orioledb;
+			CREATE TABLE test(id int) USING orioledb;
+			INSERT INTO test VALUES (1);
+		""")
+		self.catchup_orioledb(replica)
+		master.safe_psql("CREATE DATABASE copied TEMPLATE source;")
+
+		self.check_copied_test_table(replica)
+		replica.restart()
+		self.check_copied_test_table(replica)
+		replica.stop(['-m', 'immediate'])
+		replica.start()
+		self.check_copied_test_table(replica)
+
+	def check_copied_test_table(self, replica):
+		self.catchup_orioledb(replica)
+		replica.poll_query_until("SELECT orioledb_recovery_synchronized()",
+		                         dbname='copied',
+		                         max_attempts=60)
+		self.assertEqual(replica.execute('copied', "SELECT * FROM test"),
+		                 [(1, )])

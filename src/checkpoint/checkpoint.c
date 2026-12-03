@@ -1709,11 +1709,13 @@ get_checkpoint_xlog_ptr(void)
 	if (is_recovery_in_progress())
 	{
 		/*
-		 * A database-template checkpoint can be requested partway through
-		 * replaying an OrioleDB WAL container.  GetCurrentReplayRecPtr()
-		 * includes that entire record, including sys-tree changes not yet
-		 * applied.  Pin replay to the last completed record so those changes
-		 * are replayed after a restart instead of being skipped.
+		 * A pin must not pass a record whose replay hasn't finished, or a
+		 * restart skips the part of it the checkpoint didn't capture.  That
+		 * happens when a DATABASE_TEMPLATE_CHECKPOINT record makes replay
+		 * request a checkpoint halfway through its container, or when a
+		 * restartpoint runs while a container is being replayed.  So take
+		 * the end of the last finished record: the one in progress is
+		 * replayed again after a restart.
 		 *
 		 * FIXME: synchronize recovery workers.
 		 */
