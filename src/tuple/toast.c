@@ -19,6 +19,9 @@
 #include "btree/find.h"
 #include "btree/insert.h"
 #include "btree/modify.h"
+#include "btree/page_chunks.h"
+#include "btree/page_contents.h"
+#include "btree/page_state.h"
 #include "recovery/recovery.h"
 #include "recovery/wal.h"
 #include "recovery/wal_record.h"
@@ -974,7 +977,8 @@ generic_toast_get(ToastAPI *api, void *key, Size data_size,
 	BTreeIterator *it;
 	void	   *nextKey;
 	int			max_length = api->getMaxChunkSize(key, arg);
-	int			actual_size;
+	Size		actual_size;
+	uint32		expected_chunknum = 0;
 	Pointer		data;
 
 	nextKey = api->getNextKey(key, arg);
@@ -991,6 +995,7 @@ generic_toast_get(ToastAPI *api, void *key, Size data_size,
 	{
 		OTuple		tup;
 		int			iter_data_size;
+		uint32		chunknum;
 
 		tup = o_btree_iterator_fetch(it, NULL, nextKey, BTreeKeyBound, false, NULL);
 
@@ -998,14 +1003,29 @@ generic_toast_get(ToastAPI *api, void *key, Size data_size,
 		if (O_TUPLE_IS_NULL(tup))
 			break;
 
+		chunknum = api->getTupleChunknum(tup, arg);
+		if (chunknum != expected_chunknum)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_internal("unexpected chunk number %d (expected %d)",
+									 chunknum, expected_chunknum)));
+
 		iter_data_size = api->getTupleDataSize(tup, arg);
 
+		if (iter_data_size > max_length)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_internal("unexpected chunk size %d (maximum %d) in chunk %d",
+									 iter_data_size, max_length,
+									 chunknum)));
+
 		if (actual_size + iter_data_size > data_size)
-		{
-			/* avoid memcpy to unallocated memory */
-			actual_size += iter_data_size;
-			break;
-		}
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_internal("unexpected chunk size %d in chunk %d (total %zu, expected %zu)",
+									 iter_data_size, chunknum,
+									 actual_size + iter_data_size,
+									 data_size)));
 
 		memcpy(data + actual_size,
 			   api->getTupleData(tup, arg),
@@ -1013,21 +1033,21 @@ generic_toast_get(ToastAPI *api, void *key, Size data_size,
 		pfree(tup.data);
 
 		actual_size += iter_data_size;
+		expected_chunknum++;
 
-		if (iter_data_size < max_length)
+		if (actual_size >= data_size)
 			break;
-
-		Assert(actual_size <= data_size);
 	} while (true);
 
 	btree_iterator_free(it);
 
-	Assert(actual_size == data_size);
 	if (actual_size != data_size)
-	{
-		pfree(data);
-		return NULL;
-	}
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg_internal("missing chunk number %d (got %zu bytes, expected %zu)",
+								 expected_chunknum, actual_size,
+								 data_size)));
+
 	return data;
 }
 
@@ -1047,6 +1067,8 @@ generic_toast_get_any_common(ToastAPI *api,
 	Pointer		nextKey;
 	OTuple		tuple;
 	StringInfoData str;
+	int			max_length = api->getMaxChunkSize(key, arg);
+	uint32		expected_chunknum = 0;
 
 	nextKey = api->getNextKey(key, arg);
 
@@ -1055,6 +1077,7 @@ generic_toast_get_any_common(ToastAPI *api,
 	do
 	{
 		uint32		chunk_size;
+		uint32		chunknum;
 
 		tuple = o_btree_iterator_fetch(it, NULL, nextKey, BTreeKeyBound, false, NULL);
 
@@ -1073,11 +1096,27 @@ generic_toast_get_any_common(ToastAPI *api,
 				memcpy(*found_key, tuple.data, key_size);
 			}
 		}
+
+		chunknum = api->getTupleChunknum(tuple, arg);
+		if (chunknum != expected_chunknum)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_internal("unexpected chunk number %d (expected %d)",
+									 chunknum, expected_chunknum)));
+
 		chunk_size = api->getTupleDataSize(tuple, arg);
+		if ((int) chunk_size > max_length)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg_internal("unexpected chunk size %d (maximum %d) in chunk %d",
+									 (int) chunk_size, max_length,
+									 chunknum)));
+
 		appendBinaryStringInfo(&str, api->getTupleData(tuple, arg),
 							   chunk_size);
 		*data_size += chunk_size;
 		pfree(tuple.data);
+		expected_chunknum++;
 	} while (true);
 
 	if (*data_size == 0)
@@ -1982,3 +2021,156 @@ toast_tuple_print(TupleDesc tupDesc, OTupleFixedFormatSpec *spec,
 	}
 	appendStringInfo(buf, ") ");
 }
+
+#ifdef IS_DEV
+
+PG_FUNCTION_INFO_V1(orioledb_test_corrupt_toast);
+
+/*
+ * Corrupt toast B-tree page data to trigger detection checks.
+ *
+ * mode = 'sequence': change the second chunk's chunknum to 999 on the page,
+ *                    so the reader sees chunknum 999 when expecting 1
+ * mode = 'missing':  change all toast tuples' attnum to 999 on the page,
+ *                    so the reader's bounded iteration finds no matching chunks
+ *
+ * Operates on the first leaf page of the toast tree.
+ * Test-only; guarded by IS_DEV.
+ */
+Datum
+orioledb_test_corrupt_toast(PG_FUNCTION_ARGS)
+{
+	Oid			relid = PG_GETARG_OID(0);
+	char	   *mode = text_to_cstring(PG_GETARG_TEXT_PP(1));
+	Relation	rel;
+	OTableDescr *descr;
+	OIndexDescr *toast;
+	BTreeDescr *toastDesc;
+	OInMemoryBlkno blkno;
+	int			chunknum_attno;
+	int			attnum_attno;
+	int			corrupted = 0;
+	bool		corrupt_sequence;
+
+	orioledb_check_shmem();
+
+	if (strcmp(mode, "sequence") == 0)
+		corrupt_sequence = true;
+	else if (strcmp(mode, "missing") == 0)
+		corrupt_sequence = false;
+	else
+		ereport(ERROR,
+				(errmsg("mode must be 'sequence' or 'missing'")));
+
+	rel = relation_open(relid, AccessShareLock);
+	descr = relation_get_descr(rel);
+	if (!descr)
+		ereport(ERROR,
+				(errcode(ERRCODE_WRONG_OBJECT_TYPE),
+				 errmsg("relation oid %u is not orioledb", relid)));
+
+	if (!descr->toast)
+		ereport(ERROR,
+				(errmsg("relation has no toast tree")));
+
+	toast = descr->toast;
+	toastDesc = &toast->desc;
+
+	chunknum_attno = toast->leafTupdesc->natts + CHUNKN_POS - DATA_POS;
+	attnum_attno = toast->leafTupdesc->natts + ATTN_POS - DATA_POS;
+
+	o_btree_load_shmem(toastDesc);
+	blkno = toastDesc->rootInfo.rootPageBlkno;
+
+	lock_page(blkno);
+	while (true)
+	{
+		Page		p = O_GET_IN_MEMORY_PAGE(blkno);
+
+		if (O_PAGE_IS(p, LEAF))
+		{
+			BTreePageItemLocator loc;
+
+			BTREE_PAGE_FOREACH_ITEMS(p, &loc)
+			{
+				OTuple		tup;
+				bool		isnull;
+				int32		chunknum;
+
+				BTREE_PAGE_READ_LEAF_TUPLE(tup, p, &loc);
+
+				chunknum = DatumGetInt32(o_fastgetattr(tup, chunknum_attno,
+													   toast->leafTupdesc,
+													   &toast->leafSpec,
+													   &isnull));
+
+				if (corrupt_sequence && chunknum == 1)
+				{
+					OTupleAttrCompact *att;
+					Pointer		attr_base;
+					int32	   *ptr;
+
+					att = OTupleDescAttrFast(toast->leafTupdesc,
+											 chunknum_attno - 1);
+					Assert(att->attcacheoff >= 0);
+					if (tup.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT)
+						attr_base = tup.data;
+					else
+						attr_base = tup.data +
+							OTupleHeaderDataOff((OTupleHeader) tup.data);
+					ptr = (int32 *) (attr_base + att->attcacheoff);
+					*ptr = 999;
+					corrupted++;
+					break;
+				}
+				else if (!corrupt_sequence)
+				{
+					OTupleAttrCompact *att;
+					Pointer		attr_base;
+					int16	   *ptr;
+
+					att = OTupleDescAttrFast(toast->leafTupdesc,
+											 attnum_attno - 1);
+					Assert(att->attcacheoff >= 0);
+					if (tup.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT)
+						attr_base = tup.data;
+					else
+						attr_base = tup.data +
+							OTupleHeaderDataOff((OTupleHeader) tup.data);
+					ptr = (int16 *) (attr_base + att->attcacheoff);
+					*ptr = 999;
+					corrupted++;
+				}
+			}
+			unlock_page(blkno);
+			break;
+		}
+		else
+		{
+			BTreePageItemLocator loc;
+			BTreeNonLeafTuphdr *tuphdr;
+			OInMemoryBlkno child;
+
+			BTREE_PAGE_LOCATOR_FIRST(p, &loc);
+			tuphdr = (BTreeNonLeafTuphdr *)
+				BTREE_PAGE_LOCATOR_GET_ITEM(p, &loc);
+
+			if (!DOWNLINK_IS_IN_MEMORY(tuphdr->downlink))
+			{
+				unlock_page(blkno);
+				ereport(ERROR,
+						(errmsg("leftmost child is not in memory")));
+			}
+			child = DOWNLINK_GET_IN_MEMORY_BLKNO(tuphdr->downlink);
+			lock_page(child);
+			unlock_page(blkno);
+			blkno = child;
+		}
+	}
+
+	relation_close(rel, AccessShareLock);
+
+	PG_RETURN_INT32(corrupted);
+}
+
+#endif							/* IS_DEV */

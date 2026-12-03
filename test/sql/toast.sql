@@ -1186,8 +1186,36 @@ DROP TABLE o_sm_dst;
 DROP TABLE o_sm_external;
 DROP TABLE o_sm_nulls;
 DROP TABLE o_sm_upsert;
-DROP FUNCTION generate_string(integer, integer);
 RESET max_parallel_workers_per_gather;
+
+-- Toast corruption detection: inject page-level corruption and verify errors.
+CREATE TABLE o_toast_cd (
+	id int PRIMARY KEY,
+	val text NOT NULL COLLATE "C"
+) USING orioledb;
+
+INSERT INTO o_toast_cd VALUES (1, generate_string(1, 10000));
+SELECT id, length(val) FROM o_toast_cd;
+
+SELECT orioledb_test_corrupt_toast('o_toast_cd'::regclass, 'sequence');
+SELECT val FROM o_toast_cd WHERE id = 1;
+
+DROP TABLE o_toast_cd;
+
+CREATE TABLE o_toast_cd (
+	id int PRIMARY KEY,
+	val text NOT NULL COLLATE "C"
+) USING orioledb;
+
+INSERT INTO o_toast_cd VALUES (1, generate_string(2, 10000));
+SELECT id, length(val) FROM o_toast_cd;
+
+SELECT orioledb_test_corrupt_toast('o_toast_cd'::regclass, 'missing');
+SELECT val FROM o_toast_cd WHERE id = 1;
+
+DROP TABLE o_toast_cd;
+
+DROP FUNCTION generate_string(integer, integer);
 
 -- Toast chunk underflow: composite PK with large text column leaves no room
 -- for toast chunk data.  Use STORAGE EXTERNAL to prevent compression.
