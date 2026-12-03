@@ -138,7 +138,7 @@ typedef struct
 {
 	LogicalXidCtx ctx;
 	SubTransactionId subid;
-} PrevLogicalXidEntry;
+}			PrevLogicalXidEntry;
 
 static List *prevLogicalXids = NIL; /* stack of PrevLogicalXidEntry for all
 									 * xids on subxact's chain, for correct
@@ -152,7 +152,7 @@ typedef struct
 {
 	TransactionId xid;
 	SubTransactionId parentSubid;
-} ReleasedLogicalXid;
+}			ReleasedLogicalXid;
 
 /*
  * ReleasedLogicalXid entries, freed at the top-level end.  The decoder keeps
@@ -165,7 +165,7 @@ typedef struct
  * Entries are in release order, and nAbortLoggedXids counts the ones at the
  * end whose abort log_released_xids_abort() has just logged.
  */
-static ReleasedLogicalXid *releasedLogicalXids = NULL;
+static ReleasedLogicalXid * releasedLogicalXids = NULL;
 static int	nReleasedLogicalXids = 0;
 static int	maxReleasedLogicalXids = 0;
 static int	nAbortLoggedXids = 0;
@@ -187,7 +187,7 @@ prev_logical_xid_pushed_by(SubTransactionId subid)
 	return entry != NULL && entry->subid == subid;
 }
 
-static OXidMapItem *xidBuffer;
+static OXidMapItem * xidBuffer;
 
 /*
  * Per-page dirty bitmap for xidBuffer.  One bit per ORIOLEDB_BLCKSZ page
@@ -2287,6 +2287,42 @@ oxid_get_csn(OXid oxid, bool getRawCsn)
 		return COMMITSEQNO_INPROGRESS;
 
 	return csn;
+}
+
+/*
+ * Read csn exactly the way a hot standby backend does in map_oxid(),
+ * bypassing the recovery hash table.  For diagnostic use only.
+ */
+CommitSeqNo
+oxid_read_circular_buffer_csn(OXid oxid)
+{
+	CommitSeqNo csn;
+	OXidMapItem mapItem = {0};
+
+	if (oxid < pg_atomic_read_u64(&xid_meta->globalXmin))
+		return COMMITSEQNO_FROZEN;
+
+	csn = pg_atomic_read_u64(&xidBuffer[oxid % xid_circular_buffer_size].csn);
+	pg_read_barrier();
+
+	if (oxid >= pg_atomic_read_u64(&xid_meta->writeInProgressXmin))
+		return csn;
+
+	/* Evicted from circular buffer; fall through to o_buffers like map_oxid. */
+	if (oxid >= pg_atomic_read_u64(&xid_meta->writtenXmin))
+	{
+		LWLockAcquire(&xid_meta->xidMapWriteLock, LW_SHARED);
+		LWLockRelease(&xid_meta->xidMapWriteLock);
+	}
+
+	if (oxid < pg_atomic_read_u64(&xid_meta->globalXmin))
+		return COMMITSEQNO_FROZEN;
+
+	o_buffers_read(&buffersDesc, (Pointer) &mapItem, OXID_BUFFERS_TAG,
+				   oxid * sizeof(OXidMapItem),
+				   sizeof(OXidMapItem), false);
+
+	return pg_atomic_read_u64(&mapItem.csn);
 }
 
 /*

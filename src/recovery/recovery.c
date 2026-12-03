@@ -123,15 +123,15 @@ typedef struct
 	OIndexType	type;
 	/* Handle for the worker */
 	BackgroundWorkerHandle *handle;
-} RecoveryWorkerState;
+}			RecoveryWorkerState;
 
-static RecoveryWorkerState *workers_pool;
+static RecoveryWorkerState * workers_pool;
 
 typedef struct
 {
 	ORelOids	oids;			/* hash table key */
 	uint64		position;
-} RecoveryIdxBuildQueueState;
+}			RecoveryIdxBuildQueueState;
 
 /*
  * Recovery transaction state.
@@ -193,7 +193,7 @@ typedef struct
 	bool		wal_modify;
 	/* usage map */
 	bool	   *used_by;
-} RecoveryXidState;
+}			RecoveryXidState;
 
 #define RetainUndoNodeGetRecoveryXidState(node, undoType) \
 	((RecoveryXidState *) ((Pointer) (node) - \
@@ -205,7 +205,7 @@ typedef struct
 	XidRecKind	kind;
 	UndoStackLocations undoStack;
 	dlist_node	node;
-} CheckpointUndoStack;
+}			CheckpointUndoStack;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
 
@@ -213,7 +213,7 @@ typedef struct WorkerUndoTempHeader
 {
 	int			worker_id;
 	uint32		num_transactions;
-} WorkerUndoTempHeader;
+}			WorkerUndoTempHeader;
 
 typedef struct WorkerUndoTempEntry
 {
@@ -223,13 +223,13 @@ typedef struct WorkerUndoTempEntry
 	UndoLocation undoRetainLocs[UndoLogsCount];
 	uint32		numCheckpointStacks;
 	/* How many checkpoint stacks follow */
-} WorkerUndoTempEntry;
+}			WorkerUndoTempEntry;
 
 typedef struct WorkerUndoTempCheckpointStack
 {
 	XidRecKind	kind;
 	UndoStackLocations undoStack;
-} WorkerUndoTempCheckpointStack;
+}			WorkerUndoTempCheckpointStack;
 
 PG_FUNCTION_INFO_V1(orioledb_recovery_synchronized);
 
@@ -244,8 +244,8 @@ retain_undo_pairingheap_cmp(const pairingheap_node *a,
 							void *arg)
 {
 	int			num = *((int *) arg);
-	const RecoveryXidState *l = RetainUndoNodeGetRecoveryXidState(a, num);
-	const RecoveryXidState *r = RetainUndoNodeGetRecoveryXidState(b, num);
+	const		RecoveryXidState *l = RetainUndoNodeGetRecoveryXidState(a, num);
+	const		RecoveryXidState *r = RetainUndoNodeGetRecoveryXidState(b, num);
 
 	if (l->retain_locs[num] < r->retain_locs[num])
 		return 1;
@@ -265,8 +265,8 @@ xmin_pairingheap_cmp(const pairingheap_node *a,
 					 const pairingheap_node *b,
 					 void *arg)
 {
-	const RecoveryXidState *l = pairingheap_const_container(RecoveryXidState, xmin_ph_node, a);
-	const RecoveryXidState *r = pairingheap_const_container(RecoveryXidState, xmin_ph_node, b);
+	const		RecoveryXidState *l = pairingheap_const_container(RecoveryXidState, xmin_ph_node, a);
+	const		RecoveryXidState *r = pairingheap_const_container(RecoveryXidState, xmin_ph_node, b);
 
 	if (l->oxid < r->oxid)
 		return 1;
@@ -277,7 +277,7 @@ xmin_pairingheap_cmp(const pairingheap_node *a,
 }
 
 /* Current recovery transaction state. */
-static RecoveryXidState *cur_recovery_xid_state = NULL;
+static RecoveryXidState * cur_recovery_xid_state = NULL;
 
 /* Recovery transaction hash for the current process. */
 static HTAB *recovery_xid_state_hash = NULL;
@@ -342,9 +342,9 @@ typedef struct
 	OXid		oxid;
 	TransactionId xid;
 	TransactionId logicalXid;
-} RecoveryFinishAbortedOxid;
+}			RecoveryFinishAbortedOxid;
 
-static RecoveryFinishAbortedOxid *recovery_finish_aborted_oxids = NULL;
+static RecoveryFinishAbortedOxid * recovery_finish_aborted_oxids = NULL;
 static int	recovery_finish_aborted_count = 0;
 static int	recovery_finish_aborted_capacity = 0;
 
@@ -408,7 +408,7 @@ typedef struct DeferredCheckpointUndo
 	SubTransactionId parentSubid;
 	bool		flush_undo_pos;
 	dlist_node	node;
-} DeferredCheckpointUndo;
+}			DeferredCheckpointUndo;
 
 static dlist_head deferred_checkpoint_undo;
 
@@ -432,9 +432,9 @@ typedef struct PendingSkFixup
 	UndoLocation firstLocation;
 	UndoLocation lastLocation;
 	struct PendingSkFixup *next;
-} PendingSkFixup;
+}			PendingSkFixup;
 
-static PendingSkFixup *pending_sk_fixups_head = NULL;
+static PendingSkFixup * pending_sk_fixups_head = NULL;
 
 static void
 record_pending_sk_fixup(OXid oxid, UndoLocation firstLocation,
@@ -860,7 +860,7 @@ apply_one_pending_sk_fixup(OXid entryOxid, UndoLocation itemLoc,
  * newest rows -- the ones a later record cannot repair.
  */
 static void
-apply_pending_sk_fixup_run(PendingSkFixup *entry)
+apply_pending_sk_fixup_run(PendingSkFixup * entry)
 {
 	UndoLocation firstItemLoc;
 	UndoLocation itemLoc;
@@ -966,7 +966,7 @@ static bool need_flush_undo_pos(int worker_id);
 static void flush_current_undo_stack(void);
 static void apply_deferred_checkpoint_undo(void);
 static void o_handle_startup_proc_interrupts_hook(void);
-static void abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_pool);
+static void abort_recovery(RecoveryWorkerState * workers_pool, bool send_to_idx_pool);
 
 static bool replay_container(Pointer startPtr, Pointer endPtr,
 							 bool single, XLogRecPtr xlogRecPtr,
@@ -982,7 +982,7 @@ static void workers_send_rollback_to_savepoint(XLogRecPtr ptr,
 											   SubTransactionId parentSubId);
 static void workers_synchronize(XLogRecPtr ptr, bool send_synchronize);
 static void workers_notify_toast_consistent(void);
-static void worker_wait_shutdown(RecoveryWorkerState *worker);
+static void worker_wait_shutdown(RecoveryWorkerState * worker);
 
 static inline bool apply_sys_tree_modify_record(int sys_tree_num, uint16 type,
 												OTuple tup,
@@ -1661,17 +1661,27 @@ o_recovery_pause_sync(void)
 								pg_atomic_read_u64(&worker_ptrs[i].commitPtr));
 	}
 
-	/* Log pre-drain state for flake diagnosis. */
+	/*
+	 * Diagnostic: save finished_list oxids BEFORE the drain so we can verify
+	 * the circular buffer after the drain.  Hot standby backends read the
+	 * circular buffer directly (bypassing recovery_xid_state_hash), so that
+	 * is what we must check.
+	 */
 	{
+#define DIAG_MAX_OXIDS 64
+		OXid		saved_oxids[DIAG_MAX_OXIDS];
+		CommitSeqNo saved_csns[DIAG_MAX_OXIDS];
+		XLogRecPtr	saved_ptrs[DIAG_MAX_OXIDS];
+		int			n_saved = 0;
 		XLogRecPtr	pre_drain_ptr = recovery_get_current_ptr();
-		CommitSeqNo pre_drain_csn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
+		CommitSeqNo pre_drain_nextcsn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
 
 		elog(WARNING, "o_recovery_pause_sync: pre-drain current_ptr=%X/%X "
 			 "recovery_ptr=%X/%X nextCSN=" UINT64_FORMAT
 			 " finished_list_empty=%d",
 			 LSN_FORMAT_ARGS(pre_drain_ptr),
 			 LSN_FORMAT_ARGS(pg_atomic_read_u64(recovery_ptr)),
-			 pre_drain_csn,
+			 pre_drain_nextcsn,
 			 dlist_is_empty(&finished_list));
 
 		if (!dlist_is_empty(&finished_list))
@@ -1688,64 +1698,72 @@ o_recovery_pause_sync(void)
 					 UINT64_FORMAT " ptr=%X/%X csn=" UINT64_FORMAT,
 					 fl_state->oxid, LSN_FORMAT_ARGS(fl_state->ptr),
 					 fl_state->csn);
+
+				if (n_saved < DIAG_MAX_OXIDS)
+				{
+					saved_oxids[n_saved] = fl_state->oxid;
+					saved_csns[n_saved] = fl_state->csn;
+					saved_ptrs[n_saved] = fl_state->ptr;
+					n_saved++;
+				}
 			}
 		}
-	}
 
-	update_proc_retain_undo_location(-1);
+		update_proc_retain_undo_location(-1);
 
-	/* Log post-drain state. */
-	{
-		CommitSeqNo post_drain_csn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
-
-		elog(WARNING, "o_recovery_pause_sync: post-drain nextCSN="
-			 UINT64_FORMAT " finished_list_empty=%d",
-			 post_drain_csn,
-			 dlist_is_empty(&finished_list));
-	}
-
-	if (!dlist_is_empty(&finished_list))
-	{
-		dlist_iter	fl_iter;
-		XLogRecPtr	fl_listPtr = recovery_get_current_ptr();
-
-		dlist_foreach(fl_iter, &finished_list)
+		/* Post-drain: check circular buffer directly for each saved oxid. */
 		{
-			RecoveryXidState *fl_state = dlist_container(RecoveryXidState,
-														 finished_list_node,
-														 fl_iter.cur);
+			CommitSeqNo post_drain_nextcsn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
+			int			j;
 
-			elog(WARNING, "o_recovery_pause_sync: undrained oxid="
-				 UINT64_FORMAT " ptr=%X/%X csn=" UINT64_FORMAT
-				 " listPtr=%X/%X",
-				 fl_state->oxid, LSN_FORMAT_ARGS(fl_state->ptr),
-				 fl_state->csn, LSN_FORMAT_ARGS(fl_listPtr));
-		}
-	}
+			elog(WARNING, "o_recovery_pause_sync: post-drain nextCSN="
+				 UINT64_FORMAT " finished_list_empty=%d n_saved=%d",
+				 post_drain_nextcsn,
+				 dlist_is_empty(&finished_list),
+				 n_saved);
 
-	/* Verify CSN assignment for all tracked oxids. */
-	{
-		HASH_SEQ_STATUS hash_seq;
-		RecoveryXidState *state;
-
-		hash_seq_init(&hash_seq, recovery_xid_state_hash);
-		while ((state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)
-		{
-			CommitSeqNo stored_csn;
-
-			if (state->in_finished_list)
-				continue;
-
-			stored_csn = oxid_get_csn(state->oxid, false);
-			if (stored_csn == COMMITSEQNO_INPROGRESS &&
-				state->csn != COMMITSEQNO_INPROGRESS)
+			for (j = 0; j < n_saved; j++)
 			{
-				elog(WARNING, "o_recovery_pause_sync: oxid=" UINT64_FORMAT
-					 " state->csn=" UINT64_FORMAT " but stored csn="
-					 UINT64_FORMAT " (INPROGRESS after drain)",
-					 state->oxid, state->csn, stored_csn);
+				CommitSeqNo buf_csn = oxid_read_circular_buffer_csn(saved_oxids[j]);
+
+				if (!COMMITSEQNO_IS_COMMITTED(buf_csn))
+				{
+					elog(WARNING, "o_recovery_pause_sync: BUG oxid="
+						 UINT64_FORMAT " circular_buffer_csn=" UINT64_FORMAT
+						 " (not committed!) pre_csn=" UINT64_FORMAT
+						 " ptr=%X/%X",
+						 saved_oxids[j], buf_csn,
+						 saved_csns[j],
+						 LSN_FORMAT_ARGS(saved_ptrs[j]));
+				}
+				else
+				{
+					elog(WARNING, "o_recovery_pause_sync: OK oxid="
+						 UINT64_FORMAT " circular_buffer_csn=" UINT64_FORMAT,
+						 saved_oxids[j], buf_csn);
+				}
 			}
 		}
+
+		if (!dlist_is_empty(&finished_list))
+		{
+			dlist_iter	fl_iter;
+			XLogRecPtr	fl_listPtr = recovery_get_current_ptr();
+
+			dlist_foreach(fl_iter, &finished_list)
+			{
+				RecoveryXidState *fl_state = dlist_container(RecoveryXidState,
+															 finished_list_node,
+															 fl_iter.cur);
+
+				elog(WARNING, "o_recovery_pause_sync: undrained oxid="
+					 UINT64_FORMAT " ptr=%X/%X csn=" UINT64_FORMAT
+					 " listPtr=%X/%X",
+					 fl_state->oxid, LSN_FORMAT_ARGS(fl_state->ptr),
+					 fl_state->csn, LSN_FORMAT_ARGS(fl_listPtr));
+			}
+		}
+#undef DIAG_MAX_OXIDS
 	}
 
 	ptr = pg_atomic_read_u64(recovery_ptr);
@@ -2211,7 +2229,7 @@ recovery_init(int worker_id)
 }
 
 static void
-walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
+walk_checkpoint_stacks(RecoveryXidState * recovery_xid_state, CommitSeqNo csn,
 					   SubTransactionId parentSubid,
 					   bool flushUndoPos)
 {
@@ -2740,7 +2758,7 @@ recovery_switch_to_oxid(OXid oxid, int worker_id)
  * location heap and finished list.
  */
 static void
-check_delete_xid_state(RecoveryXidState *state, int worker_id)
+check_delete_xid_state(RecoveryXidState * state, int worker_id)
 {
 	int			i;
 	bool		in_retain_heaps = false;
@@ -4050,7 +4068,7 @@ o_handle_startup_proc_interrupts_hook(void)
 }
 
 static void
-abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_pool)
+abort_recovery(RecoveryWorkerState * workers_pool, bool send_to_idx_pool)
 {
 	int			i;
 	int			start,
@@ -4088,7 +4106,7 @@ abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_pool)
  * an analog.
  */
 static void
-worker_wait_shutdown(RecoveryWorkerState *worker)
+worker_wait_shutdown(RecoveryWorkerState * worker)
 {
 	BgwHandleStatus status;
 	pid_t		not_used;
@@ -5139,7 +5157,7 @@ typedef struct
 	OTableDescr *descr;
 	OIndexDescr *indexDescr;
 
-} ReplayWalDescCtx;
+}			ReplayWalDescCtx;
 
 /*
  * Params of the replay_on_record stop event: the record about to be replayed,
