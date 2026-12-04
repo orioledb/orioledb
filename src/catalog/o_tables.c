@@ -811,6 +811,7 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 	AttrMissing *attrmiss = NULL;
 	bool		missingIsNull = true;
 	bool		has_domain_constraints = false;
+	bool		is_domain_override;
 
 	if (field->hasdef || get_typtype(field->typid) == TYPTYPE_DOMAIN)
 		defaultexpr = build_column_default(rel, fieldnum + 1);
@@ -818,7 +819,20 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 		defaultexpr = NULL;
 
 	has_domain_constraints = DomainHasConstraints(field->typid);
-	if (o_in_add_column &&
+
+	/*
+	 * is_domain_override detects the late call that must override a domain
+	 * default recorded by the early call for the same column.  Checking it
+	 * separately from o_in_add_column lets us clear o_in_add_column
+	 * unconditionally, so it cannot leak to unrelated calls within the same
+	 * statement (e.g. SET DEFAULT processed in a later ALTER TABLE pass).
+	 */
+	is_domain_override = (old_field &&
+						  OidIsValid(o_add_column_early_reloid) &&
+						  RelationGetRelid(rel) == o_add_column_early_reloid &&
+						  fieldnum == o_add_column_early_fieldnum);
+
+	if ((o_in_add_column || is_domain_override) &&
 		!field->generated &&
 		!has_domain_constraints &&
 		!contain_volatile_functions((Node *) defaultexpr))
@@ -830,9 +844,7 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 
 		if (!old_field ||
 			(!missingIsNull &&
-			 (!old_field->hasmissing ||
-			  (RelationGetRelid(rel) == o_add_column_early_reloid &&
-			   fieldnum == o_add_column_early_fieldnum))))
+			 (!old_field->hasmissing || is_domain_override)))
 		{
 			attrmiss = &attrmiss_temp;
 
@@ -849,15 +861,9 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 			field->hasmissing = !missingIsNull;
 		}
 	}
-
-	/*
-	 * The early call for a domain column runs before the column's own DEFAULT
-	 * is stored, so keep the flag for the call that sees it, and let that
-	 * call override the missing value recorded here (for this column only).
-	 */
+	o_in_add_column = false;
 	if (old_field)
 	{
-		o_in_add_column = false;
 		o_add_column_early_reloid = InvalidOid;
 		o_add_column_early_fieldnum = -1;
 	}
