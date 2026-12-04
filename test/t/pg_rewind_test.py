@@ -149,21 +149,17 @@ class PgRewindTest(BaseTest):
 		standby._assign_master(node)
 		return standby
 
-	@staticmethod
-	def divergence_keys(node, promoted=None):
+	@classmethod
+	def divergence_keys(cls, node, promoted=None):
 		# Return the OrioleDB rewind keys the promotion logged at the
 		# beginning of its timeline, as the node sees them in its WAL.  The
 		# promoted node is the one that was promoted: the node itself by
 		# default.  None for a node that was not promoted.
 		promoted = promoted or node
 		promoted.safe_psql("CHECKPOINT")
-		tli = promoted.execute(
-		    "SELECT timeline_id FROM pg_control_checkpoint()")[0][0]
-		if tli == 1:
+		switchpoint = cls.switchpoint_of(promoted)
+		if switchpoint is None:
 			return None
-		history = promoted.execute(
-		    f"SELECT pg_read_file('pg_wal/{tli:08X}.history')")[0][0]
-		switchpoint = history.strip().splitlines()[-1].split('\t')[1]
 		keys = node.execute(
 		    f"SELECT orioledb_pg_rewind_divergence_keys('{switchpoint}'::pg_lsn)"
 		)[0][0]
@@ -3015,3 +3011,183 @@ class PgRewindTest(BaseTest):
                         SELECT name FROM orioledb_index
                             ORDER BY name COLLATE "C"
                     """), replica_indices)
+
+	def check_scans_agree(self, node, queries):
+		# The same answers with and without the secondary indexes: the rows
+		# the rewound rows and the index entries agree.
+		con = node.connect()
+		try:
+			for query in queries:
+				con.execute("SET enable_seqscan = on;"
+				            "SET enable_indexscan = off;"
+				            "SET enable_bitmapscan = off")
+				seq = con.execute(query)
+				con.execute("SET enable_seqscan = off;"
+				            "SET enable_indexscan = on;"
+				            "SET enable_bitmapscan = on")
+				self.assertEqual(seq, con.execute(query), query)
+		finally:
+			con.close()
+
+	def test_pg_rewind_in_progress_indexes(self):
+		"""
+        The rewind has to revert the transaction in every index of the
+        table: a plain one, a partial one whose predicate the transaction
+        crosses, a bridged one, and the TOAST rows behind a long value.
+        """
+		expected_rows = 300
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master, replica, """
+                        CREATE TABLE o_idx (
+                            id integer PRIMARY KEY,
+                            val text,
+                            big text,
+                            tags text[] COLLATE "C",
+                            hidden boolean DEFAULT false
+                        ) USING orioledb;
+                        CREATE INDEX o_idx_val ON o_idx (val);
+                        CREATE INDEX o_idx_live ON o_idx (val) WHERE NOT hidden;
+                        CREATE INDEX o_idx_tags ON o_idx USING gin (tags);
+                        INSERT INTO o_idx
+                            SELECT id, 'orig' || id, repeat('o', 3000),
+                                   ARRAY['orig', 't' || id], false
+                                FROM generate_series(1, 300) id;
+                    """, """
+                        UPDATE o_idx SET val = 'trx' || id,
+                                         big = repeat('u', 4000),
+                                         tags = ARRAY['trx', 'u' || id],
+                                         hidden = true
+                            WHERE mod(id, 3) = 0;
+                        DELETE FROM o_idx WHERE mod(id, 3) = 1;
+                        UPDATE o_idx SET id = id + 1000 WHERE mod(id, 9) = 2;
+                        INSERT INTO o_idx
+                            SELECT id, 'new' || id, repeat('n', 3000),
+                                   ARRAY['new'], false
+                                FROM generate_series(2001, 2100) id;
+                    """)
+				self.assertEqual(self.table_digest(master, 'o_idx'),
+				                 self.table_digest(replica, 'o_idx'))
+				for node in (master, replica):
+					self.assertEqual(
+					    node.execute("""
+                            SELECT count(*),
+                                   count(*) FILTER (WHERE hidden),
+                                   count(*) FILTER (WHERE val = 'orig3'),
+                                   count(*) FILTER (WHERE length(big) = 3000)
+                                FROM o_idx
+                        """), [(expected_rows, 0, 1, expected_rows)])
+					self.check_scans_agree(node, [
+					    "SELECT count(*) FROM o_idx WHERE val = 'orig3'",
+					    "SELECT count(*) FROM o_idx"
+					    "    WHERE val = 'orig4' AND NOT hidden",
+					    "SELECT count(*) FROM o_idx"
+					    "    WHERE tags @> ARRAY['orig']",
+					    "SELECT count(*) FROM o_idx WHERE tags @> ARRAY['trx']",
+					])
+
+	@staticmethod
+	def switchpoint_of(node):
+		# The LSN the node's timeline was branched at, from its history file.
+		# None for a node that was never promoted.
+		tli = node.execute(
+		    "SELECT timeline_id FROM pg_control_checkpoint()")[0][0]
+		if tli == 1:
+			return None
+		history = node.execute(
+		    f"SELECT pg_read_file('pg_wal/{tli:08X}.history')")[0][0]
+		return history.strip().splitlines()[-1].split('\t')[1]
+
+	def test_pg_rewind_both_nodes_promoted_at_same_point(self):
+		"""
+        Two standbys of the same primary are promoted at the same point, then
+        one is rewound onto the other.  Both rolled the same transactions
+        back, so each logged a keys record at the same switchpoint and their
+        versions of those rows already agree: the rewind uses the keys of both.
+        """
+		master_slot = 'origin'
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				twin = self.spawn_standby_of(master, 'twin')
+				try:
+					# The archive is what makes the two promotions pick
+					# different timeline ids, and without that pg_rewind sees
+					# one timeline and declines.
+					twin.append_conf(
+					    restore_command=f'cp {self.archive_dir}/%f %p',
+					    recovery_target_timeline='latest')
+					twin.start()
+					con = master.connect()
+					con.begin()
+					con.execute(
+					    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1")
+					con.execute("SELECT orioledb_flush_local_wal()")
+					master.safe_psql("CHECKPOINT;")
+					lsn = master.execute("SELECT pg_current_wal_lsn()")[0][0]
+					for node in (replica, twin):
+						node.poll_query_until(
+						    "SELECT pg_last_wal_replay_lsn() >= "
+						    f"'{lsn}'::pg_lsn",
+						    expected=True)
+
+					# The same switchpoint for both, different timeline ids:
+					# the shared archive hands out the next free one.
+					replica.promote()
+					replica.safe_psql("CHECKPOINT;")
+					twin.promote()
+					twin.safe_psql("CHECKPOINT;")
+					con.commit()
+					con.close()
+					self.assertEqual(self.switchpoint_of(twin),
+					                 self.switchpoint_of(replica))
+					keys = [self.divergence_keys(n) for n in (replica, twin)]
+					self.assertTrue(all(keys), keys)
+					self.assertEqual(keys[0], keys[1])
+					self.assertNotEqual(
+					    twin.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"),
+					    replica.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"))
+
+					replica.safe_psql(
+					    "INSERT INTO o_test VALUES (2000, 'replica', 'x')")
+					twin.safe_psql(
+					    "INSERT INTO o_test VALUES (3000, 'twin', 'x')")
+
+					replica.safe_psql(f"""
+                        SELECT pg_create_physical_replication_slot('{master_slot}');
+                    """)
+					self.pg_rewind_master(twin, replica.port, master_slot)
+					self.start_master_as_standby(
+					    twin, replica, {
+					        "host": replica.host,
+					        "port": replica.port,
+					        "gssencmode": 'disable',
+					        "target_session_attrs": 'any'
+					    }, master_slot)
+					self.catchup_orioledb(twin)
+
+					self.assertEqual(self.table_digest(twin, 'o_test'),
+					                 self.table_digest(replica, 'o_test'))
+					query = """
+                        SELECT count(*),
+                               count(*) FILTER (WHERE val = 'orig')
+                            FROM o_test
+                    """
+					self.assertEqual(twin.execute(query), [(1001, 1000)])
+				finally:
+					twin.cleanup()
