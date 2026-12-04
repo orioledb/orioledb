@@ -1101,6 +1101,14 @@ ALTER TABLE o_test_domain_add2 ADD COLUMN y int;
 ALTER TABLE o_test_domain_add2 ALTER COLUMN y SET DEFAULT 5;
 SELECT * FROM o_test_domain_add2;
 DROP TABLE o_test_domain_add2, o_test_domain_add3;
+-- ADD COLUMN domain + SET DEFAULT in a single ALTER TABLE must not rewrite
+CREATE TABLE o_test_domain_add4 (a int PRIMARY KEY, x int) USING orioledb;
+INSERT INTO o_test_domain_add4 VALUES (1, 10);
+ALTER TABLE o_test_domain_add4 ADD COLUMN d o_d_def, ALTER COLUMN x SET DEFAULT 5;
+SELECT * FROM o_test_domain_add4 ORDER BY a;
+INSERT INTO o_test_domain_add4 (a) VALUES (2);
+SELECT * FROM o_test_domain_add4 ORDER BY a;
+DROP TABLE o_test_domain_add4;
 DROP TABLE o_test_domain_add;
 DROP DOMAIN o_d_plain, o_d_def;
 
