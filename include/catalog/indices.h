@@ -123,10 +123,10 @@ typedef struct oIdxShared
 static inline double *
 o_index_shared_indtuples(oIdxShared *btshared)
 {
-	return (double *) ((char *) btshared +
-					   MAXALIGN(offsetof(oIdxShared, o_table_serialized) +
-								btshared->o_table_size +
-								btshared->old_o_table_size));
+	return (double *) (void *) ((char *) btshared +
+								MAXALIGN(offsetof(oIdxShared, o_table_serialized) +
+										 btshared->o_table_size +
+										 btshared->old_o_table_size));
 }
 
 extern void o_index_parallel_report_participant_failure(shm_toc *toc);
