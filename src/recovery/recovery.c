@@ -1514,7 +1514,7 @@ o_recovery_finish_hook(bool cleanup)
 	update_proc_retain_undo_location(-1);
 	recovery_finish(-1);
 	if (ArchiveRecoveryRequested)
-		rewind_keys_collect(rewind_switchpoint);
+		rewind_keys_captured_all(rewind_switchpoint);
 
 	if (!recovery_single)
 	{

@@ -1184,7 +1184,7 @@ class PgRewindTest(BaseTest):
 
 			self.assertEqual(self.divergence_keys(master), b'')
 
-	def check_rewind_keys_promotion_crash(self, event):
+	def check_rewind_keys_promotion_crash(self, event, keys_expected=True):
 		with self.node as master:
 			self.enable_archive(master)
 			master.start()
@@ -1230,15 +1230,33 @@ class PgRewindTest(BaseTest):
 				con.commit()
 				con.close()
 
-				self.assertTrue(self.divergence_keys(replica))
+				if keys_expected:
+					self.assertTrue(self.divergence_keys(replica))
+				else:
+					# The next start is crash recovery: it does not capture
+					# the keys again, so the promotion has none and the old
+					# primary can not be rewound onto it.
+					with self.assertRaises(psycopg2.errors.DataCorrupted):
+						self.divergence_keys(replica)
+					replica.safe_psql(
+					    "SELECT pg_create_physical_replication_slot('origin')")
+					_, _, err = self.pg_rewind_master(master,
+					                                  replica.port,
+					                                  'origin',
+					                                  expect_error=True)
+					self.assertIn('rewind keys', err.decode())
 				self.assertEqual(
 				    replica.execute("""
                     SELECT count(*), count(*) FILTER (WHERE val = 'orig')
                         FROM o_test
                 """), [(100, 100)])
 
-	def test_pg_rewind_keys_crash_after_pending(self):
-		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_pending')
+	def test_pg_rewind_keys_crash_after_capture(self):
+		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')
+
+	def test_pg_rewind_keys_crash_before_wal_flush(self):
+		self.check_rewind_keys_promotion_crash(
+		    'pg_rewind_keys_before_wal_flush', keys_expected=False)
 
 	def test_pg_rewind_keys_crash_after_wal_flush(self):
 		self.check_rewind_keys_promotion_crash(
