@@ -4002,6 +4002,54 @@ DROP FUNCTION qual_once_plan();
 DROP FUNCTION qual_flip();
 DROP SEQUENCE qual_calls;
 DROP TABLE o_qual_once;
+-- A bitmap scan returns rows in primary key order even when only some of the
+-- leaves it reads are in memory.
+CREATE TABLE o_bitmap_order
+(
+	id int4 PRIMARY KEY,
+	k int4 NOT NULL,
+	pad text NOT NULL
+) USING orioledb WITH (autovacuum_enabled = false);
+CREATE INDEX o_bitmap_order_k_idx ON o_bitmap_order (k);
+INSERT INTO o_bitmap_order
+	SELECT v, v % 1000, repeat('x', 200) FROM generate_series(1, 5000) v;
+SELECT orioledb_evict_pages('o_bitmap_order'::regclass, 1);
+ orioledb_evict_pages 
+----------------------
+ 
+(1 row)
+
+-- Bring the leaf of the last matching row back into memory.
+BEGIN;
+UPDATE o_bitmap_order SET pad = pad WHERE id = 4001;
+ROLLBACK;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM o_bitmap_order WHERE k = 1;
+                   QUERY PLAN                    
+-------------------------------------------------
+ Custom Scan (o_scan) on o_bitmap_order
+   Bitmap heap scan
+   Recheck Cond: (k = 1)
+   ->  Bitmap Index Scan on o_bitmap_order_k_idx
+         Index Cond: (k = 1)
+(5 rows)
+
+SELECT id FROM o_bitmap_order WHERE k = 1;
+  id  
+------
+    1
+ 1001
+ 2001
+ 3001
+ 4001
+(5 rows)
+
+RESET enable_seqscan;
+RESET enable_indexscan;
+RESET enable_indexonlyscan;
+DROP TABLE o_bitmap_order;
 DROP EXTENSION orioledb CASCADE;
 NOTICE:  drop cascades to 8 other objects
 DETAIL:  drop cascades to table bitmap_test

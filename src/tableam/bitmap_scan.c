@@ -1730,6 +1730,12 @@ o_make_bitmap_scan(OBitmapHeapPlanState *bitmap_state, ScanState *ss,
 		scan->seq_scan = make_btree_seq_scan_cb(&GET_PRIMARY(scan->arg.tbl_desc)->desc,
 												&scan->oSnapshot,
 												&bitmap_seq_scan_callbacks, &scan->arg);
+
+		/*
+		 * Read on-disk leaves in place, so the rows come in primary key order
+		 * like heap's TID order, not depending on which leaves are evicted.
+		 */
+		btree_seq_scan_set_ordered(scan->seq_scan, true, ForwardScanDirection);
 	}
 	else
 	{

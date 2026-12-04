@@ -1483,6 +1483,32 @@ DROP FUNCTION qual_flip();
 DROP SEQUENCE qual_calls;
 DROP TABLE o_qual_once;
 
+-- A bitmap scan returns rows in primary key order even when only some of the
+-- leaves it reads are in memory.
+CREATE TABLE o_bitmap_order
+(
+	id int4 PRIMARY KEY,
+	k int4 NOT NULL,
+	pad text NOT NULL
+) USING orioledb WITH (autovacuum_enabled = false);
+CREATE INDEX o_bitmap_order_k_idx ON o_bitmap_order (k);
+INSERT INTO o_bitmap_order
+	SELECT v, v % 1000, repeat('x', 200) FROM generate_series(1, 5000) v;
+SELECT orioledb_evict_pages('o_bitmap_order'::regclass, 1);
+-- Bring the leaf of the last matching row back into memory.
+BEGIN;
+UPDATE o_bitmap_order SET pad = pad WHERE id = 4001;
+ROLLBACK;
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+SET enable_indexonlyscan = off;
+EXPLAIN (COSTS OFF) SELECT id FROM o_bitmap_order WHERE k = 1;
+SELECT id FROM o_bitmap_order WHERE k = 1;
+RESET enable_seqscan;
+RESET enable_indexscan;
+RESET enable_indexonlyscan;
+DROP TABLE o_bitmap_order;
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA bitmap_scan CASCADE;
 RESET search_path;
