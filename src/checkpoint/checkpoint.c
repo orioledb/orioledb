@@ -1709,8 +1709,17 @@ get_checkpoint_xlog_ptr(void)
 {
 	if (is_recovery_in_progress())
 	{
-		/* FIXME: synchronize recovery workers */
-		return GetCurrentReplayRecPtr(NULL);
+		/*
+		 * A pin must not pass a record whose replay hasn't finished, or a
+		 * restart skips the part of it the checkpoint didn't capture.  That
+		 * happens when a DATABASE_TEMPLATE_CHECKPOINT record makes replay
+		 * request a checkpoint halfway through its container, or when a
+		 * restartpoint runs while a container is being replayed.  So take the
+		 * end of the last finished record: the one in progress is replayed
+		 * again after a restart.  Nor may it pass a record whose changes the
+		 * recovery workers haven't applied yet.
+		 */
+		return recovery_checkpoint_pin(GetXLogReplayRecPtr(NULL));
 	}
 	else
 		return GetXLogInsertRecPtr();
@@ -1748,6 +1757,14 @@ get_checkpoint_xlog_ptr(void)
 void
 o_perform_checkpoint(XLogRecPtr redo_pos, int flags)
 {
+	/*
+	 * Pins below redo_pos are worthless: a restart starts replay at redo_pos.
+	 * At shutdown and at the end of recovery the workers are gone.
+	 */
+	if (is_recovery_in_progress() &&
+		!(flags & (CHECKPOINT_IS_SHUTDOWN | CHECKPOINT_END_OF_RECOVERY)))
+		recovery_wait_checkpoint_pin(redo_pos);
+
 	PG_TRY();
 	{
 		o_perform_checkpoint_guts(flags);
