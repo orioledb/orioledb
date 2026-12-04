@@ -25,7 +25,14 @@ REPEATS=${REPEATS:-1}
 pass_banner () { [ "$REPEATS" = 1 ] || echo "=== $1: pass $2 of $REPEATS ==="; }
 
 cd orioledb
-if [ $CHECK_TYPE = "valgrind_1" ]; then
+if [ "${DIAG_RECOVERY_TARGET:-}" = "1" ] && [ $CHECK_TYPE = "valgrind_1" ]; then
+	# Diagnostic branch: run only recovery_test.py (contains the flaky
+	# recovery-target tests) in a tight loop under Valgrind.
+	for iter in $(seq 1 20); do
+		echo "=== recovery-target diagnostic iteration $iter of 20 ==="
+		make USE_PGXS=1 IS_DEV=1 VALGRIND=1 test/t/recovery_test.py || status=$?
+	done
+elif [ $CHECK_TYPE = "valgrind_1" ]; then
 	for pass in $(seq 1 "$REPEATS"); do
 		pass_banner valgrind_1 "$pass"
 	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 regresscheck isolationcheck testgrescheck_part_1 -j $(nproc) || status=$?

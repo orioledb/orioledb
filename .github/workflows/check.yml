@@ -2,7 +2,7 @@ name: check
 
 on:
   push:
-    branches: ["main", "v[0-9]*.[0-9]*"]
+    branches: ["main", "v[0-9]*.[0-9]*", "recovery-target-diag"]
     paths-ignore:
       - "test/antithesis/**"
       - "test/integration/**"
@@ -66,6 +66,10 @@ jobs:
 
           event_name = os.environ["GITHUB_EVENT_NAME"]
           ref        = os.environ.get("GITHUB_REF_NAME", "")
+
+          # For pull_request events, GITHUB_REF_NAME is "<number>/merge",
+          # so also check GITHUB_HEAD_REF which holds the source branch.
+          head_ref   = os.environ.get("GITHUB_HEAD_REF", "")
 
           check_types = [
               "normal", "debug", "sanitize", "check_page",
@@ -185,7 +189,18 @@ jobs:
               ("amd64", 18, "clang"),
           ]
 
-          if event_name == "workflow_dispatch" and narrowed:
+          # Diagnostic branch: valgrind_1 only, PG16+PG17, all arch/compiler,
+          # 10 copies per cell to maximize flake reproduction chances.
+          diag_branch = (ref == "recovery-target-diag"
+                         or head_ref == "recovery-target-diag")
+          if diag_branch:
+              check_types = ["valgrind_1"]
+              combos = list(itertools.product(
+                  ["amd64", "arm64"], [16, 17], ["clang", "gcc"]
+              ))
+              fanout = 10
+              repeats = 2
+          elif event_name == "workflow_dispatch" and narrowed:
               combos = full_combos
           elif event_name == "pull_request":
               with open(os.environ["GITHUB_EVENT_PATH"]) as f:
@@ -222,6 +237,7 @@ jobs:
       CHECK_TYPE: ${{ matrix.check_type }}
       PG_VERSION: ${{ matrix.pg_version }}
       COMPILER: ${{ matrix.compiler }}
+      DIAG_RECOVERY_TARGET: ${{ (github.ref_name == 'recovery-target-diag' || github.head_ref == 'recovery-target-diag') && '1' || '' }}
     steps:
       - name: Checkout extension code into workspace directory
         uses: actions/checkout@v6
