@@ -237,6 +237,7 @@ jobs:
       CHECK_TYPE: ${{ matrix.check_type }}
       PG_VERSION: ${{ matrix.pg_version }}
       COMPILER: ${{ matrix.compiler }}
+      DIAG_RECOVERY_TARGET: ${{ (github.ref_name == 'recovery-target-diag' || github.head_ref == 'recovery-target-diag') && '1' || '' }}
     steps:
       - name: Checkout extension code into workspace directory
         uses: actions/checkout@v6

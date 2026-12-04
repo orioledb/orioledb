@@ -3601,6 +3601,8 @@ update_proc_retain_undo_location(int worker_id)
 			{
 				set_oxid_csn(state->oxid, COMMITSEQNO_COMMITTING);
 				state->csn = pg_atomic_fetch_add_u64(&TRANSAM_VARIABLES->nextCommitSeqNo, 1);
+				/* Widen the COMMITTING window for flake diagnosis. */
+				pg_usleep(100);
 				set_oxid_csn(state->oxid, state->csn);
 				set_oxid_xlog_ptr(state->oxid, XLOG_PTR_ALIGN(state->ptr));
 			}

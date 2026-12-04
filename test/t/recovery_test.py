@@ -5323,6 +5323,7 @@ recovery_target_action = 'pause'
 			replica.append_conf(f"""
 recovery_target_xid = '{recovery_txid}'
 recovery_target_action = 'pause'
+orioledb.recovery_pool_size = 1
 """)
 
 			replica.start()
@@ -5696,6 +5697,7 @@ recovery_target_action = 'pause'
 recovery_target_lsn = '{recovery_lsn}'
 recovery_target_inclusive = false
 recovery_target_action = 'pause'
+orioledb.recovery_pool_size = 1
 """)
 
 			replica.start()
