@@ -775,26 +775,28 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
  *
  * 1. Every recovery process captures the keys it rolls back
  *    (rewind_keys_capture()).  Workers hand them over to the startup process
- *    through a plain file each (rewind_keys_finish_process()).
- * 2. The startup process merges them into a durable pending file
- *    (rewind_keys_collect()).  Nothing can be logged yet: WAL insertion is
- *    not allowed until the end of recovery.
- * 3. The startup process logs the pending file as
- *    ORIOLEDB_XLOG_REWIND_KEYS records right after the end of recovery
- *    (rewind_keys_save()).  This is the first OrioleDB WAL of the new
- *    timeline, so the standbys get the keys too, and pg_rewind reads them
- *    from there.  The pending file only covers a crash in between: the next
- *    start is crash recovery, which can't capture the keys again.
+ *    through a plain file each (rewind_keys_finish_process()), the startup
+ *    process keeps its own in memory.  Nothing can be logged yet: WAL
+ *    insertion is not allowed until the end of recovery.
+ * 2. The startup process logs them as ORIOLEDB_XLOG_REWIND_KEYS records right
+ *    after the end of recovery (rewind_keys_save()).  This is the first
+ *    OrioleDB WAL of the new timeline, so the standbys get the keys too, and
+ *    pg_rewind reads them from there.
+ *
+ * Nothing keeps the keys between the end of recovery and the flush of the
+ * records: if the node crashes there, the next start is crash recovery, which
+ * does not capture, so the promotion has no keys and pg_rewind stops at it
+ * instead of rewinding without them.
  *
  * pg_rewind reads the records of the promotion that forked at its divergence
  * point, see add_divergence_rewind_keys().
  */
 bool		rewind_keys_capturing = false;
 static StringInfo rewind_keys = NULL;
-static bool rewind_keys_collected = false;
+static bool rewind_keys_captured = false;
+static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
 
 #define REWIND_KEYS_PART_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.part"
-#define REWIND_KEYS_PENDING_FORMAT	ORIOLEDB_DATA_DIR"/pg_rewind_keys.%08X%08X.pending"
 /* Type, the four oids of the tree, format flags and key length */
 #define REWIND_KEY_ENTRY_HEADER_SIZE	(5 * sizeof(uint32) + sizeof(uint8) + sizeof(uint32))
 #define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
@@ -870,8 +872,7 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 }
 
 static void
-rewind_keys_write_file(const char *path, const char *data, uint64 len,
-					   bool sync)
+rewind_keys_write_file(const char *path, const char *data, uint64 len)
 {
 	int			fd;
 	uint64		offset = 0;
@@ -893,10 +894,6 @@ rewind_keys_write_file(const char *path, const char *data, uint64 len,
 					 errmsg("could not write rewind keys file \"%s\": %m", path)));
 		offset += written;
 	}
-	if (sync && pg_fsync(fd) != 0)
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not sync rewind keys file \"%s\": %m", path)));
 	if (CloseTransientFile(fd) != 0)
 		ereport(FATAL,
 				(errcode_for_file_access(),
@@ -997,24 +994,33 @@ rewind_keys_finish_process(int worker_id)
 
 	snprintf(path, sizeof(path), REWIND_KEYS_PART_FORMAT, worker_id);
 	/* It is read at the same start by the startup process: no need to sync */
-	rewind_keys_write_file(path, rewind_keys->data, rewind_keys->len, false);
+	rewind_keys_write_file(path, rewind_keys->data, rewind_keys->len);
 	pfree(rewind_keys->data);
 	pfree(rewind_keys);
 	rewind_keys = NULL;
 }
 
 /*
- * Called by the startup process after all the recovery processes finished:
- * merge their keys and keep them durably until they are logged.  The
+ * Called by the startup process after all the recovery processes finished.
+ * Their keys stay where they are until rewind_keys_save() can log them: the
+ * workers' in the part files, the startup process's own in memory.  The
  * switchpoint is the end of recovery.
  */
 void
-rewind_keys_collect(XLogRecPtr switchpoint)
+rewind_keys_captured_all(XLogRecPtr switchpoint)
+{
+	rewind_keys_switchpoint = switchpoint;
+	rewind_keys_captured = true;
+
+	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_CAPTURE, NULL);
+}
+
+/* Append the keys the workers handed over to the startup process's own.  */
+static void
+rewind_keys_read_parts(void)
 {
 	DIR		   *dir;
 	struct dirent *de;
-	char		path[MAXPGPATH];
-	char		tmppath[MAXPGPATH];
 	MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 
 	if (rewind_keys == NULL)
@@ -1025,6 +1031,7 @@ rewind_keys_collect(XLogRecPtr switchpoint)
 	{
 		int			worker_id;
 		char		stop;
+		char		path[MAXPGPATH];
 		char	   *data;
 		uint64		len;
 
@@ -1038,22 +1045,7 @@ rewind_keys_collect(XLogRecPtr switchpoint)
 		pfree(data);
 	}
 	FreeDir(dir);
-	rewind_keys_remove_parts();
-
-	snprintf(path, sizeof(path), REWIND_KEYS_PENDING_FORMAT,
-			 LSN_FORMAT_ARGS(switchpoint));
-	snprintf(tmppath, sizeof(tmppath), "%s.tmp", path);
-	rewind_keys_write_file(tmppath, rewind_keys->data, rewind_keys->len, true);
-	if (durable_rename(tmppath, path, ERROR) != 0)
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not publish rewind keys file \"%s\": %m", path)));
-	pfree(rewind_keys->data);
-	pfree(rewind_keys);
-	rewind_keys = NULL;
-	rewind_keys_collected = true;
 	MemoryContextSwitchTo(oldcxt);
-
-	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_PENDING, NULL);
 }
 
 /*
@@ -1115,74 +1107,39 @@ log_rewind_keys(XLogRecPtr switchpoint, const char *data, uint64 len)
 /*
  * Called by the startup process at the end of recovery, when WAL insertion
  * is allowed.  The end of archive recovery is a promotion, so log the keys
- * it collected.  Besides, log the ones an earlier start was not able to.
+ * its recovery processes captured.
  */
 void
 rewind_keys_save(XLogRecPtr switchpoint)
 {
-	DIR		   *dir;
-	struct dirent *de;
-	List	   *pending = NIL;
-	ListCell   *lc;
-	bool		logged_current = false;
-
-	/* Collect the names first: the files are removed below.  */
-	dir = AllocateDir(ORIOLEDB_DATA_DIR);
-	while ((de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	if (rewind_keys_captured)
 	{
-		uint32		hi;
-		uint32		lo;
-		char		stop;
+		if (rewind_keys_switchpoint != switchpoint)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("rewind keys switchpoint differs from the end of recovery %X/%X",
+								   LSN_FORMAT_ARGS(switchpoint))));
 
-		if (sscanf(de->d_name, "pg_rewind_keys.%08X%08X.pending%c",
-				   &hi, &lo, &stop) != 2)
-			continue;
-		pending = lappend(pending, pstrdup(de->d_name));
-	}
-	FreeDir(dir);
-
-	foreach(lc, pending)
-	{
-		const char *name = (const char *) lfirst(lc);
-		uint32		hi;
-		uint32		lo;
-		XLogRecPtr	pending_switchpoint;
-		char		path[MAXPGPATH];
-		char	   *data;
-		uint64		len;
-
-		sscanf(name, "pg_rewind_keys.%08X%08X.pending", &hi, &lo);
-		pending_switchpoint = ((uint64) hi << 32) | lo;
-		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", name);
-		data = rewind_keys_read_file(path, &len);
-		Assert(data != NULL);
-
-		log_rewind_keys(pending_switchpoint, data, len);
+		rewind_keys_read_parts();
+		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
+		log_rewind_keys(switchpoint, rewind_keys->data, rewind_keys->len);
 		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
-		pfree(data);
-		if (durable_unlink(path, ERROR) != 0)
-			ereport(FATAL, (errcode_for_file_access(),
-							errmsg("could not remove rewind keys file \"%s\": %m", path)));
-		logged_current |= pending_switchpoint == switchpoint;
+		pfree(rewind_keys->data);
+		pfree(rewind_keys);
+		rewind_keys = NULL;
 	}
-	list_free_deep(pending);
-
-	/*
-	 * Recovery that replayed no records at all never ran
-	 * rewind_keys_collect(), but it still forks a timeline: it has no keys.
-	 */
-	if (ArchiveRecoveryRequested && !rewind_keys_collected && !logged_current)
+	else if (ArchiveRecoveryRequested)
 	{
+		/*
+		 * Recovery that replayed no records at all never ran
+		 * rewind_keys_captured_all(), but it still forks a timeline: it has
+		 * no keys.
+		 */
 		log_rewind_keys(switchpoint, "", 0);
 		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
 	}
-	if (rewind_keys_collected && !logged_current)
-		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
-						errmsg("rewind keys switchpoint differs from the end of recovery %X/%X",
-							   LSN_FORMAT_ARGS(switchpoint))));
-	rewind_keys_collected = false;
+	rewind_keys_captured = false;
 
-	/* Parts left by a start that crashed before collecting them */
+	/* The handed over parts, or the ones a crashed start left */
 	rewind_keys_remove_parts();
 }
 

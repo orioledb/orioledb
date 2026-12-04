@@ -31,7 +31,7 @@ extern void rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action,
 								OTuple tuple, bool isKey);
 extern void rewind_keys_remove_parts(void);
 extern void rewind_keys_finish_process(int worker_id);
-extern void rewind_keys_collect(XLogRecPtr switchpoint);
+extern void rewind_keys_captured_all(XLogRecPtr switchpoint);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
 extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);
 
