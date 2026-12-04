@@ -494,23 +494,33 @@ orioledb_rm_desc(StringInfo buf, XLogReaderState *record)
 #ifdef IS_DEV
 	Pointer		startPtr = (Pointer) XLogRecGetData(record);
 	Pointer		endPtr = startPtr + XLogRecGetDataLen(record);
+	WalDescCtx	dctx;
+	WalReaderState r;
+	WalParseResult st;
 
-	WalDescCtx	dctx = {
-		.buf = buf
-	};
+	/*
+	 * Redo error context callbacks can run right after an error was caught.
+	 * When only orioledb.so is built with ASAN, the longjmp of that error
+	 * leaves the redzones of the frames it skipped, and these locals can land
+	 * on them.
+	 */
+	ASAN_UNPOISON_MEMORY_REGION(&dctx, sizeof(dctx));
+	ASAN_UNPOISON_MEMORY_REGION(&r, sizeof(r));
 
-	WalReaderState r = {
-		.start = startPtr,
-		.end = endPtr,
-		.ptr = startPtr,
-		/* Consumer */
-		.ctx = &dctx,
-		.check_version = wal_desc_check_version,
-		.on_container = NULL,
-		.on_record = wal_desc_on_record
-	};
+	memset(&dctx, 0, sizeof(dctx));
+	dctx.buf = buf;
 
-	WalParseResult st = wal_parse_container(&r, false);
+	memset(&r, 0, sizeof(r));
+	r.start = startPtr;
+	r.end = endPtr;
+	r.ptr = startPtr;
+	/* Consumer */
+	r.ctx = &dctx;
+	r.check_version = wal_desc_check_version;
+	r.on_container = NULL;
+	r.on_record = wal_desc_on_record;
+
+	st = wal_parse_container(&r, false);
 
 	if (st != WALPARSE_OK)
 		appendStringInfo(buf, " [PARSE ERROR %d]", (int) st);
