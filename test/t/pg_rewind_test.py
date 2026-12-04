@@ -1393,7 +1393,8 @@ class PgRewindTest(BaseTest):
 				self.assertEqual(self.divergence_keys(standby, replica), keys)
 
 				# What the promoted node does next reaches the standby
-				replica.safe_psql("INSERT INTO o_test VALUES (2000, 'new', 'x')")
+				replica.safe_psql(
+				    "INSERT INTO o_test VALUES (2000, 'new', 'x')")
 				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
 				standby.poll_query_until(
 				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
@@ -1432,7 +1433,8 @@ class PgRewindTest(BaseTest):
 		    'checkpointretainxmax', 'cleanedxmin'
 		]
 		return dict(
-		    zip(names,
+		    zip(
+		        names,
 		        node.execute(f"SELECT {', '.join(names)} "
 		                     "FROM orioledb_get_xid_meta()")[0]))
 
@@ -1522,8 +1524,9 @@ class PgRewindTest(BaseTest):
 		self.assert_same_tables(master, replica, tables)
 		self.check_horizons_order(master)
 		self.check_undo_order(master)
-		self.assertLessEqual(self.xid_meta(master)['nextxid'],
-		                     self.xid_meta(replica)['nextxid'])
+		self.assertLessEqual(
+		    self.xid_meta(master)['nextxid'],
+		    self.xid_meta(replica)['nextxid'])
 
 		master.stop(['-m', 'immediate'])
 		master.start()
@@ -1566,7 +1569,8 @@ class PgRewindTest(BaseTest):
 					self.horizon_workload(replica, 120, 'replica')
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    self.create_table_sql('o_test', 1000) +
 				    "CREATE INDEX o_test_val_idx ON o_test (val);",
 				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
@@ -1767,7 +1771,8 @@ class PgRewindTest(BaseTest):
 						self.assertGreater(written, 0)
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
 				    "val text, pad text) USING orioledb;"
 				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
@@ -1796,7 +1801,8 @@ class PgRewindTest(BaseTest):
 					self.big_undo_trx(replica, 4, 'replica')
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
 				    "val text, pad text) USING orioledb;"
 				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
@@ -1872,7 +1878,8 @@ class PgRewindTest(BaseTest):
                     """)[0][0]
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
 				    "val text, pad text) USING orioledb;"
 				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
@@ -1886,13 +1893,12 @@ class PgRewindTest(BaseTest):
 					self.catchup_orioledb(master)
 					master.safe_psql("CHECKPOINT")
 				last_used = state['last_used']
-				master.poll_query_until(
-				    f"""
+				master.poll_query_until(f"""
                     SELECT cleanedlocation > {last_used}
                       FROM orioledb_get_undo_meta()
                      WHERE undo_type = 'row'
                 """,
-				    expected=True)
+				                        expected=True)
 				cleaned = master.execute("""
                     SELECT cleanedlocation FROM orioledb_get_undo_meta()
                      WHERE undo_type = 'row'
@@ -1940,6 +1946,7 @@ class PgRewindTest(BaseTest):
 					    "UPDATE o_test SET val = 'open' WHERE id = 7; "
 					    "INSERT INTO o_test VALUES (6000, 'open', 'x')")
 					state['open'].execute("SELECT orioledb_flush_local_wal()")
+
 					def last_xids_count():
 						data_dir = os.path.join(master.data_dir,
 						                        'orioledb_data')
@@ -1949,8 +1956,9 @@ class PgRewindTest(BaseTest):
 						    if re.fullmatch(r'[0-9]+\.xid', name)
 						]
 						self.assertTrue(numbers, os.listdir(data_dir))
-						with open(os.path.join(data_dir, f'{max(numbers)}.xid'),
-						          'rb') as xid_file:
+						with open(
+						    os.path.join(data_dir, f'{max(numbers)}.xid'),
+						    'rb') as xid_file:
 							return struct.unpack('=I', xid_file.read(4))[0]
 
 					# A checkpoint with the transaction open names it ...
@@ -1961,7 +1969,8 @@ class PgRewindTest(BaseTest):
 					self.assertEqual(last_xids_count(), 0)
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    self.create_table_sql('o_test', 1000) +
 				    "CREATE INDEX o_test_val_idx ON o_test (val);",
 				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
@@ -1994,7 +2003,8 @@ class PgRewindTest(BaseTest):
 					self.horizon_workload(replica, 100, 'replica')
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    self.create_table_sql('o_test', 1000) +
 				    "CREATE INDEX o_test_val_idx ON o_test (val);",
 				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
@@ -2021,7 +2031,8 @@ class PgRewindTest(BaseTest):
 					self.horizon_workload(replica, 100, 'replica')
 
 				self.rewind_in_progress_trx(
-				    master, replica,
+				    master,
+				    replica,
 				    self.create_table_sql('o_test', 1000) +
 				    "CREATE INDEX o_test_val_idx ON o_test (val);",
 				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
