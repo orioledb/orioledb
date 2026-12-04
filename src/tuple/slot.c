@@ -21,6 +21,7 @@
 #include "tuple/toast.h"
 #include "tuple/slot.h"
 
+#include "access/htup_details.h"
 #include "access/detoast.h"
 #include "access/toast_internals.h"
 #include "catalog/heap.h"
@@ -840,6 +841,7 @@ tts_orioledb_copy_heap_tuple(TupleTableSlot *slot)
 	result = heap_form_tuple(slot->tts_tupleDescriptor,
 							 slot->tts_values,
 							 slot->tts_isnull);
+	o_heap_tuple_clear_datum(result);
 
 	ItemPointerCopy(&slot->tts_tid, &result->t_self);
 

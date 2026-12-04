@@ -1551,6 +1551,33 @@ class TypesTest(BaseTest):
 		self.assertEqual((0, 2000), self._composite_index_check(node, natts=1))
 		node.stop()
 
+	def test_composite_table_row_type_altered_recovery(self):
+		node = self.node
+		node.start()
+		# The row type of a plain table is cached in the class cache, but
+		# ALTER TABLE does not refresh that entry; recovery must still be able
+		# to replay rows formed after the alter.
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE t1 (a int);
+			CREATE TABLE o_comp (id int PRIMARY KEY, x t1) USING orioledb;
+			CREATE INDEX o_comp_x ON o_comp (((x).a));
+			CHECKPOINT;
+			ALTER TABLE t1 ADD COLUMN b int;
+			INSERT INTO o_comp SELECT i, ROW(i, i % 7)::t1
+				FROM generate_series(1, 2000) i;
+		""")
+		node.stop(['-m', 'immediate'])
+		node.start()
+		with node.connect() as con:
+			con.execute("SET enable_seqscan = off;")
+			con.execute("SET enable_bitmapscan = off;")
+			self.assertEqual(
+			    1001,
+			    con.execute("SELECT count(*) FROM o_comp WHERE (x).a >= 1000;")
+			    [0][0])
+		node.stop()
+
 	def test_composite_cache_fill_waits_for_alter(self):
 		node = self.node
 		node.start()

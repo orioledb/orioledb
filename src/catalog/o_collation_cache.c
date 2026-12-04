@@ -206,10 +206,11 @@ o_collation_cache_deserialize_entry(MemoryContext mcxt, Pointer data,
 	Assert((ptr - data) + len <= length);
 	memcpy(o_collation, ptr, len);
 	ptr += len;
-	if (o_collation->data_version != ORIOLEDB_SYS_TREE_VERSION)
+	if (o_collation->data_version > ORIOLEDB_SYS_TREE_VERSION)
 		elog(FATAL,
 			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
 			 o_collation->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	o_collation->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 	o_collation->collcollate = o_deserialize_string(&ptr);
 	o_collation->collctype = o_deserialize_string(&ptr);

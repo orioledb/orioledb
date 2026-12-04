@@ -346,10 +346,11 @@ o_database_cache_deserialize_entry(MemoryContext mcxt, Pointer data,
 	Assert((ptr - data) + len <= length);
 	memcpy(o_database, ptr, len);
 	ptr += len;
-	if (o_database->data_version != ORIOLEDB_SYS_TREE_VERSION)
+	if (o_database->data_version > ORIOLEDB_SYS_TREE_VERSION)
 		elog(FATAL,
 			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
 			 o_database->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	o_database->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 #if PG_VERSION_NUM >= 170000
 	len = offsetof(ODatabase, datlocale) - offsetof(ODatabase, datlocprovider);

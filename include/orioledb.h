@@ -111,7 +111,8 @@
 #define ORIOLEDB_BINARY_VERSION 10
 #define ORIOLEDB_CHECKPOINT_VERSION	1	/* Version of checkpoint format; bump
 										 * on any checkpoint on-disk change */
-#define ORIOLEDB_SYS_TREE_VERSION	1	/* Version of system catalog */
+#define ORIOLEDB_SYS_TREE_VERSION	2	/* Version of system catalog; 2 added
+										 * attribute versions to OClass */
 #define ORIOLEDB_PAGE_VERSION		1	/* Version of binary page format */
 #define ORIOLEDB_COMPRESS_VERSION	1	/* Version of page compression (only
 										 * for compressed pages) */
@@ -366,6 +367,29 @@ typedef RelFileLocator RelFileNode;
 #define ORelOidsIsEqual(l, r) ((l).datoid == (r).datoid && (l).reloid == (r).reloid && (l).relnode == (r).relnode)
 #define ORelOidsSetInvalid(oids) \
 	((oids).datoid = (oids).reloid = (oids).relnode = (oids).spcoid = InvalidOid)
+
+/*
+ * Newer minor releases (PostgreSQL 17.12 and the matching releases of other
+ * branches) mark every tuple built by heap_form_tuple() as a composite datum
+ * (HEAP_IS_DATUM) and stamp it with the attribute version of the tuple
+ * descriptor.  Deforming such a tuple against a descriptor with a different
+ * version raises an error.
+ *
+ * OrioleDB hands tuples built with heap_form_tuple() to the core as plain
+ * HeapTuples rather than composite Datums, and the descriptors it forms them
+ * with are not the versioned relcache ones.  Such tuples must not carry the
+ * datum marking, so clear it.  On releases without the feature, there is no
+ * marking and nothing to clear.
+ */
+#ifdef HEAP_IS_DATUM
+#define o_heap_tuple_clear_datum(tup) \
+	do { \
+		if (HeapTupleHeaderIsDatum((tup)->t_data)) \
+			HeapTupleHeaderClearDatum((tup)->t_data); \
+	} while (0)
+#else
+#define o_heap_tuple_clear_datum(tup) ((void) 0)
+#endif
 
 #if PG_VERSION_NUM >= 170000
 

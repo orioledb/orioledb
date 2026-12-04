@@ -1116,10 +1116,11 @@ deserialize_o_index(OIndexChunkKey *key, Pointer data, Size length)
 		goto truncated;
 	memcpy((Pointer) oIndex + offsetof(OIndex, tableOids), ptr, len);
 	ptr += len;
-	if (oIndex->data_version != ORIOLEDB_SYS_TREE_VERSION)
+	if (oIndex->data_version > ORIOLEDB_SYS_TREE_VERSION)
 		elog(FATAL,
 			 "ORIOLEDB_SYS_TREE_VERSION %u of OrioleDB cluster is not among supported for conversion to %u",
 			 oIndex->data_version, ORIOLEDB_SYS_TREE_VERSION);
+	oIndex->data_version = ORIOLEDB_SYS_TREE_VERSION;
 
 	len = oIndex->nLeafFields * sizeof(OTableField);
 	if ((ptr - data) + len > length)
