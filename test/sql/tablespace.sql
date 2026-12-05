@@ -214,6 +214,23 @@ CREATE TABLE pk_ts_ok5 (id int PRIMARY KEY, v text) USING orioledb TABLESPACE pg
 SET default_tablespace = regress_tblspace_renamed;
 CREATE TABLE pk_ts_ok6 (id int PRIMARY KEY, v text) USING orioledb TABLESPACE regress_tblspace_renamed;
 RESET default_tablespace;
+-- The primary key can also come from LIKE, a partitioned parent or ALTER TABLE
+CREATE TABLE pk_ts_src (id int PRIMARY KEY, v text) USING orioledb;
+CREATE TABLE pk_ts_like (LIKE pk_ts_src INCLUDING INDEXES)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_parent (id int PRIMARY KEY, v text) PARTITION BY RANGE (id);
+CREATE TABLE pk_ts_part PARTITION OF pk_ts_parent FOR VALUES FROM (0) TO (10)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_alter (id int NOT NULL) USING orioledb TABLESPACE regress_tblspace_renamed;
+ALTER TABLE pk_ts_alter ADD PRIMARY KEY (id);
+-- No warning: the PK tablespace is given, there is no PK (CTAS), table exists
+CREATE TABLE pk_ts_alter_ok (id int NOT NULL) USING orioledb TABLESPACE regress_tblspace_renamed;
+ALTER TABLE pk_ts_alter_ok ADD PRIMARY KEY (id) USING INDEX TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_ctas USING orioledb TABLESPACE regress_tblspace_renamed AS SELECT 1 AS id;
+CREATE TABLE pk_ts_exists (id int PRIMARY KEY) USING orioledb;
+CREATE TABLE IF NOT EXISTS pk_ts_exists (id int PRIMARY KEY) USING orioledb TABLESPACE regress_tblspace_renamed;
+DROP TABLE pk_ts_src, pk_ts_like, pk_ts_parent, pk_ts_alter, pk_ts_alter_ok,
+	pk_ts_ctas, pk_ts_exists;
 -- Any index with an explicit tablespace shows the user chose the placement
 CREATE TABLE pk_ts_ok7 (id int PRIMARY KEY, v text UNIQUE USING INDEX TABLESPACE regress_tblspace_renamed)
 	USING orioledb TABLESPACE regress_tblspace_renamed;

@@ -183,7 +183,8 @@ static void o_copy_orioledb_template(Oid src_dboid, Oid dst_dboid);
 static void o_validate_replica_identity(Relation rel, ReplicaIdentityStmt *stmt);
 static void o_process_added_column(AlterTableCmd *cmd);
 static void o_check_movedb(const AlterDatabaseStmt *stmt, movedb_params *movedb);
-static void o_check_pk_tablespace(const CreateStmt *stmt);
+static bool o_pk_tablespace_needs_check(Node *utilityStmt);
+static void o_check_pk_tablespace(RangeVar *relation);
 static void o_movedb_failure_callback(int code, Datum arg);
 static void o_createdb_failure_callback(int code, Datum arg);
 
@@ -997,65 +998,113 @@ o_cic_is_native_index(Relation rel, IndexStmt *stmt)
  * The table data lives in the primary key tree, which is placed by its own
  * tablespace (USING INDEX TABLESPACE), not by the table's TABLESPACE clause.
  * Changing that would break existing instances, so only warn when the table
- * has an explicit tablespace and no index in the definition has one: an
- * explicit index tablespace means the user chose the placement.
+ * has an explicit tablespace and no index has one: an explicit index
+ * tablespace means the user chose the placement.
+ *
+ * The check runs after the statement, because the primary key can come from
+ * LIKE or a partitioned parent.  Decide beforehand if it is relevant at all:
+ * a statement that names no index tablespace itself.
  */
-static void
-o_check_pk_tablespace(const CreateStmt *stmt)
+static bool
+o_pk_tablespace_needs_check(Node *utilityStmt)
 {
-	const char *amname = stmt->accessMethod ? stmt->accessMethod :
-		default_table_access_method;
-	List	   *constraints = NIL;
-	bool		has_pk = false;
-	bool		has_index_spc = false;
-	Oid			table_spc;
-	Oid			index_spc;
+	List	   *elts = NIL;
 	ListCell   *lc;
+	bool		has_pk = false;
 
-	if (strcmp(amname, "orioledb") != 0 || stmt->partspec != NULL ||
-		stmt->tablespacename == NULL)
-		return;
+	if (IsA(utilityStmt, CreateStmt))
+	{
+		CreateStmt *stmt = (CreateStmt *) utilityStmt;
 
-	table_spc = get_tablespace_oid(stmt->tablespacename, true);
-	if (!OidIsValid(table_spc))
-		return;					/* let the core report the error */
-	if (table_spc == MyDatabaseTableSpace)
-		table_spc = InvalidOid;
+		if (stmt->if_not_exists &&
+			OidIsValid(RangeVarGetRelid(stmt->relation, NoLock, true)))
+			return false;
+		elts = stmt->tableElts;
+	}
+	else if (IsA(utilityStmt, AlterTableStmt) &&
+			 ((AlterTableStmt *) utilityStmt)->objtype == OBJECT_TABLE)
+	{
+		foreach(lc, ((AlterTableStmt *) utilityStmt)->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
 
-	foreach(lc, stmt->tableElts)
+			if (cmd->subtype == AT_AddConstraint ||
+				cmd->subtype == AT_AddColumn)
+				elts = lappend(elts, cmd->def);
+		}
+	}
+	else
+		return false;
+
+	foreach(lc, elts)
 	{
 		Node	   *elt = (Node *) lfirst(lc);
+		List	   *constraints = NIL;
+		ListCell   *lc2;
 
 		if (IsA(elt, ColumnDef))
-			constraints = list_concat(constraints,
-									  list_copy(((ColumnDef *) elt)->constraints));
+			constraints = ((ColumnDef *) elt)->constraints;
 		else if (IsA(elt, Constraint))
-			constraints = lappend(constraints, elt);
+			constraints = list_make1(elt);
+
+		foreach(lc2, constraints)
+		{
+			Constraint *con = (Constraint *) lfirst(lc2);
+
+			if (con->indexspace != NULL)
+				return false;
+			if (con->contype == CONSTR_PRIMARY)
+				has_pk = true;
+		}
 	}
 
-	foreach(lc, constraints)
+	/* A new table may get its primary key from LIKE or a partitioned parent */
+	return has_pk || IsA(utilityStmt, CreateStmt);
+}
+
+static void
+o_check_pk_tablespace(RangeVar *relation)
+{
+	Oid			relid = RangeVarGetRelid(relation, NoLock, true);
+	Relation	rel;
+	Oid			table_spc;
+	bool		warn = false;
+
+	if (!OidIsValid(relid))
+		return;
+
+	rel = relation_open(relid, AccessShareLock);
+	table_spc = rel->rd_rel->reltablespace;
+
+	if (rel->rd_rel->relkind == RELKIND_RELATION && is_orioledb_rel(rel) &&
+		OidIsValid(table_spc) &&
+#if PG_VERSION_NUM >= 180000
+		OidIsValid(RelationGetPrimaryKeyIndex(rel, false))
+#else
+		OidIsValid(RelationGetPrimaryKeyIndex(rel))
+#endif
+		)
 	{
-		Constraint *con = (Constraint *) lfirst(lc);
+		ListCell   *lc;
 
-		if (con->contype == CONSTR_PRIMARY)
-			has_pk = true;
-		if (con->indexspace != NULL)
-			has_index_spc = true;
+		warn = true;
+		foreach(lc, RelationGetIndexList(rel))
+		{
+			if (OidIsValid(get_rel_tablespace(lfirst_oid(lc))))
+				warn = false;
+		}
 	}
 
-	/* An index without USING INDEX TABLESPACE goes to default_tablespace */
-	index_spc = GetDefaultTablespace(RELPERSISTENCE_PERMANENT, false);
-	if (index_spc == MyDatabaseTableSpace)
-		index_spc = InvalidOid;
-
-	if (has_pk && !has_index_spc && index_spc != table_spc)
+	if (warn)
 		ereport(WARNING,
 				(errmsg("primary key of orioledb table \"%s\" is not stored in tablespace \"%s\"",
-						stmt->relation->relname, stmt->tablespacename),
-				 errdetail("The table data is stored in the primary key, which uses its own tablespace setting."),
-				 errhint("Specify USING INDEX TABLESPACE %s in the PRIMARY KEY definition, or move the existing primary key index with ALTER INDEX ... SET TABLESPACE %s.",
-						 quote_identifier(stmt->tablespacename),
-						 quote_identifier(stmt->tablespacename))));
+						RelationGetRelationName(rel),
+						get_tablespace_name(table_spc)),
+				 errhint("Use USING INDEX TABLESPACE %s for the primary key, or ALTER INDEX ... SET TABLESPACE %s.",
+						 quote_identifier(get_tablespace_name(table_spc)),
+						 quote_identifier(get_tablespace_name(table_spc)))));
+
+	relation_close(rel, AccessShareLock);
 }
 
 static void
@@ -1071,6 +1120,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	bool		isTopLevel = (context == PROCESS_UTILITY_TOPLEVEL);
 	ParseState *pstate;
 	bool		call_next = true;
+	bool		check_pk_tablespace;
 
 	/*
 	 * First use of this database after a cross-major restart: rewrite the
@@ -1669,7 +1719,6 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	else if (IsA(pstmt->utilityStmt, CreateStmt))
 	{
 		create_stmt = (CreateStmt *) pstmt->utilityStmt;
-		o_check_pk_tablespace(create_stmt);
 	}
 	else if (IsA(pstmt->utilityStmt, AlterDatabaseStmt))
 	{
@@ -1832,6 +1881,8 @@ orioledb_utility_command(PlannedStmt *pstmt,
 		call_next = false;
 	}
 
+	check_pk_tablespace = o_pk_tablespace_needs_check(pstmt->utilityStmt);
+
 	if (call_next)
 	{
 		if (next_ProcessUtility_hook)
@@ -1847,6 +1898,11 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	}
 
 	in_cluster_rebuild = false;
+
+	if (check_pk_tablespace)
+		o_check_pk_tablespace(IsA(pstmt->utilityStmt, CreateStmt) ?
+							  ((CreateStmt *) pstmt->utilityStmt)->relation :
+							  ((AlterTableStmt *) pstmt->utilityStmt)->relation);
 
 	if (IsA(pstmt->utilityStmt, ReindexStmt))
 	{
