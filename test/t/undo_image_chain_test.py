@@ -550,6 +550,65 @@ class UndoImageChainTest(BaseTest):
 		        "SELECT orioledb_tbl_check('%s'::regclass, true)" %
 		        table)[0][0])
 
+	def test_combined_switch_repeats_last_row(self):
+		"""
+		The #1581 failure: a combined iteration returns the same key twice in
+		a row.
+
+		A forward combined iteration that switches to a wider image resumes at
+		that image's first item, which can be the first item of the narrow
+		image it has just finished.  Every visible row in between comes back a
+		second time.  If the reader sees only one row there, the repeat is
+		exactly the row it has just returned.  Here the reader sees one base
+		row in four: the others, and the first interleave, are committed after
+		its snapshot, but sit on the pages when the splits take their images.
+		"""
+		table = 'o_uic_repeat_last'
+		self.node.safe_psql(
+		    'postgres', "CREATE TABLE %s ("
+		    "    id int NOT NULL,"
+		    "    payload text NOT NULL,"
+		    "    PRIMARY KEY (id)"
+		    ") USING orioledb;"
+		    "CREATE TABLE o_uic_repeat_aux"
+		    " (id int NOT NULL PRIMARY KEY) USING orioledb;" % table)
+		self.node.execute("INSERT INTO %s (SELECT id * 8, repeat('v0', %d) "
+		                  "FROM generate_series(1, %d) id "
+		                  "WHERE mod(id, 4) = 0);" % (table, PAD, ROWS))
+
+		older, _ = self._snapshot(table)
+		try:
+			hider = self.node.connect()
+			try:
+				hider.begin()
+				hider.execute(
+				    "INSERT INTO %s (SELECT id * 8, repeat('v0', %d) "
+				    "FROM generate_series(1, %d) id "
+				    "WHERE mod(id, 4) <> 0);" % (table, PAD, ROWS))
+				with self._park_seq_scan(table):
+					hider.execute(
+					    "INSERT INTO %s (SELECT id * 8 + 1, repeat('v1', %d) "
+					    "FROM generate_series(1, %d) id);" %
+					    (table, PAD, ROWS))
+				con, view = self._snapshot(table)
+				hider.commit()
+			finally:
+				hider.close()
+			try:
+				con.execute("INSERT INTO o_uic_repeat_aux VALUES (1);")
+				self._interleave(table, 2, 8, 'v2')
+				self._parked_interleave(table, 3, 8, 'v3')
+				self._interleave(table, 4, 8, 'v4')
+				self._verify(con, table, view, 'repeat-last')
+			finally:
+				self._close(con)
+		finally:
+			self._close(older)
+		self.assertTrue(
+		    self.node.execute(
+		        "SELECT orioledb_tbl_check('%s'::regclass, true)" %
+		        table)[0][0])
+
 	# --------------------------------------------------- composed helpers
 
 	def _parked_interleave(self, table, offset, step, payload):
