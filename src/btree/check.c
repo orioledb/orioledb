@@ -893,6 +893,33 @@ find_downlink(Page p, uint64 downlink, BTreePageItemLocator *loc)
 	return false;
 }
 
+/*
+ * Points loc to the item of non-leaf page p with the given key, or to the
+ * first item if the key is not given.
+ */
+static bool
+find_item_by_key(BTreeDescr *desc, Page p, OFixedKey *key,
+				 BTreePageItemLocator *loc)
+{
+	OTuple		itemKey;
+
+	if (key == NULL)
+	{
+		BTREE_PAGE_LOCATOR_FIRST(p, loc);
+		return true;
+	}
+
+	(void) btree_page_search(desc, p, (Pointer) &key->tuple,
+							 BTreeKeyNonLeafKey, NULL, loc);
+	if (!BTREE_PAGE_LOCATOR_IS_VALID(p, loc) ||
+		BTREE_PAGE_LOCATOR_GET_OFFSET(p, loc) == 0)
+		return false;
+
+	BTREE_PAGE_READ_TUPLE(itemKey, p, loc);
+	return o_btree_cmp(desc, &itemKey, BTreeKeyNonLeafKey,
+					   &key->tuple, BTreeKeyNonLeafKey) == 0;
+}
+
 static void
 check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 				 OInMemoryBlkno parentPagenum)
@@ -927,12 +954,12 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 	}
 
 	/*
-	 * Both descending into a child and loading one unlock this page, and
-	 * whatever runs meanwhile -- including the page pool maintenance our own
-	 * loads trigger -- may merge its children or move or free it.  A locator
-	 * kept across that may point anywhere, even past the page, so find the
-	 * position again, or give up the walk if that is impossible:
-	 * check_btree() starts it again.
+	 * Descending into a child, loading one and waiting for its I/O all unlock
+	 * this page, and whatever runs meanwhile -- including the page pool
+	 * maintenance our own loads trigger -- may merge its children or move or
+	 * free it.  A locator kept across that may point anywhere, even past the
+	 * page, so find the position again, or give up the walk if that is
+	 * impossible: check_btree() starts it again.
 	 */
 	if (!O_PAGE_IS(p, LEAF))
 	{
@@ -968,7 +995,31 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 			}
 			else if (DOWNLINK_IS_IN_IO(tuphdr->downlink))
 			{
-				wait_for_io_completion(DOWNLINK_GET_IO_LOCKNUM(tuphdr->downlink));
+				int			ionum = DOWNLINK_GET_IO_LOCKNUM(tuphdr->downlink);
+				uint32		changeCount = O_PAGE_GET_CHANGE_COUNT(p);
+				OFixedKey	key;
+				bool		first = BTREE_PAGE_LOCATOR_GET_OFFSET(p, &loc) == 0;
+
+				if (!first)
+					copy_fixed_page_key(status->desc, &key, p, &loc);
+
+				/* The I/O owner locks this page to put in the new downlink */
+				unlock_page(blkno);
+				wait_for_io_completion(ionum);
+				lock_page(blkno);
+
+				/*
+				 * The downlink has changed, so find the item by its key.  A
+				 * merge of the children doesn't change this page's change
+				 * count, but never removes the first item.
+				 */
+				if (O_PAGE_GET_CHANGE_COUNT(p) != changeCount ||
+					!find_item_by_key(status->desc, p, first ? NULL : &key,
+									  &loc))
+				{
+					status->treeChanged = true;
+					break;
+				}
 				continue;
 			}
 			else if (DOWNLINK_IS_ON_DISK(tuphdr->downlink))
