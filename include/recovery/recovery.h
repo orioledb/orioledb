@@ -25,6 +25,16 @@ extern void o_recovery_pause_sync(void);
 extern void o_recovery_finish_hook(bool cleanup);
 extern void o_emit_recovery_finish_rollbacks(void);
 
+/* Keys of the rows recovery_finish() rolls back, for pg_rewind */
+extern bool rewind_keys_capturing;
+extern void rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action,
+								OTuple tuple, bool isKey);
+extern void rewind_keys_remove_parts(void);
+extern void rewind_keys_finish_process(int worker_id);
+extern void rewind_keys_captured_all(XLogRecPtr switchpoint);
+extern void rewind_keys_save(XLogRecPtr switchpoint);
+extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);
+
 extern Size recovery_shmem_needs(void);
 extern void recovery_shmem_init(Pointer ptr, bool found);
 extern bool is_recovery_process(void);
@@ -55,6 +65,7 @@ extern int	recovery_idx_pool_size_guc;
 extern OXid recovery_oxid;
 extern TransactionId recoveryHeapTransactionId;
 extern pg_atomic_uint64 *recovery_finished_list_ptr;
+extern pg_atomic_uint64 *recovery_rewind_keys_switchpoint;
 
 typedef struct BTreeDescr BTreeDescr;
 
@@ -68,5 +79,6 @@ extern void recovery_cleanup_old_files(uint32 max_chkp_num,
 
 extern void recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown);
 extern bool check_recovery_workers_finished(void);
+extern XLogRecPtr recovery_get_current_ptr(void);
 
 #endif							/* __RECOVERY_H__ */
