@@ -33,6 +33,9 @@ CREATE SCHEMA tblspace_test_schema;
 SET SESSION search_path = 'tblspace_test_schema';
 CREATE EXTENSION orioledb;
 
+-- Explicit pg_default differs from this database's default tablespace
+CREATE TABLE pk_def (id int PRIMARY KEY) USING orioledb TABLESPACE pg_default;
+DROP TABLE pk_def;
 CREATE TABLE foo_def (i int) USING orioledb TABLESPACE pg_default;
 \d+ foo_def
 INSERT INTO foo_def VALUES (66), (17), (35);
@@ -194,6 +197,28 @@ ALTER TABLE ALL IN TABLESPACE regress_tblspace SET TABLESPACE pg_default;
 ALTER TABLESPACE regress_tblspace RENAME TO regress_tblspace_renamed;
 ALTER MATERIALIZED VIEW ALL IN TABLESPACE regress_tblspace_renamed SET TABLESPACE pg_default;
 
+
+-- The table data lives in the primary key, which is placed by its own
+-- tablespace, so a PRIMARY KEY without USING INDEX TABLESPACE warns.
+CREATE TABLE pk_ts_col (id int PRIMARY KEY, v text)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_tbl (id int, v text, PRIMARY KEY (id))
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+-- No warning: PK tablespace given, no primary key, default tablespace, or heap
+CREATE TABLE pk_ts_ok1 (id int PRIMARY KEY USING INDEX TABLESPACE regress_tblspace_renamed, v text)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_ok2 (id int, v text) USING orioledb TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_ok3 (id int PRIMARY KEY, v text) USING orioledb;
+CREATE TABLE pk_ts_ok4 (id int PRIMARY KEY, v text) USING heap TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_ok5 (id int PRIMARY KEY, v text) USING orioledb TABLESPACE pg_default;
+SET default_tablespace = regress_tblspace_renamed;
+CREATE TABLE pk_ts_ok6 (id int PRIMARY KEY, v text) USING orioledb TABLESPACE regress_tblspace_renamed;
+RESET default_tablespace;
+-- Any index with an explicit tablespace shows the user chose the placement
+CREATE TABLE pk_ts_ok7 (id int PRIMARY KEY, v text UNIQUE USING INDEX TABLESPACE regress_tblspace_renamed)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+DROP TABLE pk_ts_col, pk_ts_tbl, pk_ts_ok1, pk_ts_ok2, pk_ts_ok3, pk_ts_ok4,
+	pk_ts_ok5, pk_ts_ok6, pk_ts_ok7;
 
 DROP TABLESPACE regress_tblspace_renamed;
 

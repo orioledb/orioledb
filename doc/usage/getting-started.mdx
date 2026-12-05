@@ -302,6 +302,13 @@ OrioleDB is currently in the development stage. Therefore it has the following t
 12. OrioleDB always uses checksums on data pages and initializing a database cluster without data checksums doesn't have effect on OrioleDB tables.
 13. PostgreSQL sequences are backed by heap relations. Accessing them (e.g., via `nextval()`) forces full PostgreSQL Transaction ID (XID) allocation, bypassing OrioleDB's optimized transaction mechanics unless sequence caching is utilized.
 14. Logical decoding doesn't stream in-progress transactions. This applies to all logical replication slots in the cluster, including databases without OrioleDB tables. Subscriptions with `streaming = on` or `streaming = parallel` still work, but large transactions are spilled to disk and sent at commit.
+15. An OrioleDB table stores its data in the primary key, which is placed by its own tablespace setting rather than by the table's `TABLESPACE` clause. Without `USING INDEX TABLESPACE` in the `PRIMARY KEY` definition, the table data goes to the default tablespace and the server emits a warning. Tables without a primary key are not affected. To move the data of an existing table, move its primary key index.
+
+    ```sql
+    CREATE TABLE t (id int PRIMARY KEY USING INDEX TABLESPACE ts1, val text) TABLESPACE ts1;
+    -- or, for an existing table:
+    ALTER INDEX t_pkey SET TABLESPACE ts1;
+    ```
 
 ## Links
 

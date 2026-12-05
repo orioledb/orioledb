@@ -183,6 +183,7 @@ static void o_copy_orioledb_template(Oid src_dboid, Oid dst_dboid);
 static void o_validate_replica_identity(Relation rel, ReplicaIdentityStmt *stmt);
 static void o_process_added_column(AlterTableCmd *cmd);
 static void o_check_movedb(const AlterDatabaseStmt *stmt, movedb_params *movedb);
+static void o_check_pk_tablespace(const CreateStmt *stmt);
 static void o_movedb_failure_callback(int code, Datum arg);
 static void o_createdb_failure_callback(int code, Datum arg);
 
@@ -992,6 +993,71 @@ o_cic_is_native_index(Relation rel, IndexStmt *stmt)
 	return native;
 }
 
+/*
+ * The table data lives in the primary key tree, which is placed by its own
+ * tablespace (USING INDEX TABLESPACE), not by the table's TABLESPACE clause.
+ * Changing that would break existing instances, so only warn when the table
+ * has an explicit tablespace and no index in the definition has one: an
+ * explicit index tablespace means the user chose the placement.
+ */
+static void
+o_check_pk_tablespace(const CreateStmt *stmt)
+{
+	const char *amname = stmt->accessMethod ? stmt->accessMethod :
+		default_table_access_method;
+	List	   *constraints = NIL;
+	bool		has_pk = false;
+	bool		has_index_spc = false;
+	Oid			table_spc;
+	Oid			index_spc;
+	ListCell   *lc;
+
+	if (strcmp(amname, "orioledb") != 0 || stmt->partspec != NULL ||
+		stmt->tablespacename == NULL)
+		return;
+
+	table_spc = get_tablespace_oid(stmt->tablespacename, true);
+	if (!OidIsValid(table_spc))
+		return;					/* let the core report the error */
+	if (table_spc == MyDatabaseTableSpace)
+		table_spc = InvalidOid;
+
+	foreach(lc, stmt->tableElts)
+	{
+		Node	   *elt = (Node *) lfirst(lc);
+
+		if (IsA(elt, ColumnDef))
+			constraints = list_concat(constraints,
+									  list_copy(((ColumnDef *) elt)->constraints));
+		else if (IsA(elt, Constraint))
+			constraints = lappend(constraints, elt);
+	}
+
+	foreach(lc, constraints)
+	{
+		Constraint *con = (Constraint *) lfirst(lc);
+
+		if (con->contype == CONSTR_PRIMARY)
+			has_pk = true;
+		if (con->indexspace != NULL)
+			has_index_spc = true;
+	}
+
+	/* An index without USING INDEX TABLESPACE goes to default_tablespace */
+	index_spc = GetDefaultTablespace(RELPERSISTENCE_PERMANENT, false);
+	if (index_spc == MyDatabaseTableSpace)
+		index_spc = InvalidOid;
+
+	if (has_pk && !has_index_spc && index_spc != table_spc)
+		ereport(WARNING,
+				(errmsg("primary key of orioledb table \"%s\" is not stored in tablespace \"%s\"",
+						stmt->relation->relname, stmt->tablespacename),
+				 errdetail("The table data is stored in the primary key, which uses its own tablespace setting."),
+				 errhint("Specify USING INDEX TABLESPACE %s in the PRIMARY KEY definition, or move the existing primary key index with ALTER INDEX ... SET TABLESPACE %s.",
+						 quote_identifier(stmt->tablespacename),
+						 quote_identifier(stmt->tablespacename))));
+}
+
 static void
 orioledb_utility_command(PlannedStmt *pstmt,
 						 const char *queryString,
@@ -1603,6 +1669,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	else if (IsA(pstmt->utilityStmt, CreateStmt))
 	{
 		create_stmt = (CreateStmt *) pstmt->utilityStmt;
+		o_check_pk_tablespace(create_stmt);
 	}
 	else if (IsA(pstmt->utilityStmt, AlterDatabaseStmt))
 	{

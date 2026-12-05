@@ -46,6 +46,9 @@ select round(pg_database_size('oriole_database'), -6);
 SET allow_in_place_tablespaces = true;
 CREATE TABLESPACE dbsize_tblspace LOCATION '';
 CREATE TABLE oriole_table_tblspc (i SERIAL PRIMARY KEY, t text STORAGE PLAIN) USING orioledb TABLESPACE dbsize_tblspace;
+WARNING:  primary key of orioledb table "oriole_table_tblspc" is not stored in tablespace "dbsize_tblspace"
+DETAIL:  The table data is stored in the primary key, which uses its own tablespace setting.
+HINT:  Specify USING INDEX TABLESPACE dbsize_tblspace in the PRIMARY KEY definition, or move the existing primary key index with ALTER INDEX ... SET TABLESPACE dbsize_tblspace.
 INSERT INTO oriole_table_tblspc(t) select generate_string(i, 270) FROM  generate_series(1, 10000) as i;
 CHECKPOINT;
 select round(pg_database_size('oriole_database'), -6);
@@ -117,6 +120,9 @@ select round(pg_database_size('mixed_database'), -6);
 SET allow_in_place_tablespaces = true;
 CREATE TABLESPACE dbsize_tblspace LOCATION '';
 CREATE TABLE oriole_table_tblspc (i SERIAL PRIMARY KEY, t text STORAGE PLAIN) USING orioledb TABLESPACE dbsize_tblspace;
+WARNING:  primary key of orioledb table "oriole_table_tblspc" is not stored in tablespace "dbsize_tblspace"
+DETAIL:  The table data is stored in the primary key, which uses its own tablespace setting.
+HINT:  Specify USING INDEX TABLESPACE dbsize_tblspace in the PRIMARY KEY definition, or move the existing primary key index with ALTER INDEX ... SET TABLESPACE dbsize_tblspace.
 INSERT INTO oriole_table_tblspc(t) select generate_string(i, 270) FROM  generate_series(1, 10000) as i;
 CHECKPOINT;
 select round(pg_database_size('mixed_database'), -6);
