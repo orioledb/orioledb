@@ -143,7 +143,9 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 
 		if (!(low->keys[i].flags & O_VALUE_BOUND_UNBOUNDED))
 		{
-			if (!(low->keys[i].flags & O_VALUE_BOUND_NULL) && isnull)
+			if (!(low->keys[i].flags & (O_VALUE_BOUND_NULL |
+										O_VALUE_BOUND_NULLS_IN_ORDER)) &&
+				isnull)
 				valid = false;
 			if (valid &&
 				(o_idx_cmp_range_key_to_value(&low->keys[i], &id->fields[i],
@@ -153,7 +155,9 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 
 		if (valid && !(high->keys[i].flags & O_VALUE_BOUND_UNBOUNDED))
 		{
-			if (!(high->keys[i].flags & O_VALUE_BOUND_NULL) && isnull)
+			if (!(high->keys[i].flags & (O_VALUE_BOUND_NULL |
+										 O_VALUE_BOUND_NULLS_IN_ORDER)) &&
+				isnull)
 				valid = false;
 			if (valid &&
 				(o_idx_cmp_range_key_to_value(&high->keys[i], &id->fields[i],
