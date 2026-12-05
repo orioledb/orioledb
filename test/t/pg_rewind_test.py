@@ -1,12 +1,11 @@
 import copy
-from contextlib import contextmanager
 from itertools import chain
 from collections import Counter
 import os
 import re
-import resource
 from shutil import rmtree
 import socket
+import struct
 import subprocess
 import time
 from tempfile import mkdtemp
@@ -14,7 +13,6 @@ from typing import List
 from unittest import result
 import unittest
 import glob
-import psycopg2
 import testgres
 from testgres.defaults import default_dbname
 from testgres.utils import file_tail, get_bin_path, options_string
@@ -150,18 +148,17 @@ class PgRewindTest(BaseTest):
 		standby._assign_master(node)
 		return standby
 
-	@staticmethod
-	def divergence_keys(node):
-		# Return the OrioleDB rewind keys the promotion of the node logged
-		# at the beginning of its timeline.  None for a node that was not
-		# promoted.
-		node.safe_psql("CHECKPOINT")
-		tli = node.execute("SELECT timeline_id FROM pg_control_checkpoint()")[0][0]
-		if tli == 1:
+	@classmethod
+	def divergence_keys(cls, node, promoted=None):
+		# Return the OrioleDB rewind keys the promotion logged at the
+		# beginning of its timeline, as the node sees them in its WAL.  The
+		# promoted node is the one that was promoted: the node itself by
+		# default.  None for a node that was not promoted.
+		promoted = promoted or node
+		promoted.safe_psql("CHECKPOINT")
+		switchpoint = cls.switchpoint_of(promoted)
+		if switchpoint is None:
 			return None
-		history = node.execute(
-		    f"SELECT pg_read_file('pg_wal/{tli:08X}.history')")[0][0]
-		switchpoint = history.strip().splitlines()[-1].split('\t')[1]
 		keys = node.execute(
 		    f"SELECT orioledb_pg_rewind_divergence_keys('{switchpoint}'::pg_lsn)"
 		)[0][0]
@@ -1238,7 +1235,8 @@ class PgRewindTest(BaseTest):
 					# The next start is crash recovery: it does not capture
 					# the keys again, so the promotion has none and the old
 					# primary can not be rewound onto it.
-					with self.assertRaises(psycopg2.errors.DataCorrupted):
+					with self.assertRaisesRegex(
+					    Exception, 'no complete OrioleDB rewind keys'):
 						self.divergence_keys(replica)
 					replica.safe_psql(
 					    "SELECT pg_create_physical_replication_slot('origin')")
@@ -1355,6 +1353,723 @@ class PgRewindTest(BaseTest):
 				self.assertEqual(master.execute(query), [(1000, 200)])
 				self.assertEqual(replica.execute(query), [(1000, 200)])
 
+	def test_pg_rewind_in_progress_trx_standby_follows_promoted(self):
+		"""
+        A standby of the replica holds the transaction in progress just like
+        the replica does.  The replica is promoted and rolls the transaction
+        back; the standby gets the rollback and the rewind keys through WAL.
+        It replays the keys without applying them, keeps replaying what the
+        promoted node does next, and has the keys in its own WAL.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("""
+                    UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;
+                    DELETE FROM o_test WHERE mod(id, 10) = 2;
+                    INSERT INTO o_test SELECT id, 'trx', 'x'
+                        FROM generate_series(1001, 1100) id;
+                """)
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				standby = self.spawn_standby_of(replica, 'standby')
+				standby.start()
+				lsn = replica.execute("SELECT pg_last_wal_replay_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				con.commit()
+				con.close()
+
+				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+				query = "SELECT count(*), count(*) FILTER (WHERE val = 'trx') FROM o_test"
+				self.assertEqual(replica.execute(query), [(1000, 0)])
+				self.assertEqual(standby.execute(query), [(1000, 0)])
+
+				keys = self.divergence_keys(replica)
+				self.assertTrue(keys)
+				self.assertEqual(self.divergence_keys(standby, replica), keys)
+
+				# What the promoted node does next reaches the standby
+				replica.safe_psql(
+				    "INSERT INTO o_test VALUES (2000, 'new', 'x')")
+				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+				self.assertEqual(standby.execute(query), [(1001, 0)])
+
+	@staticmethod
+	def horizon_workload(node,
+	                     count,
+	                     tag,
+	                     table='o_test',
+	                     rollback_every=None):
+		# One transaction per iteration, like a real client
+		con = node.connect()
+		for i in range(count):
+			con.begin()
+			con.execute(f"""
+                UPDATE {table} SET val = '{tag}{i}'
+                    WHERE mod(id, 50) = {i % 50};
+                DELETE FROM {table} WHERE id = {1000 + i % 100};
+                INSERT INTO {table} VALUES ({1000 + i % 100}, '{tag}', 'x');
+            """)
+			if rollback_every and i % rollback_every == 0:
+				con.rollback()
+			else:
+				con.commit()
+			if i % 40 == 39:
+				con.execute("CHECKPOINT")
+		con.close()
+
+	@staticmethod
+	def xid_meta(node):
+		names = [
+		    'nextxid', 'runxmin', 'globalxmin', 'lastxidwhenupdatedglobalxmin',
+		    'writeinprogressxmin', 'writtenxmin', 'checkpointretainxmin',
+		    'checkpointretainxmax', 'cleanedxmin'
+		]
+		return dict(
+		    zip(
+		        names,
+		        node.execute(f"SELECT {', '.join(names)} "
+		                     "FROM orioledb_get_xid_meta()")[0]))
+
+	def check_horizons_order(self, node):
+		# The xid horizons never pass the next oxid, and the global one
+		# never passes the running one
+		meta = self.xid_meta(node)
+		for name, value in meta.items():
+			self.assertLessEqual(value, meta['nextxid'], f"{name}: {meta}")
+		self.assertLessEqual(meta['globalxmin'], meta['runxmin'], str(meta))
+		self.assertLessEqual(meta['checkpointretainxmin'],
+		                     meta['checkpointretainxmax'], str(meta))
+
+	@staticmethod
+	def big_undo_trx(node, rounds, tag):
+		# About 1.5 MB of rows rewritten again and again in one transaction:
+		# far more undo than a small undo buffer holds
+		con = node.connect()
+		con.begin()
+		for i in range(rounds):
+			con.execute(f"UPDATE o_test SET val = '{tag}{i}', "
+			            f"pad = repeat('{tag[0]}{i % 10}', 250)")
+		con.commit()
+		con.close()
+
+	@staticmethod
+	def undo_written(node):
+		return node.execute("""
+            SELECT writtenlocation FROM orioledb_get_undo_meta()
+             WHERE undo_type = 'row'
+        """)[0][0]
+
+	def check_undo_order(self, node):
+		# The undo locations keep the order documented at UndoMeta
+		rows = node.execute("""
+            SELECT undo_type, cleanedlocation, minprocretainlocation,
+                   minproctransactionretainlocation, minprocreservedlocation,
+                   writtenlocation, writeinprogresslocation, lastusedlocation,
+                   advancereservedlocation, checkpointretainstartlocation,
+                   checkpointretainendlocation
+              FROM orioledb_get_undo_meta()
+        """)
+		self.assertTrue(rows)
+		for (undo_type, cleaned, retain, trx_retain, reserved, written,
+		     write_in_progress, last_used, advance_reserved, chkp_start,
+		     chkp_end) in rows:
+			where = f"{undo_type}: {rows}"
+			chain = [cleaned, retain, trx_retain, reserved]
+			self.assertEqual(chain, sorted(chain), where)
+			chain = [cleaned, written, write_in_progress, reserved]
+			self.assertEqual(chain, sorted(chain), where)
+			chain = [reserved, last_used, advance_reserved]
+			self.assertEqual(chain, sorted(chain), where)
+			self.assertLessEqual(chkp_start, chkp_end, where)
+
+	def check_tbl(self, node):
+		# It takes an exclusive lock: primaries only
+		with node.connect() as con:
+			self.assertTrue(
+			    con.execute("""
+                    SELECT orioledb_tbl_check('o_test'::regclass, true)
+                """)[0][0])
+
+	def assert_same_tables(self, master, replica, tables=('o_test', )):
+		for table in tables:
+			self.assertEqual(self.table_digest(master, table),
+			                 self.table_digest(replica, table))
+
+	def exercise_rewound(self, master, replica, tables=('o_test', )):
+		"""
+        The rewind leaves the undo metadata of the target as it is and only
+        reseeds its xid horizons.  The rewound master follows the source:
+        check it stays consistent through the source's new transactions (their
+        oxids may be below what the target used), a restartpoint, a crash
+        restart, a promotion with rollbacks and another crash restart.
+        """
+		with open(master.pg_log_file, 'r') as log_file:
+			self.assertIn('orioledb rewind ended', log_file.read())
+		self.assert_same_tables(master, replica, tables)
+		self.check_tbl(replica)
+		self.check_horizons_order(master)
+		self.check_undo_order(master)
+
+		self.horizon_workload(replica, 100, 'after', rollback_every=7)
+		self.catchup_orioledb(master)
+		master.safe_psql("CHECKPOINT")
+		self.assert_same_tables(master, replica, tables)
+		self.check_horizons_order(master)
+		self.check_undo_order(master)
+		self.assertLessEqual(
+		    self.xid_meta(master)['nextxid'],
+		    self.xid_meta(replica)['nextxid'])
+
+		master.stop(['-m', 'immediate'])
+		master.start()
+		self.horizon_workload(replica, 50, 'crash')
+		self.catchup_orioledb(master)
+		self.assert_same_tables(master, replica, tables)
+		self.check_horizons_order(master)
+		self.check_undo_order(master)
+
+		# The rewound node becomes the primary: its undo log and oxids must
+		# be usable, rollbacks included
+		master.promote()
+		self.horizon_workload(master, 150, 'promoted', rollback_every=5)
+		self.check_tbl(master)
+		self.check_horizons_order(master)
+		self.check_undo_order(master)
+		digest = self.table_digest(master, 'o_test')
+		master.stop(['-m', 'immediate'])
+		master.start()
+		self.assertEqual(self.table_digest(master, 'o_test'), digest)
+		self.check_tbl(master)
+		self.check_horizons_order(master)
+		self.check_undo_order(master)
+		self.check_undo_order(replica)
+
+	def test_pg_rewind_state_after_rewind(self):
+		"""
+        The target runs many transactions and checkpoints past the divergence
+        point, so its undo log holds records of oxids the source reuses.  A
+        transaction in progress at the divergence point commits on the
+        target.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def diverge():
+					self.horizon_workload(master, 200, 'master')
+					self.horizon_workload(replica, 120, 'replica')
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				self.exercise_rewound(master, replica)
+
+	def check_horizons(self, master_work, replica_work):
+		# master_work and replica_work are what each node does after the
+		# divergence point: a number of transactions on an OrioleDB table and
+		# on a heap table
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def work(spec):
+
+					def run(node):
+						orioledb_count, heap_count, tag, *rest = spec
+						# Transactions on a temporary table take oxids and log
+						# nothing: the first oxid in the node's WAL is above
+						# the ones it used
+						if rest:
+							before = self.xid_meta(node)['nextxid']
+							con = node.connect()
+							con.execute(
+							    "CREATE TEMP TABLE t_silent "
+							    "(id integer PRIMARY KEY) USING orioledb")
+							for i in range(rest[0]):
+								con.begin()
+								con.execute(
+								    f"INSERT INTO t_silent VALUES ({i})")
+								con.commit()
+							con.close()
+							self.assertGreaterEqual(
+							    self.xid_meta(node)['nextxid'] - before,
+							    rest[0])
+						# Some transactions roll back: a rolled back one must
+						# not turn into a committed one below the xid floor
+						if orioledb_count:
+							self.horizon_workload(node,
+							                      orioledb_count,
+							                      tag,
+							                      rollback_every=4)
+						if heap_count:
+							self.horizon_workload(node,
+							                      heap_count,
+							                      tag,
+							                      table='h_test',
+							                      rollback_every=4)
+						node.safe_psql("CHECKPOINT")
+
+					return run
+
+				self.rewind_diverged(
+				    master, replica,
+				    self.create_table_sql('o_test', 1000) +
+				    self.create_table_sql('h_test', 1000, 'heap') +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);",
+				    work(replica_work), work(master_work))
+				self.exercise_rewound(master, replica, ('o_test', 'h_test'))
+
+	def test_pg_rewind_horizons_target_busy_source_idle(self):
+		"""
+        The source has no transactions after the divergence point, it only
+        starts them after the rewind, from oxids the busy target passed.
+        """
+		self.check_horizons((300, 0, 'master'), (0, 0, 'replica'))
+
+	def test_pg_rewind_horizons_target_idle_source_busy(self):
+		"""The target has no OrioleDB transactions to take the xid floor from."""
+		self.check_horizons((0, 0, 'master'), (300, 0, 'replica'))
+
+	def test_pg_rewind_horizons_both_idle(self):
+		self.check_horizons((0, 0, 'master'), (0, 0, 'replica'))
+
+	def test_pg_rewind_horizons_target_heap_only(self):
+		"""The target changes heap only, the source OrioleDB."""
+		self.check_horizons((0, 200, 'master'), (200, 0, 'replica'))
+
+	def test_pg_rewind_horizons_source_heap_only(self):
+		"""The source changes heap only, the target OrioleDB."""
+		self.check_horizons((200, 0, 'master'), (0, 200, 'replica'))
+
+	def test_pg_rewind_horizons_source_busier(self):
+		"""The source passes the oxids the target used by far."""
+		self.check_horizons((20, 0, 'master'), (400, 0, 'replica'))
+
+	def test_pg_rewind_horizons_target_silent_oxids(self):
+		"""
+        The target takes oxids for transactions that log nothing before its
+        first change: the first oxid in its WAL is above the first one the
+        source uses.
+        """
+		self.check_horizons((20, 0, 'master', 100), (100, 0, 'replica'))
+
+	def test_pg_rewind_horizons_target_unflushed_oxid(self):
+		"""
+        The target has a transaction in progress that changed a row and never
+        reached WAL, so the source never sees its oxid.  The source's first
+        oxid after the promotion is the oxid the target used for it; the
+        target aborts it when it is shut down for the rewind, and the first
+        oxid in its WAL is above that one.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				open_con = master.connect()
+				open_con.begin()
+				open_con.execute(
+				    "INSERT INTO o_test VALUES (5000, 'open', 'x')")
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				# Rollbacks on the source: one below the target's floor must
+				# stay rolled back
+				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
+				self.horizon_workload(master, 60, 'master')
+				self.rewind_and_follow(master, replica)
+				try:
+					open_con.close()
+				except Exception:
+					pass
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_horizons_target_crashed_oxid(self):
+		"""
+        The target crashes with a transaction in progress that never reached
+        WAL, and is restarted and shut down cleanly for the rewind.  The
+        oxid the transaction took is in no WAL at all, neither as a change
+        nor as an abort.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				open_con = master.connect()
+				open_con.begin()
+				open_con.execute(
+				    "INSERT INTO o_test VALUES (5000, 'open', 'x')")
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				master.stop(['-m', 'immediate'])
+				master.start()
+				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
+				self.horizon_workload(master, 60, 'master')
+				self.rewind_and_follow(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_undo_after_rewind(self):
+		"""
+        Both nodes run transactions with far more undo than the undo buffers
+        hold, so the undo log is spilled to files, and the target commits
+        one past the divergence point.  The undo locations the rewound node
+        reserves and retains must stay in order, and the node keeps working.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf("orioledb.undo_buffers = 2MB")
+			master.start()
+			with self.getReplica() as replica:
+
+				def diverge():
+					self.big_undo_trx(master, 8, 'master')
+					self.big_undo_trx(replica, 8, 'replica')
+					self.check_undo_order(master)
+					self.check_undo_order(replica)
+					# The undo log outgrew its buffer and was written out
+					for node in (master, replica):
+						used, written = node.execute("""
+                            SELECT lastusedlocation, writtenlocation
+                              FROM orioledb_get_undo_meta()
+                             WHERE undo_type = 'row'
+                        """)[0]
+						self.assertGreater(used, 4 * 1024 * 1024)
+						self.assertGreater(written, 0)
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
+				    "val text, pad text) USING orioledb;"
+				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
+				    "FROM generate_series(1, 3000) id;",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_undo_snapshot_on_rewound_standby(self):
+		"""
+        A snapshot on the rewound standby needs the old versions of the rows
+        the source rewrites later.  The undo for them is written by the
+        rewound node's own recovery, past the undo location it had at the
+        rewind, and the small undo buffer pushes it out to files while the
+        snapshot is still open.  The snapshot must keep seeing its rows.
+        """
+		query = "SELECT count(*), sum(hashtext(t::text)) FROM o_test t"
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf("orioledb.undo_buffers = 2MB")
+			master.start()
+			with self.getReplica() as replica:
+
+				def diverge():
+					self.big_undo_trx(master, 4, 'master')
+					self.big_undo_trx(replica, 4, 'replica')
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
+				    "val text, pad text) USING orioledb;"
+				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
+				    "FROM generate_series(1, 3000) id;",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				self.assert_same_tables(master, replica)
+
+				reader = master.connect()
+				reader.begin('repeatable read')
+				before = reader.execute(query)[0]
+				written = self.undo_written(master)
+
+				# Far more undo than the buffer holds is replayed under the
+				# open snapshot
+				self.big_undo_trx(replica, 8, 'late')
+				self.catchup_orioledb(master)
+				self.assertGreater(self.undo_written(master), written)
+				undo_dir = os.path.join(master.data_dir, 'orioledb_undo')
+				self.assertTrue(
+				    any(
+				        os.path.getsize(os.path.join(undo_dir, name)) > 0
+				        for name in os.listdir(undo_dir)))
+				self.check_undo_order(master)
+
+				self.assertEqual(reader.execute(query)[0], before)
+				reader.commit()
+				reader.close()
+
+				# The snapshot was not just looking at unchanged data
+				self.assertNotEqual(master.execute(query)[0], before)
+				self.assert_same_tables(master, replica)
+				master.safe_psql("CHECKPOINT")
+				self.check_undo_order(master)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_stale_undo_is_reclaimed(self):
+		"""
+        The rewind leaves the target's own undo files and undo locations as
+        they are, and the undo the rewound node writes next goes after them,
+        not over them.  The undo of the target's divergent history is of no
+        use to the rewound node: the files holding it must go away through
+        the usual cleanup once the node has moved on.
+        """
+		undo_file_size = 0x4000000
+
+		def undo_files(node):
+			undo_dir = os.path.join(node.data_dir, 'orioledb_undo')
+			files = {}
+			for name in os.listdir(undo_dir):
+				match = re.fullmatch(r'[0-9A-F]{2}([0-9A-F]{8})row', name)
+				if match:
+					files[name] = int(match.group(1), 16)
+			return files
+
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf("orioledb.undo_buffers = 2MB")
+			master.start()
+			with self.getReplica() as replica:
+				state = {}
+
+				def diverge():
+					# More than a few undo files of the target's own undo
+					for _ in range(7):
+						self.big_undo_trx(master, 8, 'master')
+					self.big_undo_trx(replica, 8, 'replica')
+					master.safe_psql("CHECKPOINT")
+					state['files'] = undo_files(master)
+					state['last_used'] = master.execute("""
+                        SELECT lastusedlocation FROM orioledb_get_undo_meta()
+                         WHERE undo_type = 'row'
+                    """)[0][0]
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
+				    "val text, pad text) USING orioledb;"
+				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
+				    "FROM generate_series(1, 3000) id;",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+
+				# The rewound node moves past the undo it kept
+				for _ in range(9):
+					self.big_undo_trx(replica, 8, 'late')
+					self.catchup_orioledb(master)
+					master.safe_psql("CHECKPOINT")
+				last_used = state['last_used']
+				master.poll_query_until(f"""
+                    SELECT cleanedlocation > {last_used}
+                      FROM orioledb_get_undo_meta()
+                     WHERE undo_type = 'row'
+                """,
+				                        expected=True)
+				cleaned = master.execute("""
+                    SELECT cleanedlocation FROM orioledb_get_undo_meta()
+                     WHERE undo_type = 'row'
+                """)[0][0]
+
+				# The files of the divergent history that are behind the
+				# cleaned location are gone
+				stale = [
+				    name for name, number in state['files'].items()
+				    if (number + 1) * undo_file_size <= cleaned
+				]
+				self.assertTrue(stale, f"{state['files']} cleaned {cleaned}")
+				remaining = undo_files(master)
+				self.assertEqual([name for name in stale if name in remaining],
+				                 [], f"{remaining}")
+				self.check_undo_order(master)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_xids_file_of_target(self):
+		"""
+        The rewind keeps the target's own checkpoint xids file, which names
+        the transactions in progress at the target's last checkpoint, and the
+        rewound node reads it at start.  A transaction still open when the
+        target is shut down for the rewind must not be in it: it would be
+        aborted at the promotion of the rewound node with undo from the
+        target's history.  Its changes reached WAL before the shutdown.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				state = {}
+
+				def diverge():
+					self.horizon_workload(master, 60, 'master')
+					self.horizon_workload(replica, 60, 'replica')
+					# The source changes a row the target's open transaction
+					# changes too
+					replica.safe_psql(
+					    "UPDATE o_test SET val = 'source' WHERE id = 7")
+					state['open'] = master.connect()
+					state['open'].begin()
+					state['open'].execute(
+					    "UPDATE o_test SET val = 'open' WHERE id = 7; "
+					    "INSERT INTO o_test VALUES (6000, 'open', 'x')")
+					state['open'].execute("SELECT orioledb_flush_local_wal()")
+
+					def last_xids_count():
+						data_dir = os.path.join(master.data_dir,
+						                        'orioledb_data')
+						numbers = [
+						    int(name.split('.')[0], 10)
+						    for name in os.listdir(data_dir)
+						    if re.fullmatch(r'[0-9]+\.xid', name)
+						]
+						self.assertTrue(numbers, os.listdir(data_dir))
+						with open(
+						    os.path.join(data_dir, f'{max(numbers)}.xid'),
+						    'rb') as xid_file:
+							return struct.unpack('=I', xid_file.read(4))[0]
+
+					# A checkpoint with the transaction open names it ...
+					master.safe_psql("CHECKPOINT")
+					self.assertGreaterEqual(last_xids_count(), 1)
+					# ... the shutdown one aborts it first
+					master.stop()
+					self.assertEqual(last_xids_count(), 0)
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				try:
+					state['open'].close()
+				except Exception:
+					pass
+				self.assertEqual(
+				    master.execute("SELECT val FROM o_test WHERE id = 7"),
+				    [('source', )])
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_parallel_recovery_workers(self):
+		"""
+        Both nodes run recovery with parallel workers: the promoted source
+        captures the keys in several processes, and the rewound target
+        replays the source's WAL through them.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				# pg_rewind copies the source's configuration to the target
+				replica.append_conf("orioledb.recovery_pool_size = 4\n"
+				                    "orioledb.recovery_idx_pool_size = 1")
+
+				def diverge():
+					self.horizon_workload(master, 150, 'master')
+					self.horizon_workload(replica, 100, 'replica')
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				for node in (master, replica):
+					self.assertEqual(
+					    node.execute("SHOW orioledb.recovery_pool_size"),
+					    [('4', )])
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_horizons_rewind_twice(self):
+		"""
+        The rewound node is promoted and diverges from its old source, which
+        is then rewound onto it: the xid horizons seeded by the first rewind
+        must hold for the second one.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def diverge():
+					self.horizon_workload(master, 150, 'master')
+					self.horizon_workload(replica, 100, 'replica')
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);",
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=diverge)
+				self.exercise_rewound(master, replica)
+
+				# The old source runs past the promoted master, then it is
+				# the one that is rewound
+				self.horizon_workload(replica, 80, 'old_source')
+				self.horizon_workload(master, 60, 'new_primary')
+				self.rewind_and_follow(replica, master)
+				with open(replica.pg_log_file, 'r') as log_file:
+					self.assertIn('orioledb rewind ended', log_file.read())
+				self.assert_same_tables(replica, master)
+				self.horizon_workload(master, 50, 'again')
+				self.catchup_orioledb(replica)
+				self.assert_same_tables(replica, master)
+				self.check_tbl(master)
+
 	def test_pg_rewind_keys_removed_with_wal(self):
 		"""
         The keys of a promotion are WAL: without WAL archiving they go away
@@ -1377,7 +2092,7 @@ class PgRewindTest(BaseTest):
 					replica.safe_psql("INSERT INTO h_test VALUES (1);")
 					replica.safe_psql("SELECT pg_switch_wal();")
 					replica.safe_psql("CHECKPOINT;")
-				with self.assertRaises(psycopg2.Error):
+				with self.assertRaises(Exception):
 					self.divergence_keys(replica)
 
 	def test_pg_rewind_large_divergence(self):
@@ -2326,19 +3041,6 @@ class PgRewindTest(BaseTest):
                             ORDER BY name COLLATE "C"
                     """), replica_indices)
 
-	@contextmanager
-	def expected_postgres_panic(self):
-		"""Prevent an intentional PostgreSQL PANIC from failing CI cleanup."""
-		old_core_limit = resource.getrlimit(resource.RLIMIT_CORE)
-		old_valgrind_logs = set(glob.glob('pid-*.log'))
-		try:
-			resource.setrlimit(resource.RLIMIT_CORE, (0, old_core_limit[1]))
-			yield
-		finally:
-			resource.setrlimit(resource.RLIMIT_CORE, old_core_limit)
-			for path in set(glob.glob('pid-*.log')) - old_valgrind_logs:
-				os.remove(path)
-
 	def check_scans_agree(self, node, queries):
 		# The same answers with and without the secondary indexes: the rows
 		# the rewound rows and the index entries agree.
@@ -2417,279 +3119,25 @@ class PgRewindTest(BaseTest):
 					])
 
 	@staticmethod
-	def horizon_workload(node,
-	                     count,
-	                     tag,
-	                     table='o_test',
-	                     rollback_every=None):
-		# One transaction per iteration, like a real client
-		con = node.connect()
-		for i in range(count):
-			con.begin()
-			con.execute(f"""
-                UPDATE {table} SET val = '{tag}{i}'
-                    WHERE mod(id, 50) = {i % 50};
-                DELETE FROM {table} WHERE id = {1000 + i % 100};
-                INSERT INTO {table} VALUES ({1000 + i % 100}, '{tag}', 'x');
-            """)
-			if rollback_every and i % rollback_every == 0:
-				con.rollback()
-			else:
-				con.commit()
-			if i % 40 == 39:
-				con.execute("CHECKPOINT")
-		con.close()
+	def switchpoint_of(node):
+		# The LSN the node's timeline was branched at, from its history file.
+		# None for a node that was never promoted.
+		tli = node.execute(
+		    "SELECT timeline_id FROM pg_control_checkpoint()")[0][0]
+		if tli == 1:
+			return None
+		history = node.execute(
+		    f"SELECT pg_read_file('pg_wal/{tli:08X}.history')")[0][0]
+		return history.strip().splitlines()[-1].split('\t')[1]
 
-	@staticmethod
-	def xid_meta(node):
-		names = [
-		    'nextxid', 'runxmin', 'globalxmin', 'lastxidwhenupdatedglobalxmin',
-		    'writeinprogressxmin', 'writtenxmin', 'checkpointretainxmin',
-		    'checkpointretainxmax', 'cleanedxmin'
-		]
-		return dict(
-		    zip(
-		        names,
-		        node.execute(f"SELECT {', '.join(names)} "
-		                     "FROM orioledb_get_xid_meta()")[0]))
-
-	def check_horizons_order(self, node):
-		# The xid horizons never pass the next oxid, and the global one
-		# never passes the running one
-		meta = self.xid_meta(node)
-		for name, value in meta.items():
-			self.assertLessEqual(value, meta['nextxid'], f"{name}: {meta}")
-		self.assertLessEqual(meta['globalxmin'], meta['runxmin'], str(meta))
-		self.assertLessEqual(meta['checkpointretainxmin'],
-		                     meta['checkpointretainxmax'], str(meta))
-
-	@staticmethod
-	def big_undo_trx(node, rounds, tag):
-		# About 1.5 MB of rows rewritten again and again in one transaction:
-		# far more undo than a small undo buffer holds
-		con = node.connect()
-		con.begin()
-		for i in range(rounds):
-			con.execute(f"UPDATE o_test SET val = '{tag}{i}', "
-			            f"pad = repeat('{tag[0]}{i % 10}', 250)")
-		con.commit()
-		con.close()
-
-	@staticmethod
-	def undo_written(node):
-		return node.execute("""
-            SELECT writtenlocation FROM orioledb_get_undo_meta()
-             WHERE undo_type = 'row'
-        """)[0][0]
-
-	def check_undo_order(self, node):
-		# The undo locations keep the order documented at UndoMeta
-		rows = node.execute("""
-            SELECT undo_type, cleanedlocation, minprocretainlocation,
-                   minproctransactionretainlocation, minprocreservedlocation,
-                   writtenlocation, writeinprogresslocation, lastusedlocation,
-                   advancereservedlocation, checkpointretainstartlocation,
-                   checkpointretainendlocation
-              FROM orioledb_get_undo_meta()
-        """)
-		self.assertTrue(rows)
-		for (undo_type, cleaned, retain, trx_retain, reserved, written,
-		     write_in_progress, last_used, advance_reserved, chkp_start,
-		     chkp_end) in rows:
-			where = f"{undo_type}: {rows}"
-			chain = [cleaned, retain, trx_retain, reserved]
-			self.assertEqual(chain, sorted(chain), where)
-			chain = [cleaned, written, write_in_progress, reserved]
-			self.assertEqual(chain, sorted(chain), where)
-			chain = [reserved, last_used, advance_reserved]
-			self.assertEqual(chain, sorted(chain), where)
-			self.assertLessEqual(chkp_start, chkp_end, where)
-
-	def check_tbl(self, node):
-		# It takes an exclusive lock: primaries only
-		with node.connect() as con:
-			self.assertTrue(
-			    con.execute("""
-                    SELECT orioledb_tbl_check('o_test'::regclass, true)
-                """)[0][0])
-
-	def assert_same_tables(self, master, replica, tables=('o_test', )):
-		for table in tables:
-			self.assertEqual(self.table_digest(master, table),
-			                 self.table_digest(replica, table))
-
-	def exercise_rewound(self, master, replica, tables=('o_test', )):
+	def test_pg_rewind_both_nodes_promoted_at_same_point(self):
 		"""
-        The rewind leaves the undo metadata of the target as it is and only
-        reseeds its xid horizons.  The rewound master follows the source:
-        check it stays consistent through the source's new transactions (their
-        oxids may be below what the target used), a restartpoint, a crash
-        restart, a promotion with rollbacks and another crash restart.
+        Two standbys of the same primary are promoted at the same point, then
+        one is rewound onto the other.  Both rolled the same transactions
+        back, so each logged a keys record at the same switchpoint and their
+        versions of those rows already agree: the rewind uses the keys of both.
         """
-		with open(master.pg_log_file, 'r') as log_file:
-			self.assertIn('orioledb rewind ended', log_file.read())
-		self.assert_same_tables(master, replica, tables)
-		self.check_tbl(replica)
-		self.check_horizons_order(master)
-		self.check_undo_order(master)
-
-		self.horizon_workload(replica, 100, 'after', rollback_every=7)
-		self.catchup_orioledb(master)
-		master.safe_psql("CHECKPOINT")
-		self.assert_same_tables(master, replica, tables)
-		self.check_horizons_order(master)
-		self.check_undo_order(master)
-		self.assertLessEqual(
-		    self.xid_meta(master)['nextxid'],
-		    self.xid_meta(replica)['nextxid'])
-
-		master.stop(['-m', 'immediate'])
-		master.start()
-		self.horizon_workload(replica, 50, 'crash')
-		self.catchup_orioledb(master)
-		self.assert_same_tables(master, replica, tables)
-		self.check_horizons_order(master)
-		self.check_undo_order(master)
-
-		# The rewound node becomes the primary: its undo log and oxids must
-		# be usable, rollbacks included
-		master.promote()
-		self.horizon_workload(master, 150, 'promoted', rollback_every=5)
-		self.check_tbl(master)
-		self.check_horizons_order(master)
-		self.check_undo_order(master)
-		digest = self.table_digest(master, 'o_test')
-		master.stop(['-m', 'immediate'])
-		master.start()
-		self.assertEqual(self.table_digest(master, 'o_test'), digest)
-		self.check_tbl(master)
-		self.check_horizons_order(master)
-		self.check_undo_order(master)
-		self.check_undo_order(replica)
-
-	def test_pg_rewind_state_after_rewind(self):
-		"""
-        The target runs many transactions and checkpoints past the divergence
-        point, so its undo log holds records of oxids the source reuses.  A
-        transaction in progress at the divergence point commits on the
-        target.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-
-				def diverge():
-					self.horizon_workload(master, 200, 'master')
-					self.horizon_workload(replica, 120, 'replica')
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    self.create_table_sql('o_test', 1000) +
-				    "CREATE INDEX o_test_val_idx ON o_test (val);",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				self.exercise_rewound(master, replica)
-
-	def check_horizons(self, master_work, replica_work):
-		# master_work and replica_work are what each node does after the
-		# divergence point: a number of transactions on an OrioleDB table and
-		# on a heap table
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-
-				def work(spec):
-
-					def run(node):
-						orioledb_count, heap_count, tag, *rest = spec
-						# Transactions on a temporary table take oxids and log
-						# nothing: the first oxid in the node's WAL is above
-						# the ones it used
-						if rest:
-							before = self.xid_meta(node)['nextxid']
-							con = node.connect()
-							con.execute(
-							    "CREATE TEMP TABLE t_silent "
-							    "(id integer PRIMARY KEY) USING orioledb")
-							for i in range(rest[0]):
-								con.begin()
-								con.execute(
-								    f"INSERT INTO t_silent VALUES ({i})")
-								con.commit()
-							con.close()
-							self.assertGreaterEqual(
-							    self.xid_meta(node)['nextxid'] - before,
-							    rest[0])
-						# Some transactions roll back: a rolled back one must
-						# not turn into a committed one below the xid floor
-						if orioledb_count:
-							self.horizon_workload(node,
-							                      orioledb_count,
-							                      tag,
-							                      rollback_every=4)
-						if heap_count:
-							self.horizon_workload(node,
-							                      heap_count,
-							                      tag,
-							                      table='h_test',
-							                      rollback_every=4)
-						node.safe_psql("CHECKPOINT")
-
-					return run
-
-				self.rewind_diverged(
-				    master, replica,
-				    self.create_table_sql('o_test', 1000) +
-				    self.create_table_sql('h_test', 1000, 'heap') +
-				    "CREATE INDEX o_test_val_idx ON o_test (val);",
-				    work(replica_work), work(master_work))
-				self.exercise_rewound(master, replica, ('o_test', 'h_test'))
-
-	def test_pg_rewind_horizons_target_busy_source_idle(self):
-		"""
-        The source has no transactions after the divergence point, it only
-        starts them after the rewind, from oxids the busy target passed.
-        """
-		self.check_horizons((300, 0, 'master'), (0, 0, 'replica'))
-
-	def test_pg_rewind_horizons_target_idle_source_busy(self):
-		"""The target has no OrioleDB transactions to take the xid floor from."""
-		self.check_horizons((0, 0, 'master'), (300, 0, 'replica'))
-
-	def test_pg_rewind_horizons_both_idle(self):
-		self.check_horizons((0, 0, 'master'), (0, 0, 'replica'))
-
-	def test_pg_rewind_horizons_target_heap_only(self):
-		"""The target changes heap only, the source OrioleDB."""
-		self.check_horizons((0, 200, 'master'), (200, 0, 'replica'))
-
-	def test_pg_rewind_horizons_source_heap_only(self):
-		"""The source changes heap only, the target OrioleDB."""
-		self.check_horizons((200, 0, 'master'), (0, 200, 'replica'))
-
-	def test_pg_rewind_horizons_source_busier(self):
-		"""The source passes the oxids the target used by far."""
-		self.check_horizons((20, 0, 'master'), (400, 0, 'replica'))
-
-	def test_pg_rewind_horizons_target_silent_oxids(self):
-		"""
-        The target takes oxids for transactions that log nothing before its
-        first change: the first oxid in its WAL is above the first one the
-        source uses.
-        """
-		self.check_horizons((20, 0, 'master', 100), (100, 0, 'replica'))
-
-	def test_pg_rewind_horizons_target_unflushed_oxid(self):
-		"""
-        The target has a transaction in progress that changed a row and never
-        reached WAL, so the source never sees its oxid.  The source's first
-        oxid after the promotion is the oxid the target used for it; the
-        target aborts it when it is shut down for the rewind, and the first
-        oxid in its WAL is above that one.
-        """
+		master_slot = 'origin'
 		with self.node as master:
 			self.enable_archive(master)
 			master.start()
@@ -2701,368 +3149,74 @@ class PgRewindTest(BaseTest):
 				self.run_sql(master, self.create_table_sql('o_test', 1000))
 				replica.append_conf(primary_slot_name='replica')
 				replica.start()
-				master.safe_psql("CHECKPOINT;")
 				self.catchup_orioledb(replica)
 
-				open_con = master.connect()
-				open_con.begin()
-				open_con.execute(
-				    "INSERT INTO o_test VALUES (5000, 'open', 'x')")
-				replica.promote()
-				replica.safe_psql("CHECKPOINT;")
-
-				# Rollbacks on the source: one below the target's floor must
-				# stay rolled back
-				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
-				self.horizon_workload(master, 60, 'master')
-				self.rewind_and_follow(master, replica)
+				twin = self.spawn_standby_of(master, 'twin')
 				try:
-					open_con.close()
-				except Exception:
-					pass
-				self.exercise_rewound(master, replica)
+					# The archive is what makes the two promotions pick
+					# different timeline ids, and without that pg_rewind sees
+					# one timeline and declines.
+					twin.append_conf(
+					    restore_command=f'cp {self.archive_dir}/%f %p',
+					    recovery_target_timeline='latest')
+					twin.start()
+					con = master.connect()
+					con.begin()
+					con.execute(
+					    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1")
+					con.execute("SELECT orioledb_flush_local_wal()")
+					master.safe_psql("CHECKPOINT;")
+					lsn = master.execute("SELECT pg_current_wal_lsn()")[0][0]
+					for node in (replica, twin):
+						node.poll_query_until(
+						    "SELECT pg_last_wal_replay_lsn() >= "
+						    f"'{lsn}'::pg_lsn",
+						    expected=True)
 
-	def test_pg_rewind_horizons_target_crashed_oxid(self):
-		"""
-        The target crashes with a transaction in progress that never reached
-        WAL, and is restarted and shut down cleanly for the rewind.  The
-        oxid the transaction took is in no WAL at all, neither as a change
-        nor as an abort.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-				master.safe_psql("""
-                    CREATE EXTENSION orioledb;
-                    SELECT pg_create_physical_replication_slot('replica');
-                """)
-				self.run_sql(master, self.create_table_sql('o_test', 1000))
-				replica.append_conf(primary_slot_name='replica')
-				replica.start()
-				master.safe_psql("CHECKPOINT;")
-				self.catchup_orioledb(replica)
+					# The same switchpoint for both, different timeline ids:
+					# the shared archive hands out the next free one.
+					replica.promote()
+					replica.safe_psql("CHECKPOINT;")
+					twin.promote()
+					twin.safe_psql("CHECKPOINT;")
+					con.commit()
+					con.close()
+					self.assertEqual(self.switchpoint_of(twin),
+					                 self.switchpoint_of(replica))
+					keys = [self.divergence_keys(n) for n in (replica, twin)]
+					self.assertTrue(all(keys), keys)
+					self.assertEqual(keys[0], keys[1])
+					self.assertNotEqual(
+					    twin.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"),
+					    replica.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"))
 
-				open_con = master.connect()
-				open_con.begin()
-				open_con.execute(
-				    "INSERT INTO o_test VALUES (5000, 'open', 'x')")
-				replica.promote()
-				replica.safe_psql("CHECKPOINT;")
-
-				master.stop(['-m', 'immediate'])
-				master.start()
-				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
-				self.horizon_workload(master, 60, 'master')
-				self.rewind_and_follow(master, replica)
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_undo_after_rewind(self):
-		"""
-        Both nodes run transactions with far more undo than the undo buffers
-        hold, so the undo log is spilled to files, and the target commits
-        one past the divergence point.  The undo locations the rewound node
-        reserves and retains must stay in order, and the node keeps working.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.append_conf("orioledb.undo_buffers = 2MB")
-			master.start()
-			with self.getReplica() as replica:
-
-				def diverge():
-					self.big_undo_trx(master, 8, 'master')
-					self.big_undo_trx(replica, 8, 'replica')
-					self.check_undo_order(master)
-					self.check_undo_order(replica)
-					# The undo log outgrew its buffer and was written out
-					for node in (master, replica):
-						used, written = node.execute("""
-                            SELECT lastusedlocation, writtenlocation
-                              FROM orioledb_get_undo_meta()
-                             WHERE undo_type = 'row'
-                        """)[0]
-						self.assertGreater(used, 4 * 1024 * 1024)
-						self.assertGreater(written, 0)
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
-				    "val text, pad text) USING orioledb;"
-				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
-				    "FROM generate_series(1, 3000) id;",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_undo_snapshot_on_rewound_standby(self):
-		"""
-        A snapshot on the rewound standby needs the old versions of the rows
-        the source rewrites later.  The undo for them is written by the
-        rewound node's own recovery, past the undo location it had at the
-        rewind, and the small undo buffer pushes it out to files while the
-        snapshot is still open.  The snapshot must keep seeing its rows.
-        """
-		query = "SELECT count(*), sum(hashtext(t::text)) FROM o_test t"
-		with self.node as master:
-			self.enable_archive(master)
-			master.append_conf("orioledb.undo_buffers = 2MB")
-			master.start()
-			with self.getReplica() as replica:
-
-				def diverge():
-					self.big_undo_trx(master, 4, 'master')
-					self.big_undo_trx(replica, 4, 'replica')
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
-				    "val text, pad text) USING orioledb;"
-				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
-				    "FROM generate_series(1, 3000) id;",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				self.assert_same_tables(master, replica)
-
-				reader = master.connect()
-				reader.begin('repeatable read')
-				before = reader.execute(query)[0]
-				written = self.undo_written(master)
-
-				# Far more undo than the buffer holds is replayed under the
-				# open snapshot
-				self.big_undo_trx(replica, 8, 'late')
-				self.catchup_orioledb(master)
-				self.assertGreater(self.undo_written(master), written)
-				undo_dir = os.path.join(master.data_dir, 'orioledb_undo')
-				self.assertTrue(
-				    any(
-				        os.path.getsize(os.path.join(undo_dir, name)) > 0
-				        for name in os.listdir(undo_dir)))
-				self.check_undo_order(master)
-
-				self.assertEqual(reader.execute(query)[0], before)
-				reader.commit()
-				reader.close()
-
-				# The snapshot was not just looking at unchanged data
-				self.assertNotEqual(master.execute(query)[0], before)
-				self.assert_same_tables(master, replica)
-				master.safe_psql("CHECKPOINT")
-				self.check_undo_order(master)
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_stale_undo_is_reclaimed(self):
-		"""
-        The rewind leaves the target's own undo files and undo locations as
-        they are, and the undo the rewound node writes next goes after them,
-        not over them.  The undo of the target's divergent history is of no
-        use to the rewound node: the files holding it must go away through
-        the usual cleanup once the node has moved on.
-        """
-		undo_file_size = 0x4000000
-
-		def undo_files(node):
-			undo_dir = os.path.join(node.data_dir, 'orioledb_undo')
-			files = {}
-			for name in os.listdir(undo_dir):
-				match = re.fullmatch(r'[0-9A-F]{2}([0-9A-F]{8})row', name)
-				if match:
-					files[name] = int(match.group(1), 16)
-			return files
-
-		with self.node as master:
-			self.enable_archive(master)
-			master.append_conf("orioledb.undo_buffers = 2MB")
-			master.start()
-			with self.getReplica() as replica:
-				state = {}
-
-				def diverge():
-					# More than a few undo files of the target's own undo
-					for _ in range(7):
-						self.big_undo_trx(master, 8, 'master')
-					self.big_undo_trx(replica, 8, 'replica')
-					master.safe_psql("CHECKPOINT")
-					state['files'] = undo_files(master)
-					state['last_used'] = master.execute("""
-                        SELECT lastusedlocation FROM orioledb_get_undo_meta()
-                         WHERE undo_type = 'row'
-                    """)[0][0]
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    "CREATE TABLE o_test (id integer NOT NULL PRIMARY KEY, "
-				    "val text, pad text) USING orioledb;"
-				    "INSERT INTO o_test SELECT id, 'orig', repeat('x', 500) "
-				    "FROM generate_series(1, 3000) id;",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-
-				# The rewound node moves past the undo it kept
-				for _ in range(9):
-					self.big_undo_trx(replica, 8, 'late')
-					self.catchup_orioledb(master)
-					master.safe_psql("CHECKPOINT")
-				last_used = state['last_used']
-				master.poll_query_until(f"""
-                    SELECT cleanedlocation > {last_used}
-                      FROM orioledb_get_undo_meta()
-                     WHERE undo_type = 'row'
-                """,
-				                        expected=True)
-				cleaned = master.execute("""
-                    SELECT cleanedlocation FROM orioledb_get_undo_meta()
-                     WHERE undo_type = 'row'
-                """)[0][0]
-
-				# The files of the divergent history that are behind the
-				# cleaned location are gone
-				stale = [
-				    name for name, number in state['files'].items()
-				    if (number + 1) * undo_file_size <= cleaned
-				]
-				self.assertTrue(stale, f"{state['files']} cleaned {cleaned}")
-				remaining = undo_files(master)
-				self.assertEqual([name for name in stale if name in remaining],
-				                 [], f"{remaining}")
-				self.check_undo_order(master)
-				self.assert_same_tables(master, replica)
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_xids_file_of_target(self):
-		"""
-        The rewind keeps the target's own checkpoint xids file, which names
-        the transactions in progress at the target's last checkpoint, and the
-        rewound node reads it at start.  A transaction still open when the
-        target is shut down for the rewind must not be in it: it would be
-        aborted at the promotion of the rewound node with undo from the
-        target's history.  Its changes reached WAL before the shutdown.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-				state = {}
-
-				def diverge():
-					self.horizon_workload(master, 60, 'master')
-					self.horizon_workload(replica, 60, 'replica')
-					# The source changes a row the target's open transaction
-					# changes too
 					replica.safe_psql(
-					    "UPDATE o_test SET val = 'source' WHERE id = 7")
-					state['open'] = master.connect()
-					state['open'].begin()
-					state['open'].execute(
-					    "UPDATE o_test SET val = 'open' WHERE id = 7; "
-					    "INSERT INTO o_test VALUES (6000, 'open', 'x')")
-					state['open'].execute("SELECT orioledb_flush_local_wal()")
+					    "INSERT INTO o_test VALUES (2000, 'replica', 'x')")
+					twin.safe_psql(
+					    "INSERT INTO o_test VALUES (3000, 'twin', 'x')")
 
-					def last_xids_count():
-						data_dir = os.path.join(master.data_dir,
-						                        'orioledb_data')
-						numbers = [
-						    int(name.split('.')[0], 10)
-						    for name in os.listdir(data_dir)
-						    if re.fullmatch(r'[0-9]+\.xid', name)
-						]
-						self.assertTrue(numbers, os.listdir(data_dir))
-						with open(
-						    os.path.join(data_dir, f'{max(numbers)}.xid'),
-						    'rb') as xid_file:
-							return struct.unpack('=I', xid_file.read(4))[0]
+					replica.safe_psql(f"""
+                        SELECT pg_create_physical_replication_slot('{master_slot}');
+                    """)
+					self.pg_rewind_master(twin, replica.port, master_slot)
+					self.start_master_as_standby(
+					    twin, replica, {
+					        "host": replica.host,
+					        "port": replica.port,
+					        "gssencmode": 'disable',
+					        "target_session_attrs": 'any'
+					    }, master_slot)
+					self.catchup_orioledb(twin)
 
-					# A checkpoint with the transaction open names it ...
-					master.safe_psql("CHECKPOINT")
-					self.assertGreaterEqual(last_xids_count(), 1)
-					# ... the shutdown one aborts it first
-					master.stop()
-					self.assertEqual(last_xids_count(), 0)
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    self.create_table_sql('o_test', 1000) +
-				    "CREATE INDEX o_test_val_idx ON o_test (val);",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				try:
-					state['open'].close()
-				except Exception:
-					pass
-				self.assertEqual(
-				    master.execute("SELECT val FROM o_test WHERE id = 7"),
-				    [('source', )])
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_parallel_recovery_workers(self):
-		"""
-        Both nodes run recovery with parallel workers: the promoted source
-        captures the keys in several processes, and the rewound target
-        replays the source's WAL through them.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-				# pg_rewind copies the source's configuration to the target
-				replica.append_conf("orioledb.recovery_pool_size = 4\n"
-				                    "orioledb.recovery_idx_pool_size = 1")
-
-				def diverge():
-					self.horizon_workload(master, 150, 'master')
-					self.horizon_workload(replica, 100, 'replica')
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    self.create_table_sql('o_test', 1000) +
-				    "CREATE INDEX o_test_val_idx ON o_test (val);",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				for node in (master, replica):
-					self.assertEqual(
-					    node.execute("SHOW orioledb.recovery_pool_size"),
-					    [('4', )])
-				self.exercise_rewound(master, replica)
-
-	def test_pg_rewind_horizons_rewind_twice(self):
-		"""
-        The rewound node is promoted and diverges from its old source, which
-        is then rewound onto it: the xid horizons seeded by the first rewind
-        must hold for the second one.
-        """
-		with self.node as master:
-			self.enable_archive(master)
-			master.start()
-			with self.getReplica() as replica:
-
-				def diverge():
-					self.horizon_workload(master, 150, 'master')
-					self.horizon_workload(replica, 100, 'replica')
-
-				self.rewind_in_progress_trx(
-				    master,
-				    replica,
-				    self.create_table_sql('o_test', 1000) +
-				    "CREATE INDEX o_test_val_idx ON o_test (val);",
-				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
-				    before_rewind=diverge)
-				self.exercise_rewound(master, replica)
-
-				# The old source runs past the promoted master, then it is
-				# the one that is rewound
-				self.horizon_workload(replica, 80, 'old_source')
-				self.horizon_workload(master, 60, 'new_primary')
-				self.rewind_and_follow(replica, master)
-				with open(replica.pg_log_file, 'r') as log_file:
-					self.assertIn('orioledb rewind ended', log_file.read())
-				self.assert_same_tables(replica, master)
-				self.horizon_workload(master, 50, 'again')
-				self.catchup_orioledb(replica)
-				self.assert_same_tables(replica, master)
-				self.check_tbl(master)
+					self.assertEqual(self.table_digest(twin, 'o_test'),
+					                 self.table_digest(replica, 'o_test'))
+					query = """
+                        SELECT count(*),
+                               count(*) FILTER (WHERE val = 'orig')
+                            FROM o_test
+                    """
+					self.assertEqual(twin.execute(query), [(1001, 1000)])
+				finally:
+					twin.cleanup()
