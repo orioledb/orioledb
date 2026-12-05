@@ -20,7 +20,7 @@ typedef struct
 {
 	pg_atomic_uint64 csn;
 	pg_atomic_uint64 commitPtr;
-} OXidMapItem;
+}			OXidMapItem;
 
 typedef struct
 {
@@ -57,9 +57,9 @@ typedef struct
 	LWLock		sysXidUndoLocationLock;
 	uint32		sysXidUndoLocationChangeCount;
 
-} XidMeta;
+}			XidMeta;
 
-extern XidMeta *xid_meta;
+extern XidMeta * xid_meta;
 
 typedef struct
 {
@@ -234,6 +234,7 @@ extern void current_oxid_commit(CommitSeqNo csn);
 extern void current_oxid_clear_committing(void);
 extern void current_oxid_abort(void);
 extern CommitSeqNo oxid_get_csn(OXid oxid, bool getRawCsn);
+extern CommitSeqNo oxid_read_circular_buffer_csn(OXid oxid);
 extern XLogRecPtr oxid_get_xlog_ptr(OXid oxid);
 extern void oxid_match_snapshot(OXid oxid, OSnapshot *snapshot,
 								CommitSeqNo *outCsn, XLogRecPtr *outPtr);

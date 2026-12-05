@@ -3732,6 +3732,13 @@ orioledb_snapshot_hook(Snapshot snapshot)
 	snapshot->csnSnapshotData.snapshotcsn = pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo);
 	snapshot->csnSnapshotData.xlogptr = InvalidXLogRecPtr;
 	snapshot->csnSnapshotData.xmin = xmin;
+
+	/* Diagnostic: log snapshot values during hot standby for flake debugging */
+	if (RecoveryInProgress())
+		elog(WARNING, "orioledb_snapshot_hook: hot_standby snapshotcsn="
+			 UINT64_FORMAT " xmin=" UINT64_FORMAT,
+			 snapshot->csnSnapshotData.snapshotcsn,
+			 (uint64) xmin);
 }
 
 static void
