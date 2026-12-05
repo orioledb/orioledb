@@ -76,3 +76,47 @@ class CheckpointCollationTest(BaseTest):
 		                 " WHERE k > md5('1');")[0][0],
 		    node.execute("SELECT count(*) FROM o_coll"
 		                 " WHERE k COLLATE \"unicode\" > md5('1');")[0][0])
+
+	def test_checkpoint_and_recover_generic_comparator_keys(self):
+		"""array_cmp(), record_cmp(), range_cmp() and multirange_cmp() look up
+		the type cache on their first call.  In the checkpointer and the
+		recovery workers that call comes with a page locked, so the comparator
+		loads what they need when it is built.  Checks that the key types they
+		recurse into are loaded right."""
+		node = self.node
+		node.start()
+		node.safe_psql(
+		    'postgres',
+		    "CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		    "CREATE DOMAIN o_cmp_pos AS int CHECK (VALUE > 0);\n"
+		    "CREATE TYPE o_cmp_inner AS (d o_cmp_pos, t text);\n"
+		    "CREATE TYPE o_cmp_key AS (r int4range, a o_cmp_inner[],"
+		    " m int4multirange);\n"
+		    "CREATE TABLE o_cmp (k o_cmp_key PRIMARY KEY, v int NOT NULL)"
+		    " USING orioledb;\n"
+		    # Enough rows for internal pages, so the checkpointer compares.
+		    "INSERT INTO o_cmp SELECT ROW(int4range(g, g + 1),"
+		    " ARRAY[ROW(g, md5(g::text))::o_cmp_inner],"
+		    " int4multirange(int4range(g + 2, g + 3)))::o_cmp_key, g"
+		    " FROM generate_series(1, 2000) g;\n")
+		node.safe_psql('postgres', "CHECKPOINT;")
+
+		# Replayed by the recovery workers after the crash
+		node.safe_psql(
+		    'postgres', "UPDATE o_cmp SET v = v + 1 WHERE v % 2 = 0;\n"
+		    "DELETE FROM o_cmp WHERE v % 10 = 1;\n")
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		with open(node.pg_log_file, errors='replace') as f:
+			log = f.read()
+		self.assertNotIn('TRAP', log)
+		self.assertEqual(
+		    node.execute("SELECT count(*), sum(v) FROM o_cmp;")[0],
+		    node.execute("SELECT count(*), sum(v) FROM (SELECT CASE"
+		                 " WHEN mod(g, 2) = 0 THEN g + 1 ELSE g END v"
+		                 " FROM generate_series(1, 2000) g) s"
+		                 " WHERE mod(v, 10) <> 1;")[0])
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_cmp'::regclass,"
+		                 " true);")[0][0])
