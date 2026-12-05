@@ -9,7 +9,7 @@ import os
 import subprocess
 import time
 
-from .base_test import BaseTest, ThreadQueryExecutor, wait_checkpointer_stopevent
+from .base_test import BaseTest, ThreadQueryExecutor, wait_checkpointer_stopevent, wait_stopevent
 
 
 class AmcheckTest(BaseTest):
@@ -435,3 +435,139 @@ class AmcheckTest(BaseTest):
 
 		con_chkp.close()
 		con_set.close()
+
+	def check_io_setup(self):
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "orioledb.enable_stopevents = true\n"
+		    "orioledb.debug_disable_bgwriter = true\n"
+		    "orioledb.main_buffers = 8MB\n")
+		node.start()
+		node.safe_psql(
+		    "CREATE EXTENSION orioledb;\n"
+		    "CREATE TABLE o_check_io (id int PRIMARY KEY, v text NOT NULL)"
+		    " USING orioledb;\n"
+		    "INSERT INTO o_check_io SELECT g, repeat('x', 400)"
+		    " FROM generate_series(1, 2000) g;\n"
+		    "CHECKPOINT;\n"
+		    "UPDATE o_check_io SET v = v || 'y';\n")
+
+	def check_io_park_eviction(self, ctrl, writer, condition):
+		"""Start evicting the leaves, stop on the first one matching condition
+		with its downlink IN_IO."""
+		writer_pid = writer.pid
+		ctrl.execute("SELECT pg_stopevent_set('after_evict_ionum_set',"
+		             " '$.treeName == \"o_check_io_pkey\" && $.level == 0 &&"
+		             "%s $pid == %d');" % (condition, writer_pid))
+		write = ThreadQueryExecutor(
+		    writer, "SELECT orioledb_evict_pages('o_check_io'::regclass, 0);")
+		write.start()
+		wait_stopevent(self.node, writer_pid)
+		return write
+
+	def check_io_wait(self, ctrl, checker_pid):
+		deadline = time.time() + 30
+		last_wait = None
+		while time.time() < deadline:
+			waiting = ctrl.execute(
+			    "SELECT wait_event_type, wait_event FROM pg_stat_activity"
+			    " WHERE pid = %d;" % checker_pid)
+			if waiting:
+				last_wait = waiting[0]
+			if last_wait == ('LWLock', 'orioledb_btree_io'):
+				return
+			time.sleep(0.05)
+		self.fail("B-tree check did not wait for page I/O; last wait was %s" %
+		          (last_wait, ))
+
+	def check_io_finish(self, ctrl, threads):
+		ctrl.execute("SELECT pg_stopevent_reset('after_evict_ionum_set');")
+		for t in threads:
+			t.join(timeout=30)
+		if any(t.is_alive() for t in threads):
+			# Backends stuck on LWLocks ignore cancellation
+			self.node.stop(['-m', 'immediate'])
+			self.fail("B-tree check deadlocked with page eviction")
+		for t in threads:
+			t.join()
+
+	def test_verify_orioledb_waits_for_page_io_without_parent_lock(self):
+		"""The checker must not hold a page needed to finish its child I/O."""
+		node = self.node
+		self.check_io_setup()
+		ctrl = node.connect()
+		writer = node.connect()
+		checker = node.connect()
+
+		write = self.check_io_park_eviction(ctrl, writer, "")
+		checker_pid = checker.pid
+		check = ThreadQueryExecutor(
+		    checker, "SELECT * FROM verify_orioledb('o_check_io'::regclass);")
+		check.start()
+		self.check_io_wait(ctrl, checker_pid)
+		self.check_io_finish(ctrl, [write, check])
+
+		writer.commit()
+		checker.commit()
+		self.assertTrue(
+		    ctrl.execute(
+		        "SELECT orioledb_tbl_check('o_check_io'::regclass, false);")[0]
+		    [0])
+		ctrl.close()
+		writer.close()
+		checker.close()
+
+	def test_verify_orioledb_finds_item_after_merges_during_io(self):
+		"""Merges remove the downlinks before the one the checker waits on,
+		without a change of the parent's change count."""
+		node = self.node
+		self.check_io_setup()
+		ctrl = node.connect()
+		writer = node.connect()
+		checker = node.connect()
+		merger = node.connect()
+
+		# A leaf right of the ones we are going to empty
+		write = self.check_io_park_eviction(ctrl, writer,
+		                                    "$.hikey.id > 1500 &&")
+
+		# Make the leaves left of it sparse, so eviction merges them.  By the
+		# index: a seq scan would wait for the leaf being evicted.
+		ctrl.execute("SET enable_seqscan = off;")
+		ctrl.execute("DELETE FROM o_check_io WHERE id <= 1200;")
+		ctrl.commit()
+
+		checker_pid = checker.pid
+		check = ThreadQueryExecutor(
+		    checker, "SELECT * FROM verify_orioledb('o_check_io'::regclass);")
+		check.start()
+		self.check_io_wait(ctrl, checker_pid)
+
+		merger.execute("SET orioledb.trace_stopevents = true;")
+		with open(node.pg_log_file, errors='replace') as f:
+			log_start = len(f.read())
+		merge = ThreadQueryExecutor(
+		    merger, "SELECT orioledb_evict_pages('o_check_io'::regclass, 0);")
+		merge.start()
+		merge.join(timeout=30)
+		if merge.is_alive():
+			self.check_io_finish(ctrl, [merge, write, check])
+		with open(node.pg_log_file, errors='replace') as f:
+			merges = f.read()[log_start:].count(
+			    'stop event "merge_after_target_unlock"')
+		self.assertGreater(merges, 0, "no leaves were merged during the wait")
+
+		self.check_io_finish(ctrl, [write, check])
+		self.assertEqual(check.join(), [])
+
+		writer.commit()
+		checker.commit()
+		self.assertTrue(
+		    ctrl.execute(
+		        "SELECT orioledb_tbl_check('o_check_io'::regclass, false);")[0]
+		    [0])
+		ctrl.close()
+		writer.close()
+		checker.close()
+		merger.commit()
+		merger.close()
