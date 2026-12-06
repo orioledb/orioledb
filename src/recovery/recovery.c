@@ -965,6 +965,7 @@ static pg_atomic_uint64 *recovery_main_retain_ptr;
 pg_atomic_uint64 *recovery_finished_list_ptr;
 bool	   *recovery_single_process;
 bool	   *recovery_safe_process;
+pg_atomic_uint64 *recovery_held_ptr;
 bool	   *was_in_recovery;
 pg_atomic_uint32 *after_recovery_cleaned;
 
@@ -1022,6 +1023,7 @@ recovery_shmem_needs(void)
 								   recovery_pool_size_guc + recovery_idx_pool_size_guc));
 	size = add_size(size, CACHELINEALIGN(sizeof(bool)));
 	size = add_size(size, CACHELINEALIGN(sizeof(bool)));
+	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint32)));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint32)));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint32)));
@@ -1058,6 +1060,9 @@ recovery_shmem_init(Pointer ptr, bool found)
 
 	recovery_safe_process = (bool *) ptr;
 	ptr += CACHELINEALIGN(sizeof(bool));
+
+	recovery_held_ptr = (pg_atomic_uint64 *) ptr;
+	ptr += CACHELINEALIGN(sizeof(pg_atomic_uint64));
 
 	worker_finish_count = (pg_atomic_uint32 *) ptr;
 	ptr += CACHELINEALIGN(sizeof(pg_atomic_uint32));
@@ -1124,6 +1129,7 @@ recovery_shmem_init(Pointer ptr, bool found)
 
 		*was_in_recovery = false;
 		*recovery_safe_process = false;
+		pg_atomic_init_u64(recovery_held_ptr, InvalidXLogRecPtr);
 		pg_atomic_init_u32(after_recovery_cleaned, 0);
 
 		pg_atomic_init_u64(recovery_index_next_pos, 0);
@@ -1415,6 +1421,7 @@ o_recovery_start_hook(void)
 	bool		recovery_single;
 
 	before_shmem_exit(recovery_on_proc_exit, (Datum) -1);
+	pg_atomic_write_u64(recovery_held_ptr, InvalidXLogRecPtr);
 	*recovery_safe_process = safe_recovery_guc;
 	recovery_single = *recovery_single_process = IsFatalError() || safe_recovery_guc;
 	if (*recovery_safe_process)
@@ -1730,7 +1737,7 @@ o_recovery_finish_hook(bool cleanup)
 	recovery_single = *recovery_single_process;
 
 	if (*recovery_safe_process)
-		safe_recovery_finish();
+		safe_recovery_finish(cleanup);
 
 	if (!recovery_single)
 	{
@@ -4008,6 +4015,43 @@ recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown)
 	pfree(filename);
 }
 
+/*
+ * The startup process of a single-process recovery exits before recovery has
+ * finished: a standby or a recovery is being shut down.
+ *
+ * The startup process's committed transactions are now handed to the
+ * checkpointer via save_state_to_file(), but safe recovery's buffered
+ * containers are not.  If any transaction is still in progress, the
+ * shutdown restartpoint must not happen: hold its start at the very
+ * beginning of WAL, so that o_perform_checkpoint() refuses it and the
+ * next start replays from the previous restartpoint.
+ */
+static void
+recovery_single_process_exit(void)
+{
+	bool		in_progress = false;
+
+	if (recovery_xid_state_hash != NULL)
+	{
+		HASH_SEQ_STATUS hash_seq;
+		RecoveryXidState *state;
+
+		hash_seq_init(&hash_seq, recovery_xid_state_hash);
+		while ((state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)
+		{
+			if (COMMITSEQNO_IS_INPROGRESS(state->csn))
+			{
+				in_progress = true;
+				hash_seq_term(&hash_seq);
+				break;
+			}
+		}
+	}
+
+	if (in_progress)
+		pg_atomic_write_u64(recovery_held_ptr, RECOVERY_HELD_PTR_ALL);
+}
+
 void
 recovery_on_proc_exit(int code, Datum arg)
 {
@@ -4030,6 +4074,8 @@ recovery_on_proc_exit(int code, Datum arg)
 			pg_write_barrier();
 			pg_atomic_test_set_flag(&recovery_undo_loc_flush->mainHasTempFile);
 		}
+		if (*recovery_single_process && RecoveryInProgress())
+			recovery_single_process_exit();
 		return;
 	}
 
@@ -5102,6 +5148,12 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 
 	elog(DEBUG4, "[%s] GET RTYPE %d `%s`", __func__, rec->type, wal_type_name(rec->type));
 
+	if (ctx->fate_only &&
+		rec->type != WAL_REC_XID &&
+		rec->type != WAL_REC_ROLLBACK &&
+		rec->type != WAL_REC_JOINT_COMMIT)
+		return WALPARSE_OK;
+
 	/*
 	 * Stall hook for the
 	 * test_checkpoint_abort_snapshot_resurrects_aborted_oxid). Blocking the
@@ -5736,6 +5788,7 @@ replay_container(Pointer startPtr, Pointer endPtr,
 {
 	ReplayWalDescCtx dctx = {
 		.single = single,
+		.fate_only = false,
 		.xlogRecPtr = xlogRecPtr,
 		.xlogRecEndPtr = xlogRecEndPtr,
 		.sys_tree_num = -1,
@@ -5761,6 +5814,96 @@ replay_container(Pointer startPtr, Pointer endPtr,
 
 	update_recovery_undo_loc_flush(single, -1);
 	return true;
+}
+
+/*
+ * Replays only what tells the rest of recovery that the transaction exists
+ * and how it ended: its WAL_REC_XID, and its WAL_REC_ROLLBACK or
+ * WAL_REC_JOINT_COMMIT.  Safe recovery uses it for the transactions whose
+ * changes it rejects.  The oxid is still accounted for (next oxid, rollback
+ * of what a checkpoint captured, the rollback record recovery_finish() emits
+ * for in-flight oxids), but none of its changes is applied.
+ */
+bool
+replay_container_fate_only(Pointer startPtr, Pointer endPtr,
+						   XLogRecPtr xlogRecPtr, XLogRecPtr xlogRecEndPtr)
+{
+	ReplayWalDescCtx dctx = {
+		.single = true,
+		.fate_only = true,
+		.xlogRecPtr = xlogRecPtr,
+		.xlogRecEndPtr = xlogRecEndPtr,
+		.sys_tree_num = -1,
+		.descr = NULL,
+		.indexDescr = NULL
+	};
+
+	WalReaderState r = {
+		.start = startPtr,
+		.end = endPtr,
+		.ptr = startPtr,
+		.container = {0},
+		.ctx = &dctx,
+		.check_version = replay_check_version,
+		.on_container = replay_on_container,
+		.on_record = replay_on_record
+	};
+
+	if (wal_parse_container(&r, true) != WALPARSE_OK)
+		return false;
+
+	update_recovery_undo_loc_flush(true, -1);
+	return true;
+}
+
+/*
+ * Is the oxid a transaction the checkpoint recovery started from caught in
+ * progress?  Its earlier changes are in the checkpointed trees already.
+ */
+bool
+recovery_oxid_is_checkpoint_xid(OXid oxid)
+{
+	RecoveryXidState *state;
+
+	if (recovery_xid_state_hash == NULL)
+		return false;
+
+	state = (RecoveryXidState *) hash_search(recovery_xid_state_hash, &oxid,
+											 HASH_FIND, NULL);
+	return state != NULL && state->checkpoint_xid;
+}
+
+/*
+ * Make the heap transaction xid settle the oxid, as WAL_REC_JOINT_COMMIT
+ * does.  For an oxid whose WAL has no finish record of its own.
+ */
+void
+recovery_settle_with_heap_xid(OXid oxid, TransactionId xid)
+{
+	recovery_switch_to_oxid(oxid, -1);
+	cur_recovery_xid_state->xid = xid;
+	if (!cur_recovery_xid_state->in_joint_commit_list)
+	{
+		dlist_push_tail(&joint_commit_list,
+						&cur_recovery_xid_state->joint_commit_list_node);
+		cur_recovery_xid_state->in_joint_commit_list = true;
+	}
+}
+
+/*
+ * The oldest WAL location an OrioleDB restartpoint must still replay from,
+ * or InvalidXLogRecPtr when there is none beyond the replay position.
+ */
+XLogRecPtr
+recovery_restart_held_ptr(void)
+{
+	return pg_atomic_read_u64(recovery_held_ptr);
+}
+
+bool
+recovery_is_safe_mode(void)
+{
+	return *recovery_safe_process;
 }
 
 /*

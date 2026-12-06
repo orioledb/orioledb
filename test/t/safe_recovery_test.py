@@ -373,6 +373,223 @@ class SafeRecoveryTest(BaseTest):
 		self.assertIn("safe recovery: rejecting transaction oxid=", log)
 		node.stop()
 
+	def _start_safe_replica(self):
+		replica = self.getReplica()
+		replica.append_conf('postgresql.conf', "orioledb.safe_recovery = on\n")
+		replica.start()
+		return replica
+
+	def _restart_replica_after_crash(self, replica):
+		replica.stop(['-m', 'immediate'])
+		replica.start()
+		self.catchup_orioledb(replica)
+
+	# The replica takes a restartpoint while a transaction it only buffered
+	# is still open, then the transaction commits and the replica crashes.
+	# Recovery from that restartpoint must still see the containers written
+	# before it, so the restartpoint may not start OrioleDB replay past them.
+	def test_restartpoint_keeps_buffered_transaction(self):
+		node = self.node
+		node.start()
+		self._create_table()
+		replica = self._start_safe_replica()
+
+		# The restartpoint's redo point comes before the transaction.
+		node.safe_psql('postgres', "CHECKPOINT;")
+
+		con = node.connect()
+		con.begin()
+		con.execute(
+		    "INSERT INTO o_test "
+		    "SELECT g, repeat('x', 200) FROM generate_series(1, 500) g;")
+		node.safe_psql('postgres', "SELECT pg_switch_wal();")
+		self.catchup_orioledb(replica)
+
+		replica.safe_psql('postgres', "CHECKPOINT;")
+		self.assertIn("restartpoint complete", _read_log(replica))
+
+		con.execute(
+		    "INSERT INTO o_test "
+		    "SELECT g, repeat('x', 200) FROM generate_series(501, 1000) g;")
+		con.commit()
+		con.close()
+		self.catchup_orioledb(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test;")[0][0], 1000)
+
+		self._restart_replica_after_crash(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test;")[0][0], 1000)
+		replica.stop()
+		node.stop()
+
+	# Here the transaction starts before the checkpoint the restartpoint
+	# would use, so the restartpoint cannot keep the buffered containers and
+	# must not happen until the transaction is finished.
+	def test_restartpoint_postponed_by_older_transaction(self):
+		node = self.node
+		node.start()
+		self._create_table()
+		replica = self._start_safe_replica()
+
+		con = node.connect()
+		con.begin()
+		con.execute(
+		    "INSERT INTO o_test "
+		    "SELECT g, repeat('x', 200) FROM generate_series(1, 500) g;")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		self.catchup_orioledb(replica)
+
+		with self.assertRaises(Exception) as e:
+			replica.safe_psql('postgres', "CHECKPOINT;")
+		self.assertIn("checkpoint request failed", str(e.exception))
+		self.assertIn("restartpoint postponed", _read_log(replica))
+
+		# The shutdown restartpoint gives up too, and the replica starts from
+		# the previous restartpoint.
+		replica.stop()
+		self.assertIn("FATAL:  OrioleDB restartpoint postponed",
+		              _read_log(replica))
+		replica.start()
+
+		con.execute(
+		    "INSERT INTO o_test "
+		    "SELECT g, repeat('x', 200) FROM generate_series(501, 1000) g;")
+		con.commit()
+		con.close()
+		self.catchup_orioledb(replica)
+
+		self._restart_replica_after_crash(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test;")[0][0], 1000)
+
+		# Once the transaction is finished, restartpoints work again.
+		node.safe_psql('postgres', "CHECKPOINT;")
+		self.catchup_orioledb(replica)
+		replica.safe_psql('postgres', "CHECKPOINT;")
+		self._restart_replica_after_crash(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test;")[0][0], 1000)
+		replica.stop()
+		node.stop()
+
+	# A rejected transaction's oxid must still count as used: the next oxid
+	# after recovery is past it.
+	def test_rejected_oxid_not_reused(self):
+		node = self.node
+		node.append_conf('postgresql.conf', "orioledb.safe_recovery = on\n")
+		node.start()
+		self._create_table()
+		node.safe_psql('postgres', "CREATE TABLE h_flusher (id int);")
+		node.safe_psql('postgres', "CHECKPOINT;")
+
+		con = node.connect()
+		con.begin()
+		con.execute(
+		    "INSERT INTO o_test "
+		    "SELECT g, repeat('x', 200) FROM generate_series(1, 500) g;")
+		rejected_oxid = con.execute(
+		    "SELECT orioledb_get_current_oxid();")[0][0]
+		# A heap commit flushes WAL without taking an oxid of its own, so
+		# the rejected oxid stays the newest one in WAL.
+		node.safe_psql('postgres', "INSERT INTO h_flusher VALUES (1);")
+
+		self.crash_with_os_buffer_loss()
+		node.start()
+
+		self.assertEqual(node.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+		con = node.connect()
+		con.begin()
+		con.execute("INSERT INTO o_test VALUES (1, 'after');")
+		next_oxid = con.execute("SELECT orioledb_get_current_oxid();")[0][0]
+		con.commit()
+		con.close()
+		self.assertGreater(next_oxid, rejected_oxid)
+		node.stop()
+
+	# A transaction the checkpoint caught in progress has its earlier changes
+	# in the trees already, so safe recovery replays it as it comes: when it
+	# commits all its rows are there, when it never does they are rolled back.
+	def test_checkpoint_xid(self):
+		node = self.node
+		node.append_conf('postgresql.conf', "orioledb.safe_recovery = on\n")
+		node.start()
+		self._create_table('o_test_a')
+		self._create_table('o_test_b')
+
+		con_a = node.connect()
+		con_b = node.connect()
+		con_a.begin()
+		con_b.begin()
+		con_a.execute(
+		    "INSERT INTO o_test_a "
+		    "SELECT g, repeat('a', 200) FROM generate_series(1, 300) g;")
+		con_b.execute(
+		    "INSERT INTO o_test_b "
+		    "SELECT g, repeat('b', 200) FROM generate_series(1, 300) g;")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		con_a.execute(
+		    "INSERT INTO o_test_a "
+		    "SELECT g, repeat('a', 200) FROM generate_series(301, 600) g;")
+		con_b.execute(
+		    "INSERT INTO o_test_b "
+		    "SELECT g, repeat('b', 200) FROM generate_series(301, 600) g;")
+		con_a.commit()
+
+		self.crash_with_os_buffer_loss()
+		node.start()
+
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test_a;")[0][0], 600)
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test_b;")[0][0], 0)
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_test_a'::regclass);")[0]
+		    [0])
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_test_b'::regclass);")[0]
+		    [0])
+		node.stop()
+
+	# A transaction that also writes a heap table commits with
+	# WAL_REC_JOINT_COMMIT, and the heap commit record settles it.
+	def test_joint_commit(self):
+		node = self.node
+		node.append_conf('postgresql.conf', "orioledb.safe_recovery = on\n")
+		node.start()
+		self._create_table('o_test_a')
+		self._create_table('o_test_b')
+		node.safe_psql(
+		    'postgres', "CREATE TABLE h_test_a (id int) USING heap;\n"
+		    "CREATE TABLE h_test_b (id int) USING heap;")
+		node.safe_psql('postgres', "CHECKPOINT;")
+
+		con_a = node.connect()
+		con_b = node.connect()
+		con_a.begin()
+		con_b.begin()
+		for con, t in ((con_a, 'a'), (con_b, 'b')):
+			con.execute(f"INSERT INTO h_test_{t} VALUES (1);")
+			con.execute(
+			    f"INSERT INTO o_test_{t} "
+			    f"SELECT g, repeat('{t}', 200) FROM generate_series(1, 500) g;"
+			)
+		con_a.commit()
+		node.safe_psql('postgres', "INSERT INTO h_test_a VALUES (2);")
+
+		self.crash_with_os_buffer_loss()
+		node.start()
+
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test_a;")[0][0], 500)
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test_b;")[0][0], 0)
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM h_test_a;")[0][0], 2)
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM h_test_b;")[0][0], 0)
+		node.stop()
+
 	# Sanity: with orioledb.safe_recovery=on but no crash, normal traffic
 	# continues to work (every COMMIT flushes its buffer, nothing
 	# accumulates).

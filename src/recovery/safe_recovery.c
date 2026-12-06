@@ -17,6 +17,20 @@
  *   - on ROLLBACK or end-of-WAL with no commit, discard and LOG the
  *     rejected operations.
  *
+ * A rejected transaction still has its WAL_REC_XID and finish records
+ * replayed (replay_container_fate_only()), so the rest of recovery accounts
+ * for its oxid as if it had changed nothing.
+ *
+ * Two kinds of transaction are not buffered.  One that the checkpoint caught
+ * in progress already has its earlier changes in the trees, and the undo to
+ * roll them back, so its containers are replayed as they come.  A container
+ * without a WAL_REC_XID belongs to no transaction and is replayed at once too.
+ *
+ * Buffered changes are in no checkpointed tree, so a restartpoint must not
+ * start OrioleDB replay after the oldest of them.  The startup process
+ * publishes its location in recovery_held_ptr; see get_checkpoint_xlog_ptr()
+ * and o_perform_checkpoint().
+ *
  * One WAL container belongs to one OXID by construction (wal.c emits
  * WAL_REC_XID at most once per container; reset_local_wal_buffer() clears
  * the per-backend state on every flush_local_wal()).  Therefore the
@@ -83,8 +97,8 @@ typedef enum
 /*
  * Per-OXID buffer entry.
  *
- * Each entry owns a MemoryContext whose reset frees the entire slice
- * chain in one shot.
+ * The containers are either all in memory, in a list allocated in mcxt, or
+ * all in the spill file.
  */
 typedef struct SafeXactBuf
 {
@@ -98,6 +112,9 @@ typedef struct SafeXactBuf
 	XLogRecPtr	first_lsn;
 	XLogRecPtr	last_lsn;
 
+	/* The heap xid WAL_REC_XID names, if any */
+	TransactionId heap_xid;
+
 	/*
 	 * Set when WAL_REC_JOINT_COMMIT is buffered.  We wait until heap recovery
 	 * fires o_xact_redo_hook for joint_heap_xid before applying.
@@ -105,12 +122,10 @@ typedef struct SafeXactBuf
 	bool		joint_commit_pending;
 	TransactionId joint_heap_xid;
 
-	dlist_node	pending_node;	/* in safe_pending_joint_list */
-	bool		in_pending_list;
-
 	/* Spill state.  When spilled == true, containers list is empty. */
 	bool		spilled;
-	char	   *spill_path;		/* palloc'd in buf->mcxt */
+	File		spill_file;
+	char	   *spill_path;		/* palloc'd in safe_recovery_mcxt */
 	off_t		spill_offset;
 } SafeXactBuf;
 
@@ -124,18 +139,18 @@ typedef struct
 
 static HTAB *safe_xact_hash = NULL;
 static MemoryContext safe_recovery_mcxt = NULL;
-static Size safe_recovery_total_bytes = 0;
 
-/*
- * Buffers waiting for heap recovery to confirm their joint commit.
- * Walked in safe_recovery_xact_redo().
- */
-static dlist_head safe_pending_joint_list;
+/* Bytes of the buffers kept in memory */
+static Size safe_recovery_mem_bytes = 0;
+
+/* The oldest first_lsn of the buffers, as published in recovery_held_ptr */
+static XLogRecPtr safe_held_lsn = InvalidXLogRecPtr;
 
 typedef struct
 {
 	OXid		oxid;
 	TransactionId heap_xid;
+	TransactionId joint_heap_xid;
 	SafeFate	fate;
 	int			record_count;
 } SafeScanCtx;
@@ -177,6 +192,7 @@ safe_scan_on_record(WalReaderState *r, WalRecord *rec)
 	{
 		case WAL_REC_XID:
 			ctx->oxid = rec->oxid;
+			ctx->heap_xid = rec->heapXid;
 			break;
 
 		case WAL_REC_COMMIT:
@@ -189,7 +205,7 @@ safe_scan_on_record(WalReaderState *r, WalRecord *rec)
 
 		case WAL_REC_JOINT_COMMIT:
 			ctx->fate = SAFE_FATE_JOINT_COMMIT;
-			ctx->heap_xid = rec->u.joint_commit.xid;
+			ctx->joint_heap_xid = rec->u.joint_commit.xid;
 			break;
 
 		default:
@@ -241,12 +257,55 @@ safe_log_on_record(WalReaderState *r, WalRecord *rec)
 	return WALPARSE_OK;
 }
 
+/* ---- the location restartpoints must replay from ---- */
+
+static void
+safe_held_publish(void)
+{
+	pg_write_barrier();
+	pg_atomic_write_u64(recovery_held_ptr, safe_held_lsn);
+}
+
+/* A new buffer can't be older than the ones already there. */
+static void
+safe_held_add(SafeXactBuf *buf)
+{
+	if (XLogRecPtrIsValid(safe_held_lsn))
+		return;
+	safe_held_lsn = buf->first_lsn;
+	safe_held_publish();
+}
+
+/*
+ * Called once the buffer's changes are applied or rejected, so a
+ * restartpoint that sees the location move past the buffer finds them done.
+ */
+static void
+safe_held_remove(SafeXactBuf *buf)
+{
+	HASH_SEQ_STATUS seq;
+	SafeXactBuf *cur;
+
+	if (buf->first_lsn != safe_held_lsn)
+		return;
+
+	safe_held_lsn = InvalidXLogRecPtr;
+	hash_seq_init(&seq, safe_xact_hash);
+	while ((cur = (SafeXactBuf *) hash_seq_search(&seq)) != NULL)
+	{
+		if (cur == buf)
+			continue;
+		if (!XLogRecPtrIsValid(safe_held_lsn) || cur->first_lsn < safe_held_lsn)
+			safe_held_lsn = cur->first_lsn;
+	}
+	safe_held_publish();
+}
+
 /* ---- spill to disk ---- */
 
 static void
-safe_spill_write_container(File f, off_t *offset, Pointer payload, Size len,
-						   XLogRecPtr xlogRecPtr, XLogRecPtr xlogRecEndPtr,
-						   const char *path)
+safe_spill_write_container(SafeXactBuf *buf, Pointer payload, Size len,
+						   XLogRecPtr xlogRecPtr, XLogRecPtr xlogRecEndPtr)
 {
 	SpillHeader header;
 
@@ -254,36 +313,92 @@ safe_spill_write_container(File f, off_t *offset, Pointer payload, Size len,
 	header.xlogRecEndPtr = xlogRecEndPtr;
 	header.len = len;
 
-	if (OFileWrite(f, (char *) &header, sizeof(header), *offset,
-				   WAIT_EVENT_DATA_FILE_WRITE) != sizeof(header))
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("safe recovery: could not write header to \"%s\": %m",
-						path)));
-	*offset += sizeof(header);
-
-	if (OFileWrite(f, (char *) payload, len, *offset,
+	if (OFileWrite(buf->spill_file, (char *) &header, sizeof(header),
+				   buf->spill_offset, WAIT_EVENT_DATA_FILE_WRITE) != sizeof(header) ||
+		OFileWrite(buf->spill_file, (char *) payload, len,
+				   buf->spill_offset + sizeof(header),
 				   WAIT_EVENT_DATA_FILE_WRITE) != (int) len)
-		ereport(FATAL,
+		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("safe recovery: could not write payload to \"%s\": %m",
-						path)));
-	*offset += len;
+				 errmsg("safe recovery: could not write to \"%s\": %m",
+						buf->spill_path)));
+	buf->spill_offset += sizeof(header) + len;
 }
 
-static File
-safe_spill_open(SafeXactBuf *buf, int mode)
+/*
+ * Move the buffer's containers to its spill file.  The file only lives as
+ * long as this recovery, so it is never synced.
+ */
+static void
+safe_buf_spill(SafeXactBuf *buf)
 {
-	File		f;
+	dlist_iter	iter;
+	Size		mem_bytes = 0;
 
-	Assert(buf->spill_path != NULL);
-	f = PathNameOpenFile(buf->spill_path, mode | PG_BINARY);
-	if (f < 0)
-		ereport(FATAL,
+	Assert(!buf->spilled);
+
+	buf->spill_path = MemoryContextAlloc(safe_recovery_mcxt, MAXPGPATH);
+	snprintf(buf->spill_path, MAXPGPATH, SAFE_RECOVERY_FILE_FMT, buf->oxid);
+	buf->spill_file = PathNameOpenFile(buf->spill_path,
+									   O_RDWR | O_CREAT | O_TRUNC | PG_BINARY);
+	if (buf->spill_file < 0)
+		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("safe recovery: could not open \"%s\": %m",
 						buf->spill_path)));
-	return f;
+	buf->spill_offset = 0;
+
+	dlist_foreach(iter, &buf->containers)
+	{
+		BufferedContainer *c = dlist_container(BufferedContainer, node, iter.cur);
+
+		safe_spill_write_container(buf, BUFFERED_CONTAINER_PAYLOAD(c), c->len,
+								   c->xlogRecPtr, c->xlogRecEndPtr);
+		mem_bytes += c->len;
+	}
+
+	MemoryContextReset(buf->mcxt);
+	dlist_init(&buf->containers);
+	safe_recovery_mem_bytes -= mem_bytes;
+	buf->spilled = true;
+
+	elog(DEBUG1,
+		 "safe recovery: spilled oxid=" UINT64_FORMAT " (%d containers, "
+		 UINT64_FORMAT " bytes) to %s",
+		 buf->oxid, buf->container_count,
+		 (uint64) buf->total_bytes, buf->spill_path);
+}
+
+/*
+ * Make room in memory for a container of len bytes about to be added to buf,
+ * spilling the largest in-memory buffers first.
+ */
+static void
+safe_make_room(SafeXactBuf *buf, Size len)
+{
+	Size		limit = (Size) safe_recovery_buf_size_guc * (Size) 1024;
+
+	while (!buf->spilled && safe_recovery_mem_bytes + len > limit)
+	{
+		HASH_SEQ_STATUS seq;
+		SafeXactBuf *cur;
+		SafeXactBuf *victim = NULL;
+
+		hash_seq_init(&seq, safe_xact_hash);
+		while ((cur = (SafeXactBuf *) hash_seq_search(&seq)) != NULL)
+		{
+			if (cur->spilled || dlist_is_empty(&cur->containers))
+				continue;
+			if (victim == NULL || cur->total_bytes > victim->total_bytes)
+				victim = cur;
+		}
+
+		/* Nothing else to spill: the container alone exceeds the limit */
+		if (victim == NULL)
+			victim = buf;
+
+		safe_buf_spill(victim);
+	}
 }
 
 /* Iterate every container in a buffer (in-memory or spilled), calling cb for each. */
@@ -304,27 +419,25 @@ safe_buf_foreach_container(SafeXactBuf *buf, ContainerCallback cb, void *arg)
 	}
 	else
 	{
-		File		f;
 		off_t		offset = 0;
 
-		f = safe_spill_open(buf, O_RDONLY);
 		while (offset < buf->spill_offset)
 		{
 			SpillHeader header;
 			Pointer		payload;
 
-			if (OFileRead(f, (char *) &header, sizeof(header), offset,
-						  WAIT_EVENT_DATA_FILE_READ) != sizeof(header))
-				ereport(FATAL,
+			if (OFileRead(buf->spill_file, (char *) &header, sizeof(header),
+						  offset, WAIT_EVENT_DATA_FILE_READ) != sizeof(header))
+				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("safe recovery: could not read header from \"%s\": %m",
 								buf->spill_path)));
 			offset += sizeof(header);
 
 			payload = palloc(header.len);
-			if (OFileRead(f, (char *) payload, header.len, offset,
-						  WAIT_EVENT_DATA_FILE_READ) != (int) header.len)
-				ereport(FATAL,
+			if (OFileRead(buf->spill_file, (char *) payload, header.len,
+						  offset, WAIT_EVENT_DATA_FILE_READ) != (int) header.len)
+				ereport(ERROR,
 						(errcode_for_file_access(),
 						 errmsg("safe recovery: could not read payload from \"%s\": %m",
 								buf->spill_path)));
@@ -333,7 +446,6 @@ safe_buf_foreach_container(SafeXactBuf *buf, ContainerCallback cb, void *arg)
 			cb(arg, payload, header.len, header.xlogRecPtr, header.xlogRecEndPtr);
 			pfree(payload);
 		}
-		FileClose(f);
 	}
 }
 
@@ -341,24 +453,21 @@ safe_buf_foreach_container(SafeXactBuf *buf, ContainerCallback cb, void *arg)
 static void
 safe_buf_free(SafeXactBuf *buf)
 {
-	if (buf->in_pending_list)
-	{
-		dlist_delete(&buf->pending_node);
-		buf->in_pending_list = false;
-	}
+	safe_held_remove(buf);
 
-	/* Unlink spill file if any. */
-	if (buf->spill_path != NULL)
+	if (buf->spilled)
 	{
+		FileClose(buf->spill_file);
 		if (unlink(buf->spill_path) != 0 && errno != ENOENT)
 			ereport(WARNING,
 					(errcode_for_file_access(),
 					 errmsg("safe recovery: could not unlink \"%s\": %m",
 							buf->spill_path)));
+		pfree(buf->spill_path);
 	}
+	else
+		safe_recovery_mem_bytes -= buf->total_bytes;
 
-	if (!buf->spilled)
-		safe_recovery_total_bytes -= buf->total_bytes;
 	MemoryContextDelete(buf->mcxt);
 	hash_search(safe_xact_hash, &buf->oxid, HASH_REMOVE, NULL);
 }
@@ -418,10 +527,26 @@ safe_log_rejected_container(void *arg, Pointer payload, Size len,
 	(void) wal_parse_container(&r, false);
 }
 
+/* Replay the oxid and fate records of one rejected container. */
+static void
+safe_replay_rejected_container(void *arg, Pointer payload, Size len,
+							   XLogRecPtr xlogRecPtr, XLogRecPtr xlogRecEndPtr)
+{
+	OXid		oxid = *(OXid *) arg;
+
+	if (!replay_container_fate_only(payload, payload + len,
+									xlogRecPtr, xlogRecEndPtr))
+		elog(ERROR,
+			 "safe recovery: replay_container_fate_only failed for oxid="
+			 UINT64_FORMAT " at %X/%X",
+			 oxid, LSN_FORMAT_ARGS(xlogRecPtr));
+}
+
 /* Reject all containers for an uncommitted OXID, logging the discarded records. */
 static void
 safe_buf_discard(SafeXactBuf *buf, const char *reason)
 {
+	OXid		oxid = buf->oxid;
 	SafeLogCtx	logctx = {
 		.oxid = buf->oxid,
 		.containerLsn = InvalidXLogRecPtr,
@@ -452,7 +577,45 @@ safe_buf_discard(SafeXactBuf *buf, const char *reason)
 			 " total_data_records=%d",
 			 buf->oxid, logctx.counted);
 
+	safe_buf_foreach_container(buf, safe_replay_rejected_container, &oxid);
 	safe_buf_free(buf);
+}
+
+static int
+safe_buf_cmp_first_lsn(const void *a, const void *b)
+{
+	XLogRecPtr	la = (*(SafeXactBuf *const *) a)->first_lsn;
+	XLogRecPtr	lb = (*(SafeXactBuf *const *) b)->first_lsn;
+
+	return (la > lb) - (la < lb);
+}
+
+/*
+ * The buffers in WAL order, which is the order their transactions started.
+ * Applying or rejecting them can't reorder the hash under us this way.
+ */
+static SafeXactBuf **
+safe_collect_buffers(TransactionId xid, int *nbufs)
+{
+	HASH_SEQ_STATUS seq;
+	SafeXactBuf *cur;
+	SafeXactBuf **bufs;
+	int			n = 0;
+
+	bufs = palloc(sizeof(SafeXactBuf *) *
+				  Max(hash_get_num_entries(safe_xact_hash), 1));
+	hash_seq_init(&seq, safe_xact_hash);
+	while ((cur = (SafeXactBuf *) hash_seq_search(&seq)) != NULL)
+	{
+		if (TransactionIdIsValid(xid) &&
+			!TransactionIdEquals(cur->joint_commit_pending ?
+								 cur->joint_heap_xid : cur->heap_xid, xid))
+			continue;
+		bufs[n++] = cur;
+	}
+	qsort(bufs, n, sizeof(SafeXactBuf *), safe_buf_cmp_first_lsn);
+	*nbufs = n;
+	return bufs;
 }
 
 /* ---- public entry points ---- */
@@ -518,8 +681,9 @@ safe_recovery_startup(void)
 								 256, &ctl,
 								 HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
-	dlist_init(&safe_pending_joint_list);
-	safe_recovery_total_bytes = 0;
+	safe_recovery_mem_bytes = 0;
+	safe_held_lsn = InvalidXLogRecPtr;
+	safe_held_publish();
 }
 
 /*
@@ -534,6 +698,7 @@ safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 	SafeScanCtx scan = {
 		.oxid = InvalidOXid,
 		.heap_xid = InvalidTransactionId,
+		.joint_heap_xid = InvalidTransactionId,
 		.fate = SAFE_FATE_NONE,
 		.record_count = 0
 	};
@@ -560,11 +725,12 @@ safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 	if (st != WALPARSE_OK)
 		return false;
 
-	if (!OXidIsValid(scan.oxid))
+	if (!OXidIsValid(scan.oxid) || recovery_oxid_is_checkpoint_xid(scan.oxid))
 	{
-		elog(DEBUG2, "safe recovery: container at %X/%X has no XID record, skipping",
+		elog(DEBUG2, "safe recovery: replaying container at %X/%X directly",
 			 LSN_FORMAT_ARGS(xlogRecPtr));
-		return true;
+		return replay_container(startPtr, endPtr, true,
+								xlogRecPtr, xlogRecEndPtr);
 	}
 
 	/* Find or create the per-OXID buffer entry. */
@@ -582,133 +748,44 @@ safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 		dlist_init(&buf->containers);
 		buf->container_count = 0;
 		buf->total_bytes = 0;
-		buf->first_lsn = InvalidXLogRecPtr;
+		buf->first_lsn = xlogRecPtr;
 		buf->last_lsn = InvalidXLogRecPtr;
+		buf->heap_xid = scan.heap_xid;
 		buf->joint_commit_pending = false;
 		buf->joint_heap_xid = InvalidTransactionId;
-		buf->in_pending_list = false;
 		buf->spilled = false;
+		buf->spill_file = -1;
 		buf->spill_path = NULL;
 		buf->spill_offset = 0;
+		safe_held_add(buf);
 	}
+	else if (!TransactionIdIsValid(buf->heap_xid))
+		buf->heap_xid = scan.heap_xid;
 
 	/* Append this container to the per-OXID buffer. */
 	len = endPtr - startPtr;
+	safe_make_room(buf, len);
 
-	/* Spill the largest in-memory buffer if the budget is exceeded. */
-	if (!buf->spilled)
-	{
-		Size		limit = (Size) safe_recovery_buf_size_guc * (Size) 1024;
-
-		while (safe_recovery_total_bytes + len > limit)
-		{
-			HASH_SEQ_STATUS seq;
-			SafeXactBuf *cur;
-			SafeXactBuf *victim = NULL;
-
-			/* Find the largest in-memory buffer to spill. */
-			hash_seq_init(&seq, safe_xact_hash);
-			while ((cur = (SafeXactBuf *) hash_seq_search(&seq)) != NULL)
-			{
-				if (cur->spilled || cur->container_count == 0)
-					continue;
-				if (victim == NULL || cur->total_bytes > victim->total_bytes)
-					victim = cur;
-			}
-
-			if (victim == NULL)
-				elog(ERROR,
-					 "safe recovery: buffer limit %d KB reached (used " UINT64_FORMAT
-					 " bytes, need " UINT64_FORMAT
-					 ") and no in-memory buffers left to spill.  Raise "
-					 "orioledb.safe_recovery_buf_size.",
-					 safe_recovery_buf_size_guc,
-					 (uint64) safe_recovery_total_bytes, (uint64) len);
-
-			/* Evict victim to its spill file. */
-			{
-				File		sf;
-				off_t		soffset = 0;
-				dlist_iter	siter;
-				MemoryContext old;
-
-				Assert(!victim->spilled);
-
-				if (victim->spill_path == NULL)
-				{
-					old = MemoryContextSwitchTo(victim->mcxt);
-					victim->spill_path = psprintf(SAFE_RECOVERY_FILE_FMT, victim->oxid);
-					MemoryContextSwitchTo(old);
-				}
-
-				sf = safe_spill_open(victim, O_WRONLY | O_CREAT | O_TRUNC);
-				dlist_foreach(siter, &victim->containers)
-				{
-					BufferedContainer *c = dlist_container(BufferedContainer, node, siter.cur);
-
-					safe_spill_write_container(sf, &soffset,
-											   BUFFERED_CONTAINER_PAYLOAD(c), c->len,
-											   c->xlogRecPtr, c->xlogRecEndPtr,
-											   victim->spill_path);
-				}
-				if (FileSync(sf, WAIT_EVENT_DATA_FILE_WRITE) < 0)
-					ereport(FATAL,
-							(errcode_for_file_access(),
-							 errmsg("safe recovery: could not fsync \"%s\": %m",
-									victim->spill_path)));
-				FileClose(sf);
-
-				victim->spill_offset = soffset;
-				victim->spilled = true;
-				safe_recovery_total_bytes -= victim->total_bytes;
-
-				MemoryContextReset(victim->mcxt);
-				/* spill_path was just freed; rebuild it. */
-				old = MemoryContextSwitchTo(victim->mcxt);
-				victim->spill_path = psprintf(SAFE_RECOVERY_FILE_FMT, victim->oxid);
-				MemoryContextSwitchTo(old);
-				dlist_init(&victim->containers);
-
-				elog(DEBUG1,
-					 "safe recovery: spilled oxid=" UINT64_FORMAT " (%d containers, "
-					 UINT64_FORMAT " bytes) to %s",
-					 victim->oxid, victim->container_count,
-					 (uint64) victim->total_bytes, victim->spill_path);
-			}
-		}
-	}
-
-	/* Store the container payload. */
 	if (buf->spilled)
-	{
-		File		f = safe_spill_open(buf, O_WRONLY | O_APPEND);
-
-		safe_spill_write_container(f, &buf->spill_offset,
-								   startPtr, len, xlogRecPtr, xlogRecEndPtr,
-								   buf->spill_path);
-		FileClose(f);
-	}
+		safe_spill_write_container(buf, startPtr, len,
+								   xlogRecPtr, xlogRecEndPtr);
 	else
 	{
-		MemoryContext old = MemoryContextSwitchTo(buf->mcxt);
 		BufferedContainer *c;
 
-		c = (BufferedContainer *) palloc(sizeof(BufferedContainer) + len);
+		c = (BufferedContainer *) MemoryContextAlloc(buf->mcxt,
+													 sizeof(BufferedContainer) + len);
 		c->xlogRecPtr = xlogRecPtr;
 		c->xlogRecEndPtr = xlogRecEndPtr;
 		c->len = len;
 		memcpy(BUFFERED_CONTAINER_PAYLOAD(c), startPtr, len);
 		dlist_push_tail(&buf->containers, &c->node);
-		MemoryContextSwitchTo(old);
+		safe_recovery_mem_bytes += len;
 	}
 
 	buf->container_count++;
 	buf->total_bytes += len;
-	if (XLogRecPtrIsInvalid(buf->first_lsn))
-		buf->first_lsn = xlogRecPtr;
 	buf->last_lsn = xlogRecEndPtr;
-	if (!buf->spilled)
-		safe_recovery_total_bytes += len;
 
 	/* Act on the transaction's fate if it was determined in this container. */
 	switch (scan.fate)
@@ -726,12 +803,7 @@ safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 
 		case SAFE_FATE_JOINT_COMMIT:
 			buf->joint_commit_pending = true;
-			buf->joint_heap_xid = scan.heap_xid;
-			if (!buf->in_pending_list)
-			{
-				dlist_push_tail(&safe_pending_joint_list, &buf->pending_node);
-				buf->in_pending_list = true;
-			}
+			buf->joint_heap_xid = scan.joint_heap_xid;
 			break;
 	}
 
@@ -740,63 +812,79 @@ safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 
 /*
  * Safe-recovery counterpart of the joint-commit logic in
- * o_xact_redo_hook() in recovery.c.
+ * o_xact_redo_hook() in recovery.c, which runs right after this.
+ *
+ * Besides the buffers with WAL_REC_JOINT_COMMIT for xid, the heap record
+ * also settles the buffers whose WAL_REC_XID names xid but which have no
+ * finish record: a transaction that only got its oxid after its
+ * XACT_EVENT_PRE_COMMIT never writes one.  Those are put on
+ * joint_commit_list too, so o_xact_redo_hook() finishes them now.
  */
 void
 safe_recovery_xact_redo(TransactionId xid, XLogRecPtr lsn, bool commit)
 {
-	dlist_mutable_iter miter;
+	SafeXactBuf **bufs;
+	int			nbufs,
+				i;
 
-	if (safe_xact_hash == NULL)
+	if (safe_xact_hash == NULL || !TransactionIdIsValid(xid))
 		return;
 
-	dlist_foreach_modify(miter, &safe_pending_joint_list)
+	bufs = safe_collect_buffers(xid, &nbufs);
+	for (i = 0; i < nbufs; i++)
 	{
-		SafeXactBuf *buf = dlist_container(SafeXactBuf, pending_node, miter.cur);
-
-		if (!TransactionIdEquals(buf->joint_heap_xid, xid))
-			continue;
-
-		dlist_delete(&buf->pending_node);
-		buf->in_pending_list = false;
+		SafeXactBuf *buf = bufs[i];
+		OXid		oxid = buf->oxid;
+		bool		joint = buf->joint_commit_pending;
 
 		if (commit)
 			safe_buf_apply(buf);
 		else
-			safe_buf_discard(buf, "joint heap ROLLBACK");
+			safe_buf_discard(buf, joint ? "joint heap ROLLBACK" :
+							 "heap ROLLBACK");
+
+		if (!joint)
+			recovery_settle_with_heap_xid(oxid, xid);
 	}
+	pfree(bufs);
 }
 
-/* Reject any OXIDs still buffered at end-of-WAL (implicit abort). */
+/*
+ * Reject any OXIDs still buffered at end-of-WAL (implicit abort).
+ *
+ * Without cleanup, recovery only stops (recovery_target_action = shutdown)
+ * and the next start continues it: the buffered transactions may still
+ * finish, so leave them, and recovery_held_ptr keeps the shutdown
+ * restartpoint from passing them.
+ */
 void
-safe_recovery_finish(void)
+safe_recovery_finish(bool cleanup)
 {
-	HASH_SEQ_STATUS seq;
-	SafeXactBuf *buf;
+	SafeXactBuf **bufs;
+	int			nbufs,
+				i;
 
-	if (safe_xact_hash == NULL)
+	if (safe_xact_hash == NULL || !cleanup)
 		return;
 
 	/*
 	 * Anything still buffered at end-of-WAL never committed.  Treat as
-	 * implicit abort and emit LOG output.
+	 * implicit abort and emit LOG output.  The fate records replayed for them
+	 * leave their oxids in progress, for recovery_finish() to abort them or
+	 * settle them with their heap transaction.
 	 */
-	hash_seq_init(&seq, safe_xact_hash);
-	while ((buf = (SafeXactBuf *) hash_seq_search(&seq)) != NULL)
-	{
-		const char *reason = buf->joint_commit_pending
-			? "no heap COMMIT observed for JOINT_COMMIT"
-			: "no COMMIT observed";
+	bufs = safe_collect_buffers(InvalidTransactionId, &nbufs);
+	for (i = 0; i < nbufs; i++)
+		safe_buf_discard(bufs[i], bufs[i]->joint_commit_pending ?
+						 "no heap COMMIT observed for JOINT_COMMIT" :
+						 "no COMMIT observed");
+	pfree(bufs);
 
-		hash_seq_term(&seq);
-		safe_buf_discard(buf, reason);
-		hash_seq_init(&seq, safe_xact_hash);
-	}
-
+	Assert(!XLogRecPtrIsValid(safe_held_lsn));
 	MemoryContextDelete(safe_recovery_mcxt);
 	safe_recovery_mcxt = NULL;
 	safe_xact_hash = NULL;
-	safe_recovery_total_bytes = 0;
+	safe_recovery_mem_bytes = 0;
 
 	safe_recovery_clean_dir();
 }
