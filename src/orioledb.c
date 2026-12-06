@@ -178,11 +178,11 @@ int			logical_xid_buffers_guc = 64;
 bool		safe_recovery_guc = false;
 int			safe_recovery_buf_size_guc = 262144;	/* 256 MB in KB */
 int			safe_recovery_log_per_xact_guc = 100;
-int			debug_modify_panic_reloid_guc = 0;
 bool		orioledb_strict_mode = false;
 XLogRecPtr	replay_until_lsn = InvalidXLogRecPtr;
 static char *replay_until_lsn_string;
 #ifdef IS_DEV
+int			debug_modify_panic_reloid_guc = 0;
 XLogRecPtr	debug_recovery_crash_lsn = InvalidXLogRecPtr;
 static char *debug_recovery_crash_lsn_string;
 int			debug_commit_window_ms = 0;
@@ -1029,15 +1029,17 @@ _PG_init(void)
 							NULL,
 							NULL);
 
+#ifdef IS_DEV
+
 	/*
-	 * Test hook: when set to a non-zero reloid, any o_btree modify (backend
-	 * DML or recovery apply) targeting that reloid panics. Used by
-	 * test/t/safe_recovery_test.py to reproduce the crash loop the safe
-	 * recovery feature targets.  Never enable in production.
+	 * Test hook: when set to a non-zero reloid, a modify of that tree
+	 * replayed by recovery panics.  Used by test/t/safe_recovery_test.py to
+	 * reproduce the crash loop the safe recovery feature targets.
 	 */
 	DefineCustomIntVariable("orioledb.debug_modify_panic_reloid",
-							"PANIC on every o_btree modify of this pg_class oid (testing only).",
-							"Set to 0 to disable.",
+							"PANIC when recovery replays a modify of this pg_class oid.",
+							"For tests of a crash loop in recovery.  Set to 0 to"
+							" disable.  Never set this on a real cluster.",
 							&debug_modify_panic_reloid_guc,
 							0,
 							0,
@@ -1047,6 +1049,7 @@ _PG_init(void)
 							NULL,
 							NULL,
 							NULL);
+#endif
 
 	/*
 	 * This variable added because we need values less than minimum value of
