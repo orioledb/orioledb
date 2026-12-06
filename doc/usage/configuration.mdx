@@ -69,6 +69,10 @@ The size of shared memory for the message queue of each recovery worker.
 
 Defer applying OrioleDB WAL records until COMMIT is observed. When on, recovery buffers per-OXID records and applies them only after a COMMIT (or joint commit) is seen. Operations from transactions that never committed are skipped and LOGged. Recovery runs in single-process mode. Use this to recover from a crash loop where the legacy redo path re-applies abandoned modifies.
 
+A transaction that was already in progress at the checkpoint recovery starts from is replayed as usual, because the checkpoint already holds part of its changes.
+
+Buffered changes are not part of any restartpoint. A restartpoint is therefore postponed while a transaction that started before its redo location is still buffered, and recovery keeps the WAL from the oldest buffered transaction. A standby shut down in that state skips its shutdown restartpoint and replays from the previous one on the next start.
+
 ### `orioledb.safe_recovery_buf_size`
 
 |             |        |

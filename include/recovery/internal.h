@@ -29,6 +29,7 @@ typedef struct
 {
 	/* Input params */
 	bool		single;
+	bool		fate_only;		/* see replay_container_fate_only() */
 	XLogRecPtr	xlogRecPtr;
 	XLogRecPtr	xlogRecEndPtr;
 
@@ -44,6 +45,11 @@ extern WalParseResult replay_on_record(WalReaderState *r, WalRecord *rec);
 extern bool replay_container(Pointer startPtr, Pointer endPtr,
 							 bool single, XLogRecPtr xlogRecPtr,
 							 XLogRecPtr xlogRecEndPtr);
+extern bool replay_container_fate_only(Pointer startPtr, Pointer endPtr,
+									   XLogRecPtr xlogRecPtr,
+									   XLogRecPtr xlogRecEndPtr);
+extern bool recovery_oxid_is_checkpoint_xid(OXid oxid);
+extern void recovery_settle_with_heap_xid(OXid oxid, TransactionId xid);
 
 /*
  * Recovery transaction support functions.
@@ -198,6 +204,11 @@ extern RecoveryWorkerPtrs *worker_ptrs;
 extern pg_atomic_uint64 *recovery_ptr;
 extern bool *recovery_single_process;
 extern bool *recovery_safe_process;
+extern pg_atomic_uint64 *recovery_held_ptr;
+
+/* recovery_held_ptr value that no restartpoint can satisfy */
+#define RECOVERY_HELD_PTR_ALL	((XLogRecPtr) 1)
+
 extern RecoveryUndoLocFlush *recovery_undo_loc_flush;
 
 extern bool *was_in_recovery;
