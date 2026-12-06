@@ -30,6 +30,6 @@ extern bool safe_recovery_replay_container(Pointer startPtr, Pointer endPtr,
 										   XLogRecPtr xlogRecEndPtr);
 extern void safe_recovery_xact_redo(TransactionId xid, XLogRecPtr lsn,
 									bool commit);
-extern void safe_recovery_finish(void);
+extern void safe_recovery_finish(bool cleanup);
 
 #endif							/* __SAFE_RECOVERY_H__ */
