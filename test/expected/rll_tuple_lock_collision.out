@@ -147,7 +147,7 @@ step fu_3_large8: <... completed>
 
 step rb_3: ROLLBACK;
 
-starting permutation: set_dt_short_3 begin_1 begin_3 ks_1_coll_A ks_1_coll_B fu_3_coll_A begin_2 ks_2_coll_A fu_2_coll_B rb_1 rb_3 rb_2
+starting permutation: set_dt_short_3 begin_1 begin_3 ks_1_coll_A ks_1_coll_B fu_3_coll_A begin_2 ks_2_coll_A fu_2_coll_B show_tuple_locks rb_1 rb_2 rb_3
 step set_dt_short_3: SET deadlock_timeout = '10ms';
 step begin_1: BEGIN;
 step begin_3: BEGIN;
@@ -172,14 +172,144 @@ step ks_2_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR KE
 (1 row)
 
 step fu_2_coll_B: SELECT id FROM o_hwlock_coll WHERE id = 140737501603420 FOR UPDATE; <waiting ...>
+step show_tuple_locks: 
+	SELECT granted, count(*) FROM pg_locks WHERE locktype = 'tuple'
+	GROUP BY granted ORDER BY granted;
+
+granted|count
+-------+-----
+t      |    1
+(1 row)
+
 step rb_1: ROLLBACK;
-step fu_3_coll_A: <... completed>
-ERROR:  deadlock detected
 step fu_2_coll_B: <... completed>
              id
 ---------------
 140737501603420
 (1 row)
 
+step rb_2: ROLLBACK;
+step fu_3_coll_A: <... completed>
+             id
+---------------
+140737490556223
+(1 row)
+
 step rb_3: ROLLBACK;
+
+starting permutation: begin_1 begin_3 ks_1_coll_A fu_3_coll_A begin_2 fu_2_coll_A show_tuple_locks rb_1 rb_3 rb_2
+step begin_1: BEGIN;
+step begin_3: BEGIN;
+step ks_1_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR KEY SHARE;
+             id
+---------------
+140737490556223
+(1 row)
+
+step fu_3_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR UPDATE; <waiting ...>
+step begin_2: BEGIN;
+step fu_2_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR UPDATE; <waiting ...>
+step show_tuple_locks: 
+	SELECT granted, count(*) FROM pg_locks WHERE locktype = 'tuple'
+	GROUP BY granted ORDER BY granted;
+
+granted|count
+-------+-----
+f      |    1
+t      |    1
+(2 rows)
+
+step rb_1: ROLLBACK;
+step fu_3_coll_A: <... completed>
+             id
+---------------
+140737490556223
+(1 row)
+
+step rb_3: ROLLBACK;
+step fu_2_coll_A: <... completed>
+             id
+---------------
+140737490556223
+(1 row)
+
+step rb_2: ROLLBACK;
+
+starting permutation: begin_1 begin_3 begin_4 ks_4_coll_A ks_1_coll_C ks_3_coll_B fu_3_coll_C begin_2 fu_2_coll_B fu_1_coll_A rb_4 rb_1 rb_3 rb_2
+step begin_1: BEGIN;
+step begin_3: BEGIN;
+step begin_4: BEGIN;
+step ks_4_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR KEY SHARE;
+             id
+---------------
+140737490556223
+(1 row)
+
+step ks_1_coll_C: SELECT id FROM o_hwlock_coll WHERE id = 5009843833748587936 FOR KEY SHARE;
+                 id
+-------------------
+5009843833748587936
+(1 row)
+
+step ks_3_coll_B: SELECT id FROM o_hwlock_coll WHERE id = 140737501603420 FOR KEY SHARE;
+             id
+---------------
+140737501603420
+(1 row)
+
+step fu_3_coll_C: SELECT id FROM o_hwlock_coll WHERE id = 5009843833748587936 FOR UPDATE; <waiting ...>
+step begin_2: BEGIN;
+step fu_2_coll_B: SELECT id FROM o_hwlock_coll WHERE id = 140737501603420 FOR UPDATE; <waiting ...>
+step fu_1_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR UPDATE; <waiting ...>
+step rb_4: ROLLBACK;
+step fu_1_coll_A: <... completed>
+             id
+---------------
+140737490556223
+(1 row)
+
+step rb_1: ROLLBACK;
+step fu_3_coll_C: <... completed>
+                 id
+-------------------
+5009843833748587936
+(1 row)
+
+step rb_3: ROLLBACK;
+step fu_2_coll_B: <... completed>
+             id
+---------------
+140737501603420
+(1 row)
+
+step rb_2: ROLLBACK;
+
+starting permutation: set_dt_long_1 set_dt_short_2 begin_1 begin_2 fu_1_coll_A fu_2_coll_B fu_1_coll_B fu_2_coll_A rb_1 rb_2
+step set_dt_long_1: SET deadlock_timeout = '100s';
+step set_dt_short_2: SET deadlock_timeout = '10ms';
+step begin_1: BEGIN;
+step begin_2: BEGIN;
+step fu_1_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR UPDATE;
+             id
+---------------
+140737490556223
+(1 row)
+
+step fu_2_coll_B: SELECT id FROM o_hwlock_coll WHERE id = 140737501603420 FOR UPDATE;
+             id
+---------------
+140737501603420
+(1 row)
+
+step fu_1_coll_B: SELECT id FROM o_hwlock_coll WHERE id = 140737501603420 FOR UPDATE; <waiting ...>
+step fu_2_coll_A: SELECT id FROM o_hwlock_coll WHERE id = 140737490556223 FOR UPDATE; <waiting ...>
+step fu_2_coll_A: <... completed>
+ERROR:  deadlock detected
+step fu_1_coll_B: <... completed>
+             id
+---------------
+140737501603420
+(1 row)
+
+step rb_1: ROLLBACK;
 step rb_2: ROLLBACK;

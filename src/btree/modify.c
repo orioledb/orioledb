@@ -62,6 +62,8 @@ typedef struct
 	RowLockMode lockMode;
 	LOCKTAG		hwLockTag;
 	LOCKMODE	hwLockMode;
+	bool		hwLockHashed;
+	uint64		hwLockFingerprint;
 	bool		needsUndo;
 	int			pageReserveKind;
 	int			cmp;
@@ -151,6 +153,8 @@ o_btree_modify_internal(OBTreeFindPageContext *pageFindContext,
 	context.opCsn = opCsn;
 	context.lockMode = _lockMode;
 	context.hwLockMode = NoLock;
+	context.hwLockHashed = false;
+	context.hwLockFingerprint = 0;
 	context.lockStatus = BTreeModifyNoLock;
 	context.action = action;
 	context.key = key;
@@ -458,7 +462,11 @@ unlock_release(BTreeModifyInternalContext *context, bool unlock)
 		ppool_release_reserved(desc->ppool,
 							   PPOOL_KIND_GET_MASK(context->pageReserveKind));
 	if (context->hwLockMode != NoLock)
+	{
 		LockRelease(&context->hwLockTag, context->hwLockMode, false);
+		if (context->hwLockHashed)
+			pg_atomic_write_u32(&GET_CUR_PROCDATA()->tupleLockPublished, 0);
+	}
 }
 
 /*
@@ -468,6 +476,9 @@ unlock_release(BTreeModifyInternalContext *context, bool unlock)
  */
 #define TUPLE_LOCK_EXACT_KEY	(UINT64CONST(1) << 47)
 #define TUPLE_LOCK_ID_MASK		(TUPLE_LOCK_EXACT_KEY - 1)
+
+/* The seed of the fingerprint hash, apart from the seed of the tag hash */
+#define TUPLE_LOCK_FINGERPRINT_SEED	UINT64CONST(0x9E3779B97F4A7C15)
 
 /*
  * Build the tag of the heavyweight lock that queues the waiters for a tuple,
@@ -483,21 +494,22 @@ unlock_release(BTreeModifyInternalContext *context, bool unlock)
  * table index has: no header, the same fixed-length attributes.  Its bytes,
  * read as a number, then fit for a short key, such as int4, a ctid with an
  * offset below 2^15, or an int8 below 2^47 on a little-endian machine.  Any
- * other key is represented by 47 bits of a 64-bit hash of its bytes.  A 32-bit
- * hash used to let waiters for unrelated keys queue behind each other, and a
- * waiter that holds a row lock the other one waits for then deadlocks with
- * it.
+ * other key is represented by 47 bits of a 64-bit hash of its bytes, which
+ * another key can share.  For that case *fingerprint gets a second hash of
+ * the key, and the function returns true.  See publish_tuple_lock_tag().
  *
  * Call it with the page locked: the tuple lives in the page, and once the
  * page is unlocked its bytes are anyone's to move or overwrite.
  */
-static void
-make_tuple_lock_tag(BTreeDescr *desc, OTuple tuple, LOCKTAG *tag)
+static bool
+make_tuple_lock_tag(BTreeDescr *desc, OTuple tuple, LOCKTAG *tag,
+					uint64 *fingerprint)
 {
 	OFixedKey	key;
 	bool		allocated;
 	int			len;
 	uint64		id = 0;
+	bool		hashed = false;
 
 	key.tuple = o_btree_tuple_make_key(desc, tuple, key.fixedData, false,
 									   &allocated);
@@ -515,24 +527,80 @@ make_tuple_lock_tag(BTreeDescr *desc, OTuple tuple, LOCKTAG *tag)
 	if (id <= TUPLE_LOCK_ID_MASK)
 		id |= TUPLE_LOCK_EXACT_KEY;
 	else
+	{
 		id = hash_bytes_extended((const unsigned char *) key.tuple.data,
 								 len, key.tuple.formatFlags) &
 			TUPLE_LOCK_ID_MASK;
+		*fingerprint = hash_bytes_extended((const unsigned char *) key.tuple.data,
+										   len,
+										   key.tuple.formatFlags ^
+										   TUPLE_LOCK_FINGERPRINT_SEED);
+		hashed = true;
+	}
 
 	SET_LOCKTAG_TUPLE(*tag, desc->oids.datoid, desc->oids.reloid,
 					  (uint32) id, (uint16) (id >> 32));
+	return hashed;
+}
+
+/*
+ * Publish the hashed tuple lock tag we are about to queue on, and tell
+ * whether another backend holds or queues on the same tag for another key.
+ * If so, we withdraw our publication.
+ *
+ * Queueing there would put us behind a waiter for an unrelated tuple.  If
+ * we hold a row lock that waiter waits for, that is a deadlock no row
+ * conflict justifies.  Two such backends each write their slot first and
+ * then read the other's across a full barrier, so they cannot both miss
+ * each other.  A reader can also see a slot its owner is rewriting, so the
+ * bytes can mix two tags.  That only matters when the owner publishes
+ * anew, and then the owner is the one that sees us.
+ */
+static bool
+publish_tuple_lock_tag(LOCKTAG *tag, uint64 fingerprint)
+{
+	ODBProcData *my = GET_CUR_PROCDATA();
+	int			i;
+
+	my->tupleLockTag = *tag;
+	my->tupleLockFingerprint = fingerprint;
+	pg_write_barrier();
+	pg_atomic_write_u32(&my->tupleLockPublished, 1);
+	pg_memory_barrier();
+
+	for (i = 0; i < max_procs; i++)
+	{
+		ODBProcData *other = &oProcData[i];
+
+		if (other == my || pg_atomic_read_u32(&other->tupleLockPublished) == 0)
+			continue;
+		pg_read_barrier();
+		if (other->tupleLockFingerprint != fingerprint &&
+			memcmp(&other->tupleLockTag, tag, sizeof(LOCKTAG)) == 0)
+		{
+			pg_atomic_write_u32(&my->tupleLockPublished, 0);
+			return true;
+		}
+	}
+
+	return false;
 }
 
 /*
  * Wait for the transaction that holds the tuple we want.
  *
- * *hwLockTag must have been made by make_tuple_lock_tag() if we are going to
- * queue on the tuple lock: when we hold no lock on the tuple yet.
+ * *hwLockTag must have been made by make_tuple_lock_tag() if we are going
+ * to queue on the tuple lock, that is, when we hold no lock on the tuple
+ * yet.  We do not queue when publish_tuple_lock_tag() finds the tag shared
+ * with another key.  The tuple lock only orders the waiters for a
+ * tuple, so going without it costs this wait its place in line, not the
+ * row lock.  The next retry looks again.
  */
 static void
 wait_for_tuple(OXid oxid, RowLockMode lockMode,
 			   BTreeModifyLockStatus lockStatus,
-			   LOCKTAG *hwLockTag, LOCKMODE *hwLockMode)
+			   LOCKTAG *hwLockTag, bool hwLockHashed,
+			   uint64 hwLockFingerprint, LOCKMODE *hwLockMode)
 {
 	/*
 	 * Acquire the lock, if necessary (but skip it when we're requesting a
@@ -540,8 +608,14 @@ wait_for_tuple(OXid oxid, RowLockMode lockMode,
 	 */
 	if (*hwLockMode == NoLock && lockStatus == BTreeModifyNoLock)
 	{
-		*hwLockMode = hwLockModes[lockMode];
-		(void) LockAcquire(hwLockTag, *hwLockMode, false, false);
+		bool		shared = hwLockHashed &&
+			publish_tuple_lock_tag(hwLockTag, hwLockFingerprint);
+
+		if (!shared)
+		{
+			*hwLockMode = hwLockModes[lockMode];
+			(void) LockAcquire(hwLockTag, *hwLockMode, false, false);
+		}
 	}
 
 	wait_for_oxid(oxid, false);
@@ -747,7 +821,9 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 				 */
 				if (context->hwLockMode == NoLock &&
 					context->lockStatus == BTreeModifyNoLock)
-					make_tuple_lock_tag(desc, curTuple, &context->hwLockTag);
+					context->hwLockHashed =
+						make_tuple_lock_tag(desc, curTuple, &context->hwLockTag,
+											&context->hwLockFingerprint);
 
 				unlock_page(blkno);
 
@@ -769,6 +845,8 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 								   context->lockMode,
 								   context->lockStatus,
 								   &context->hwLockTag,
+								   context->hwLockHashed,
+								   context->hwLockFingerprint,
 								   &context->hwLockMode);
 					LWLockAcquire(&checkpoint_state->oSysTreesLock,
 								  LW_EXCLUSIVE);
@@ -789,6 +867,8 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 								   context->lockMode,
 								   context->lockStatus,
 								   &context->hwLockTag,
+								   context->hwLockHashed,
+								   context->hwLockFingerprint,
 								   &context->hwLockMode);
 				else if (cbAction == OBTreeCallbackActionXidExit)
 				{

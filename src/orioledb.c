@@ -1654,6 +1654,7 @@ o_proc_shmem_init(Pointer ptr, bool found)
 			for (j = 0; j < ORIOLEDB_META_PAGE_PIN_SLOTS; j++)
 				pg_atomic_init_u32(&oProcData[i].pinnedMetaPageBlkno[j],
 								   (uint32) OInvalidInMemoryBlkno);
+			pg_atomic_init_u32(&oProcData[i].tupleLockPublished, 0);
 			oProcData[i].autonomousNestingLevel = 0;
 			memset(&oProcData[i].vxids, 0, sizeof(oProcData[i].vxids));
 			LWLockInitialize(&oProcData[i].undoStackLocationsFlushLock,
@@ -2308,6 +2309,7 @@ orioledb_error_cleanup_hook(void)
 	int			i;
 
 	GET_CUR_PROCDATA()->waitingForOxid = false;
+	pg_atomic_write_u32(&GET_CUR_PROCDATA()->tupleLockPublished, 0);
 	clear_pending_sk_marker();
 	btree_unpin_all_meta_pages();
 	btree_release_meta_page_claim();

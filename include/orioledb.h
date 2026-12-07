@@ -322,6 +322,17 @@ typedef struct
 	 * published per backend and read by the one process that cares.
 	 */
 	pg_atomic_uint32 pinnedMetaPageBlkno[ORIOLEDB_META_PAGE_PIN_SLOTS];
+
+	/*
+	 * The hashed tuple lock tag this backend holds or queues on, and a second
+	 * hash of the key, the fingerprint.  A backend that wants to queue on the
+	 * same tag reads them to tell another key from the same one.  Write the
+	 * tag and the fingerprint before you set tupleLockPublished.  See
+	 * publish_tuple_lock_tag().
+	 */
+	LOCKTAG		tupleLockTag;
+	uint64		tupleLockFingerprint;
+	pg_atomic_uint32 tupleLockPublished;
 	UndoStackSharedLocations undoStackLocations[PROC_XID_ARRAY_SIZE][(int) UndoLogsCount];
 	XidVXidMapElement vxids[PROC_XID_ARRAY_SIZE];
 } ODBProcData;
