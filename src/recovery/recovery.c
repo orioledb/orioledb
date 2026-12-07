@@ -1740,7 +1740,7 @@ o_recovery_finish_hook(bool cleanup)
 static XLogRecPtr
 get_workers_commit_ptr(void)
 {
-	static CommitSeqNo prev_ptr = InvalidXLogRecPtr;
+	static XLogRecPtr prev_ptr = InvalidXLogRecPtr;
 	static uint64 prev_changes = UINT64_MAX;
 	uint64		old_changes;
 
