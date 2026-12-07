@@ -231,11 +231,27 @@ CREATE TABLE pk_ts_exists (id int PRIMARY KEY) USING orioledb;
 CREATE TABLE IF NOT EXISTS pk_ts_exists (id int PRIMARY KEY) USING orioledb TABLESPACE regress_tblspace_renamed;
 DROP TABLE pk_ts_src, pk_ts_like, pk_ts_parent, pk_ts_alter, pk_ts_alter_ok,
 	pk_ts_ctas, pk_ts_exists;
--- Any index with an explicit tablespace shows the user chose the placement
-CREATE TABLE pk_ts_ok7 (id int PRIMARY KEY, v text UNIQUE USING INDEX TABLESPACE regress_tblspace_renamed)
+-- Only the tablespace of the primary key itself counts, not of other indexes
+CREATE TABLE pk_ts_other (id int PRIMARY KEY, v text UNIQUE USING INDEX TABLESPACE regress_tblspace_renamed)
 	USING orioledb TABLESPACE regress_tblspace_renamed;
+-- Moving the table does not move its primary key
+CREATE TABLE pk_ts_move (id int PRIMARY KEY, v text) USING orioledb;
+ALTER TABLE pk_ts_move SET TABLESPACE regress_tblspace_renamed;
+CREATE TABLE pk_ts_move_ok (id int PRIMARY KEY USING INDEX TABLESPACE regress_tblspace_renamed, v text)
+	USING orioledb;
+ALTER TABLE pk_ts_move_ok SET TABLESPACE regress_tblspace_renamed;
+-- A partition attached with its primary key elsewhere, and a primary key
+-- added to a partitioned table
+CREATE TABLE pk_ts_aparent (id int, v text) PARTITION BY RANGE (id);
+CREATE TABLE pk_ts_apart (id int PRIMARY KEY, v text)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+ALTER TABLE pk_ts_aparent ATTACH PARTITION pk_ts_apart FOR VALUES FROM (0) TO (10);
+CREATE TABLE pk_ts_apart2 PARTITION OF pk_ts_aparent FOR VALUES FROM (10) TO (20)
+	USING orioledb TABLESPACE regress_tblspace_renamed;
+ALTER TABLE pk_ts_aparent ADD PRIMARY KEY (id);
+DROP TABLE pk_ts_aparent, pk_ts_other, pk_ts_move, pk_ts_move_ok;
 DROP TABLE pk_ts_col, pk_ts_tbl, pk_ts_ok1, pk_ts_ok2, pk_ts_ok3, pk_ts_ok4,
-	pk_ts_ok5, pk_ts_ok6, pk_ts_ok7;
+	pk_ts_ok5, pk_ts_ok6;
 
 DROP TABLESPACE regress_tblspace_renamed;
 
