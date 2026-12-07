@@ -30,13 +30,15 @@ in its message:
 Backpatch: stable
 ```
 
-Backpatch the commit to the supported release branch.
+Backpatch the commit to the supported release branch. An optional
+comma and note may follow, e.g. `Backpatch: stable, applies to v1.11 too`.
 
 ```
 Backpatch: no <reason>
 ```
 
-Do not backpatch the commit, and say why. For example:
+Do not backpatch the commit, and say why. A space, comma, semicolon, or
+colon may follow "no" before the reason. For example:
 `Backpatch: no, the code it fixes is new in main`.
 
 Like a git trailer, the declaration starts at the beginning of its line,
