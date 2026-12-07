@@ -52,7 +52,7 @@
 #define QUEUE_READ_USLEEP_MAX		(1024 * QUEUE_READ_USLEEP_BASE)
 
 static bool detached = false;
-static CommitSeqNo my_ptr;
+static XLogRecPtr my_ptr;
 static bool recovery_initialized = false;
 static bool recovery_needs_feedback = false;
 
