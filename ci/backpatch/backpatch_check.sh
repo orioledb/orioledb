@@ -4,7 +4,8 @@
 #
 # A pull request passes when either
 #   - every commit says whether to backpatch it: "Backpatch: stable" or
-#     "Backpatch: no <reason>", or
+#     "Backpatch: no <reason>" (a space, comma, semicolon, or colon may
+#     follow "stable" or "no"), or
 #   - no commit says so, and the pull request has no "bug" label.
 # That is, a fix declares the backpatch decision for each of its commits, and
 # anything else declares nothing.
@@ -107,7 +108,7 @@ while read -r sha; do
 				n_skip_commits=$((n_skip_commits + 1))
 				summary "| $short $subject | Backpatch: no $reason |"
 			else
-				fail "$short ($subject): malformed \"$(xargs <<< "$bp_line")\", expected \"Backpatch: stable\" or \"Backpatch: no <reason>\"."
+				fail "$short ($subject): malformed \"$(xargs <<< "$bp_line")\", expected \"Backpatch: stable\" or \"Backpatch: no <reason>\" (space, comma, semicolon, or colon may follow \"stable\" or \"no\")."
 				errors=$((errors + 1))
 				summary "| $short $subject | malformed Backpatch |"
 			fi

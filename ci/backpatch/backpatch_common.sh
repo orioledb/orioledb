@@ -10,6 +10,9 @@
 #   Backpatch: stable           backpatch to the supported release branch
 #   Backpatch: no <reason>      the commit is not backpatched, and why
 #
+# A space, comma, semicolon, or colon may follow the keyword ("stable" or
+# "no") before any additional text.
+#
 # Like a git trailer, a declaration starts at the beginning of its line.  An
 # indented one, such as the two above, only mentions the convention.
 
@@ -47,7 +50,7 @@ backpatch_lines() {
 # Prints "stable" if so, nothing otherwise.
 has_backpatch() {
 	backpatch_lines |
-		sed -nE 's/^Backpatch:[[:space:]]*stable[[:space:]]*$/stable/p' |
+		sed -nE 's/^Backpatch:[[:space:]]*stable([[:space:],.;:].*)?$/stable/p' |
 		head -n 1
 }
 
@@ -55,6 +58,6 @@ has_backpatch() {
 # Prints the reason if so, nothing otherwise.
 no_backpatch_reason() {
 	backpatch_lines |
-		sed -nE 's/^Backpatch:[[:space:]]*no[[:space:]]+//p' |
+		sed -nE 's/^Backpatch:[[:space:]]*no[[:space:],.;:]+//p' |
 		head -n 1
 }
