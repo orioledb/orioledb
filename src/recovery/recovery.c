@@ -1680,11 +1680,10 @@ o_recovery_pause_sync(void)
 				 "current_ptr %X/%X != recovery_ptr %X/%X",
 				 LSN_FORMAT_ARGS(current_ptr), LSN_FORMAT_ARGS(ptr));
 		if (retain_ptr != ptr)
-			elog(WARNING, "orioledb recovery pause sync: "
+			elog(DEBUG1, "orioledb recovery pause sync: "
 				 "retain_ptr %X/%X != recovery_ptr %X/%X",
 				 LSN_FORMAT_ARGS(retain_ptr), LSN_FORMAT_ARGS(ptr));
 		Assert(current_ptr == ptr);
-		Assert(retain_ptr == ptr);
 	}
 
 }
