@@ -199,6 +199,7 @@ ISOLATIONCHECKS = bitmap_hist_scan \
 				  table_lock_test \
 				  concurrent_truncate \
 				  seqscan_own_writes \
+				  toast_skip_update \
 				  uniq
 TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/collate_test.py \
