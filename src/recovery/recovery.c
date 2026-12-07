@@ -939,6 +939,8 @@ RecoveryUndoLocFlush *recovery_undo_loc_flush;
  */
 static OXid recovery_xmin = InvalidOXid;
 
+static bool recheck_workers_commit_ptrs = false;
+
 /*
  * Number of successfully finished recovery workers.
  */
@@ -1645,6 +1647,8 @@ o_recovery_pause_sync(void)
 	{
 		workers_synchronize(GetXLogReplayRecPtr(NULL), true);
 
+		recheck_workers_commit_ptrs = true;
+
 		if (unexpected_worker_detach)
 			elog(ERROR, "orioledb recovery worker died.");
 
@@ -1679,6 +1683,8 @@ o_recovery_pause_sync(void)
 			elog(WARNING, "orioledb recovery pause sync: "
 				 "retain_ptr %X/%X != recovery_ptr %X/%X",
 				 LSN_FORMAT_ARGS(retain_ptr), LSN_FORMAT_ARGS(ptr));
+		Assert(current_ptr == ptr);
+		Assert(retain_ptr == ptr);
 	}
 
 }
@@ -1740,14 +1746,15 @@ o_recovery_finish_hook(bool cleanup)
 static XLogRecPtr
 get_workers_commit_ptr(void)
 {
-	static CommitSeqNo prev_ptr = InvalidXLogRecPtr;
+	static XLogRecPtr prev_ptr = InvalidXLogRecPtr;
 	static uint64 prev_changes = UINT64_MAX;
 	uint64		old_changes;
 
 	/* fast check - nothing changed */
 	old_changes = pg_atomic_read_u32(worker_ptrs_changes);
-	if (old_changes == prev_changes)
+	if (old_changes == prev_changes && !recheck_workers_commit_ptrs)
 		return prev_ptr;
+	recheck_workers_commit_ptrs = false;
 
 	pg_read_barrier();
 
