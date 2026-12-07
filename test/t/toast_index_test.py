@@ -34,12 +34,23 @@ class ToastIndexTest(BaseTest):
 		""")
 
 		pid = int(con.execute("SELECT pg_backend_pid()")[0][0])
+
+		# Warm-up build absorbs one-time costs (catalog cache,
+		# expression compilation, page faults), so the measured
+		# build reflects only the per-tuple memory behavior.
+		con.execute(
+		    "CREATE INDEX idx_warmup ON o_toast_expr ((data->>'type'));")
+		con.execute("DROP INDEX idx_warmup;")
+
 		rss_before = self.get_rss_kb(pid)
 
 		con.execute("CREATE INDEX ON o_toast_expr ((data->>'type'));")
 
 		rss_after = self.get_rss_kb(pid)
 		rss_growth_kb = rss_after - rss_before
+
+		print(f"RSS growth: {rss_growth_kb} KB "
+		      f"({rss_before} -> {rss_after})")
 
 		# Sanitizers inflate RSS with shadow memory, skip the check there.
 		if not (os.environ.get('ASAN_OPTIONS')
