@@ -1862,7 +1862,15 @@ replay_rewind(void)
 	replay_rewind_trees(rewind_file, read_buf, offset, true);
 	rewind_rows_applying = false;
 
-	/* TODO: Basically mimic checkpoint_shmem_init */
+	/*
+	 * What checkpoint_shmem_init() took from the target's control file and
+	 * depends on the checkpoint: the replay pointers below and the xid
+	 * horizons further down.  Everything else stays the target's: the
+	 * checkpoint number, undo, and startupCommitSeqNo (the target's last CSN,
+	 * not below any CSN the replay assigns; the rewound rows are FROZEN).
+	 * The target's xids file is empty: pg_rewind needs a clean shutdown, and
+	 * its checkpoint aborts the transactions in progress.
+	 */
 	checkpoint_state->controlToastConsistentPtr = startpoint;
 	checkpoint_state->controlReplayStartPtr = startpoint;
 	checkpoint_state->controlSysTreesStartPtr = startpoint;
