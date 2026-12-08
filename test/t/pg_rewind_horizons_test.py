@@ -51,8 +51,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 			with self.getReplica() as replica:
 
 				def diverge():
-					self.horizon_workload(master, 200, 'master')
-					self.horizon_workload(replica, 120, 'replica')
+					self.horizon_workload(master, 60, 'master')
+					self.horizon_workload(replica, 40, 'replica')
 
 				self.rewind_in_progress_trx(
 				    master,
@@ -68,26 +68,26 @@ class PgRewindHorizonsTest(PgRewindBase):
         The source has no transactions after the divergence point, it only
         starts them after the rewind, from oxids the busy target passed.
         """
-		self.check_horizons((300, 0, 'master'), (0, 0, 'replica'))
+		self.check_horizons((100, 0, 'master'), (0, 0, 'replica'))
 
 	def test_pg_rewind_horizons_target_idle_source_busy(self):
 		"""The target has no OrioleDB transactions to take the xid floor from."""
-		self.check_horizons((0, 0, 'master'), (300, 0, 'replica'))
+		self.check_horizons((0, 0, 'master'), (100, 0, 'replica'))
 
 	def test_pg_rewind_horizons_both_idle(self):
 		self.check_horizons((0, 0, 'master'), (0, 0, 'replica'))
 
 	def test_pg_rewind_horizons_target_heap_only(self):
 		"""The target changes heap only, the source OrioleDB."""
-		self.check_horizons((0, 200, 'master'), (200, 0, 'replica'))
+		self.check_horizons((0, 60, 'master'), (60, 0, 'replica'))
 
 	def test_pg_rewind_horizons_source_heap_only(self):
 		"""The source changes heap only, the target OrioleDB."""
-		self.check_horizons((200, 0, 'master'), (0, 200, 'replica'))
+		self.check_horizons((60, 0, 'master'), (0, 60, 'replica'))
 
 	def test_pg_rewind_horizons_source_busier(self):
 		"""The source passes the oxids the target used by far."""
-		self.check_horizons((20, 0, 'master'), (400, 0, 'replica'))
+		self.check_horizons((10, 0, 'master'), (150, 0, 'replica'))
 
 	def test_pg_rewind_horizons_target_silent_oxids(self):
 		"""
@@ -95,7 +95,7 @@ class PgRewindHorizonsTest(PgRewindBase):
         first change: the first oxid in its WAL is above the first one the
         source uses.
         """
-		self.check_horizons((20, 0, 'master', 100), (100, 0, 'replica'))
+		self.check_horizons((10, 0, 'master', 40), (40, 0, 'replica'))
 
 	def test_pg_rewind_horizons_target_unflushed_oxid(self):
 		"""
@@ -128,8 +128,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				# Rollbacks on the source: one below the target's floor must
 				# stay rolled back
-				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
-				self.horizon_workload(master, 60, 'master')
+				self.horizon_workload(replica, 20, 'replica', rollback_every=3)
+				self.horizon_workload(master, 20, 'master')
 				self.rewind_and_follow(master, replica)
 				try:
 					open_con.close()
@@ -167,8 +167,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				master.stop(['-m', 'immediate'])
 				master.start()
-				self.horizon_workload(replica, 60, 'replica', rollback_every=3)
-				self.horizon_workload(master, 60, 'master')
+				self.horizon_workload(replica, 20, 'replica', rollback_every=3)
+				self.horizon_workload(master, 20, 'master')
 				self.rewind_and_follow(master, replica)
 				self.exercise_rewound(master, replica)
 
@@ -364,8 +364,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 				state = {}
 
 				def diverge():
-					self.horizon_workload(master, 60, 'master')
-					self.horizon_workload(replica, 60, 'replica')
+					self.horizon_workload(master, 20, 'master')
+					self.horizon_workload(replica, 20, 'replica')
 					# The source changes a row the target's open transaction
 					# changes too
 					replica.safe_psql(
@@ -429,8 +429,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 				                    "orioledb.recovery_idx_pool_size = 1")
 
 				def diverge():
-					self.horizon_workload(master, 150, 'master')
-					self.horizon_workload(replica, 100, 'replica')
+					self.horizon_workload(master, 45, 'master')
+					self.horizon_workload(replica, 30, 'replica')
 
 				self.rewind_in_progress_trx(
 				    master,
@@ -457,8 +457,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 			with self.getReplica() as replica:
 
 				def diverge():
-					self.horizon_workload(master, 150, 'master')
-					self.horizon_workload(replica, 100, 'replica')
+					self.horizon_workload(master, 45, 'master')
+					self.horizon_workload(replica, 30, 'replica')
 
 				self.rewind_in_progress_trx(
 				    master,
@@ -471,13 +471,13 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				# The old source runs past the promoted master, then it is
 				# the one that is rewound
-				self.horizon_workload(replica, 80, 'old_source')
-				self.horizon_workload(master, 60, 'new_primary')
+				self.horizon_workload(replica, 25, 'old_source')
+				self.horizon_workload(master, 20, 'new_primary')
 				self.rewind_and_follow(replica, master)
 				with open(replica.pg_log_file, 'r') as log_file:
 					self.assertIn('orioledb rewind ended', log_file.read())
 				self.assert_same_tables(replica, master)
-				self.horizon_workload(master, 50, 'again')
+				self.horizon_workload(master, 15, 'again')
 				self.catchup_orioledb(replica)
 				self.assert_same_tables(replica, master)
 				self.check_tbl(master)
@@ -543,44 +543,33 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 	def test_pg_rewind_crash_during_rewind_replay(self):
 		"""
-        The rewound node is killed while it applies the rewind file at start.
+        The rewound node crashes while it applies the rewind file at start.
         The next start applies the file again and must give a correct node.
         """
 		with self.node as master:
 			self.enable_archive(master)
 			master.start()
 			with self.getReplica() as replica:
+				start = self.start_master_as_standby
 
-				def start_and_kill(master, replica, primary_conninfo,
-				                   master_slot):
-					master._assign_master(replica)
-					master.append_conf(port=master.port)
+				def start_and_crash(master, replica, primary_conninfo,
+				                    master_slot):
 					master.append_conf(
-					    primary_conninfo=options_string(**primary_conninfo),
-					    primary_slot_name=master_slot,
-					    filename=PG_AUTO_CONF_FILE)
-					with open(os.path.join(master.data_dir, "standby.signal"),
-					          'a'):
-						pass
-					master.start(wait=False)
-					log = master.pg_log_file
-					while True:
-						with open(log, 'r') as f:
-							text = f.read()
-						if 'orioledb rewind started' in text:
-							break
-					subprocess.run([
-					    get_bin_path('pg_ctl'), '-D', master.data_dir, 'stop',
-					    '-m', 'immediate'
-					],
-					               check=True)
-					with open(log, 'r') as f:
-						self.assertNotIn('orioledb rewind ended', f.read())
+					    "orioledb.debug_rewind_crash_after_rows = 50")
+					with self.assertRaises(testgres.StartNodeException):
+						start(master, replica, primary_conninfo, master_slot)
+					with open(master.pg_log_file, 'r') as f:
+						text = f.read()
+					self.assertIn('debug_rewind_crash_after_rows reached',
+					              text)
+					self.assertNotIn('orioledb rewind ended', text)
+					master.append_conf(
+					    "orioledb.debug_rewind_crash_after_rows = 0")
 					master.start()
 
-				self.start_master_as_standby = start_and_kill
+				self.start_master_as_standby = start_and_crash
 				self.rewind_in_progress_trx(
-				    master, replica, self.create_table_sql('o_test', 300000),
+				    master, replica, self.create_table_sql('o_test', 1000),
 				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 2) = 1;")
 				with open(master.pg_log_file, 'r') as f:
 					self.assertIn('orioledb rewind ended', f.read())

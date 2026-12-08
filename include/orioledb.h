@@ -600,6 +600,7 @@ extern XLogRecPtr debug_recovery_crash_lsn;
 extern int	debug_commit_window_ms;
 extern bool debug_checkpoint_error;
 extern int	debug_undo_numa_nodes;
+extern int	debug_rewind_crash_after_rows;
 #endif
 
 /* For page eviction/read checkpoint test only */

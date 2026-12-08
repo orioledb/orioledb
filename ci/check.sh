@@ -54,6 +54,11 @@ if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ]; then
 		pass_banner $CHECK_TYPE "$pass"
 	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 $targets -j $(nproc) || status=$?
 	done
+elif [ $CHECK_TYPE = "valgrind_3" ]; then
+	for pass in $(seq 1 "$REPEATS"); do
+		pass_banner valgrind_3 "$pass"
+	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 testgrescheck_part_3 -j $(nproc) || status=$?
+	done
 elif [ $CHECK_TYPE = "sanitize" ]; then
 	if [ $COMPILER = "clang" ]; then
 		FAKE_STACK=1

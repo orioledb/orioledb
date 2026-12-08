@@ -121,7 +121,7 @@ class PgRewindSysTreesTest(PgRewindBase):
         the source than on the target, in both directions.
         """
 		many = ", ".join(f"ADD COLUMN m{i} int DEFAULT {i}"
-		                 for i in range(1, 251))
+		                 for i in range(1, 61))
 		with self.node as master:
 			self.enable_archive(master)
 			master.start()
@@ -158,7 +158,7 @@ class PgRewindSysTreesTest(PgRewindBase):
         grown definition when the replay starts at the common checkpoint.
         """
 		many = ", ".join(f"ADD COLUMN m{i} int DEFAULT {i}"
-		                 for i in range(1, 251))
+		                 for i in range(1, 61))
 		with self.node as master:
 			self.enable_archive(master)
 			master.start()

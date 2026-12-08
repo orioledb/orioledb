@@ -40,7 +40,7 @@ on:
       check_type:
         description: 'Narrow to one check type'
         type: choice
-        options: [all, normal, debug, sanitize, check_page, valgrind_1, valgrind_2, pg_tests, dm_log_writes]
+        options: [all, normal, debug, sanitize, check_page, valgrind_1, valgrind_2, valgrind_3, pg_tests, dm_log_writes]
         default: all
 
 permissions:
@@ -69,7 +69,7 @@ jobs:
 
           check_types = [
               "normal", "debug", "sanitize", "check_page",
-              "valgrind_1", "valgrind_2", "pg_tests", "dm_log_writes",
+              "valgrind_1", "valgrind_2", "valgrind_3", "pg_tests", "dm_log_writes",
           ]
 
           # workflow_dispatch can ask for several copies of every cell, so a

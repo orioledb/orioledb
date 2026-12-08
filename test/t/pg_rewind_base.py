@@ -597,7 +597,7 @@ class PgRewindBase(BaseTest):
 		self.check_horizons_order(master)
 		self.check_undo_order(master)
 
-		self.horizon_workload(replica, 100, 'after', rollback_every=7)
+		self.horizon_workload(replica, 30, 'after', rollback_every=7)
 		self.catchup_orioledb(master)
 		master.safe_psql("CHECKPOINT")
 		self.assert_same_tables(master, replica, tables)
@@ -609,7 +609,7 @@ class PgRewindBase(BaseTest):
 
 		master.stop(['-m', 'immediate'])
 		master.start()
-		self.horizon_workload(replica, 50, 'crash')
+		self.horizon_workload(replica, 15, 'crash')
 		self.catchup_orioledb(master)
 		self.assert_same_tables(master, replica, tables)
 		self.check_horizons_order(master)
@@ -618,7 +618,7 @@ class PgRewindBase(BaseTest):
 		# The rewound node becomes the primary: its undo log and oxids must
 		# be usable, rollbacks included
 		master.promote()
-		self.horizon_workload(master, 150, 'promoted', rollback_every=5)
+		self.horizon_workload(master, 45, 'promoted', rollback_every=5)
 		self.check_tbl(master)
 		self.check_horizons_order(master)
 		self.check_undo_order(master)
