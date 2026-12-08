@@ -20,7 +20,8 @@ from testgres.consts import PG_AUTO_CONF_FILE
 from testgres.enums import NodeStatus
 from sys import platform
 
-from .base_test import BaseTest, generate_string
+from .base_test import BaseTest, generate_string, ThreadQueryExecutor, \
+    wait_checkpointer_stopevent, wait_stopevent
 from .pg_rewind_base import PgRewindBase
 
 
@@ -658,6 +659,30 @@ class PgRewindTest(PgRewindBase):
                         SELECT count(*) FROM o_test o FULL JOIN h_test h USING (id)
                             WHERE o.val IS DISTINCT FROM h.val
                     """), [(0, )])
+
+	def test_pg_rewind_source_pgdata_tablespace(self):
+		"""
+        OrioleDB data in a tablespace, rewound from the data directory of a
+        cleanly shut down source.
+        """
+		with self.node as master:
+			master.append_conf(allow_in_place_tablespaces=True)
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica_sql, master_sql = self.divergence_sql('o_test')
+				self.rewind_diverged(
+				    master,
+				    replica, [
+				        "CREATE TABLESPACE o_ts LOCATION '';",
+				        "SET default_tablespace = o_ts;" +
+				        self.create_table_sql('o_test', 10000)
+				    ],
+				    replica_sql,
+				    master_sql,
+				    source_pgdata=True)
+				self.assertEqual(self.table_digest(master, 'o_test'),
+				                 self.table_digest(replica, 'o_test'))
 
 	def test_pg_rewind_large_divergence(self):
 		"""

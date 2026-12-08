@@ -20,7 +20,8 @@ from testgres.consts import PG_AUTO_CONF_FILE
 from testgres.enums import NodeStatus
 from sys import platform
 
-from .base_test import BaseTest, generate_string
+from .base_test import BaseTest, generate_string, ThreadQueryExecutor, \
+    wait_checkpointer_stopevent, wait_stopevent
 from .pg_rewind_base import PgRewindBase, REWIND_KEYS_WARNING
 
 
@@ -618,6 +619,85 @@ class PgRewindInProgressTest(PgRewindBase):
 					                 self.table_digest(second, 'o_test'))
 				finally:
 					second.cleanup()
+
+	def test_pg_rewind_in_progress_joint_commit(self):
+		"""
+        A transaction changes an OrioleDB table and a heap table, and the
+        fork falls between its OrioleDB joint commit record and the builtin
+        commit record.  The promoted replica has the joint commit but no
+        builtin commit, so it rolls the transaction back and must log its
+        keys; the master commits it.
+        """
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = true")
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(
+				    self.create_table_sql('o_test', 1000) +
+				    self.create_table_sql('h_test', 1000, 'heap'))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+
+				con = master.connect()
+				pid = con.execute("SELECT pg_backend_pid()")[0][0]
+				con.begin()
+				for t in ('o_test', 'h_test'):
+					con.execute(
+					    f"UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT")
+				master.safe_psql(
+				    "SELECT pg_stopevent_set('joint_commit_written', 'true')")
+				commit = ThreadQueryExecutor(con, "COMMIT")
+				commit.start()
+				wait_stopevent(master, pid)
+				master.safe_psql("SELECT pg_switch_wal()")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT")
+				master.safe_psql(
+				    "SELECT pg_stopevent_reset('joint_commit_written')")
+				commit.join()
+				con.close()
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'trx'")[0][0], 100)
+				self.assertTrue(self.divergence_keys(replica))
+
+				self.rewind_and_follow(master, replica)
+				for node in (master, replica):
+					for t in ('o_test', 'h_test'):
+						self.assertEqual(
+						    node.execute(f"SELECT count(*), count(*) FILTER "
+						                 f"(WHERE val = 'orig') FROM {t}")[0],
+						    (1000, 1000))
+
+	def test_pg_rewind_source_pgdata_in_progress_trx(self):
+		"""
+        A transaction in progress at the fork, rewound from the data
+        directory of a cleanly shut down source: the OrioleDB files are
+        copied in full.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    source_pgdata=True)
+				self.assert_same_tables(master, replica)
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica, row_level=False)
 
 	def test_pg_rewind_keys_removed_with_wal(self):
 		"""

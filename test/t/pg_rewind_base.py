@@ -20,7 +20,8 @@ from testgres.consts import PG_AUTO_CONF_FILE
 from testgres.enums import NodeStatus
 from sys import platform
 
-from .base_test import BaseTest, generate_string
+from .base_test import BaseTest, generate_string, ThreadQueryExecutor, \
+    wait_checkpointer_stopevent, wait_stopevent
 
 REWIND_KEYS_WARNING = "Target and source servers don't have the OrioleDB rewind keys"
 
@@ -34,7 +35,8 @@ class PgRewindBase(BaseTest):
 	              rewind_log_file=None,
 	              extension_option="--extension",
 	              source_pgdata=None,
-	              expect_error=False):
+	              expect_error=False,
+	              kill_after_rewind_file=False):
 		if platform == "darwin":
 			dlsuffix = 'dylib'
 		elif platform == "win32":
@@ -68,6 +70,10 @@ class PgRewindBase(BaseTest):
 		                           stdout=subprocess.PIPE,
 		                           stderr=subprocess.PIPE)
 
+		if kill_after_rewind_file:
+			self.kill_after_rewind_file(process, target)
+			expect_error = True
+
 		# wait until it finishes and get stdout and stderr
 		out, err = process.communicate()
 		if (verbose == True):
@@ -82,6 +88,17 @@ class PgRewindBase(BaseTest):
 		else:
 			self.assertEqual(process.returncode, 0)
 		return process.returncode, out, err
+
+	def kill_after_rewind_file(self, process, target):
+		"""
+        SIGKILL pg_rewind as soon as the plugin has written the rewind file,
+        before pg_rewind updates the target's files.
+        """
+		rewind = os.path.join(target, 'orioledb_data', 'rewind')
+		while process.poll() is None and not os.path.exists(rewind):
+			pass
+		self.assertIsNone(process.poll(), "pg_rewind ended before the kill")
+		process.kill()
 
 	def pg_rewind_master(self,
 	                     master: testgres.PostgresNode,
@@ -248,7 +265,8 @@ class PgRewindBase(BaseTest):
 	                           setup_sql,
 	                           trx_sql,
 	                           committed_sql=None,
-	                           before_rewind=None):
+	                           before_rewind=None,
+	                           source_pgdata=False):
 		"""
         Run setup_sql on the master and stream it to the replica.  Then run
         trx_sql in a transaction that is still in progress when the replica
@@ -281,7 +299,7 @@ class PgRewindBase(BaseTest):
 		con.close()
 		if before_rewind:
 			before_rewind()
-		return self.rewind_and_follow(master, replica)
+		return self.rewind_and_follow(master, replica, source_pgdata)
 
 	def rewind_and_follow(self,
 	                      master: testgres.PostgresNode,
@@ -532,16 +550,23 @@ class PgRewindBase(BaseTest):
 			self.assertEqual(self.table_digest(master, table),
 			                 self.table_digest(replica, table))
 
-	def exercise_rewound(self, master, replica, tables=('o_test', )):
+	def exercise_rewound(self,
+	                     master,
+	                     replica,
+	                     tables=('o_test', ),
+	                     row_level=True):
 		"""
         The rewind leaves the undo metadata of the target as it is and only
         reseeds its xid horizons.  The rewound master follows the source:
         check it stays consistent through the source's new transactions (their
         oxids may be below what the target used), a restartpoint, a crash
         restart, a promotion with rollbacks and another crash restart.
+        row_level is false for a stopped source, whose OrioleDB files are
+        copied in full.
         """
-		with open(master.pg_log_file, 'r') as log_file:
-			self.assertIn('orioledb rewind ended', log_file.read())
+		if row_level:
+			with open(master.pg_log_file, 'r') as log_file:
+				self.assertIn('orioledb rewind ended', log_file.read())
 		self.assert_same_tables(master, replica, tables)
 		self.check_tbl(replica)
 		self.check_horizons_order(master)

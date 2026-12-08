@@ -20,7 +20,8 @@ from testgres.consts import PG_AUTO_CONF_FILE
 from testgres.enums import NodeStatus
 from sys import platform
 
-from .base_test import BaseTest, generate_string
+from .base_test import BaseTest, generate_string, ThreadQueryExecutor, \
+    wait_checkpointer_stopevent, wait_stopevent
 from .pg_rewind_base import PgRewindBase
 
 
