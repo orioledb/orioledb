@@ -7,3 +7,8 @@ CREATE FUNCTION orioledb_test_corrupt_toast(relid oid, mode text)
 RETURNS int4
 AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
+
+CREATE FUNCTION orioledb_flush_local_wal()
+RETURNS void
+AS 'MODULE_PATHNAME'
+VOLATILE LANGUAGE C;
