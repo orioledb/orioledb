@@ -337,6 +337,60 @@ class PgRewindSysTreesTest(PgRewindBase):
 						con.close()
 					self.assertEqual(results[0], results[1])
 
+	def check_composite_type_refreshed(self, source_adds, target_adds):
+		"""
+        Both sides add attributes to a composite type an index uses and then
+        rename one, after the fork.  Adding does not touch the class cache
+        entry of the type, renaming rebuilds it from the whole type, so its
+        length now depends on the number of attributes: one chunk on one
+        side, many on the other.
+        """
+
+		def alter(adds, prefix):
+			return ("".join(f"ALTER TYPE ct ADD ATTRIBUTE {prefix}{i} int;"
+			                for i in range(adds)) +
+			        f"ALTER TYPE ct RENAME ATTRIBUTE {prefix}0 TO {prefix}_r;")
+
+		class_rows = ("SELECT k->'key'->>'chunknum' "
+		              "FROM orioledb_sys_tree_rows(8) k WHERE "
+		              "NOT (k->'tupHdr'->>'deleted')::bool AND "
+		              "(k->'key'->'keys'->>0)::oid = "
+		              "(SELECT typrelid FROM pg_type WHERE typname = 'ct') "
+		              "ORDER BY 1")
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TYPE ct AS (a int, b text);"
+				    "CREATE TABLE ct_t (id int PRIMARY KEY, c ct) "
+				    "USING orioledb;"
+				    "CREATE INDEX ct_t_c ON ct_t (c);"
+				    "INSERT INTO ct_t SELECT i, ROW(mod(i * 7, 50), 'b' || i)::ct "
+				    "FROM generate_series(1, 200) i;"
+				], [alter(source_adds, 's')],
+				                     [alter(target_adds, 't'), "CHECKPOINT;"])
+				self.assertEqual(master.execute(class_rows),
+				                 replica.execute(class_rows))
+				self.check_follows(master, replica, ('ct_t', ), [
+				    "INSERT INTO ct_t SELECT i, NULL "
+				    "FROM generate_series(201, 240) i;"
+				])
+				queries = [
+				    "SELECT id FROM ct_t ORDER BY c, id",
+				    "SELECT id FROM ct_t WHERE c IS NOT NULL ORDER BY c, id"
+				]
+				self.check_scans_agree(master, queries)
+				for query in queries:
+					self.assertEqual(master.execute(query),
+					                 replica.execute(query), query)
+
+	def test_pg_rewind_sys_trees_composite_type_bigger_on_target(self):
+		self.check_composite_type_refreshed(source_adds=1, target_adds=150)
+
+	def test_pg_rewind_sys_trees_composite_type_bigger_on_source(self):
+		self.check_composite_type_refreshed(source_adds=150, target_adds=1)
+
 	def test_pg_rewind_sys_trees_in_progress_ddl(self):
 		"""
         A transaction open at the fork changes a table definition and
