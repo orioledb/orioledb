@@ -11,8 +11,10 @@
 #include "port/pg_crc32c.h"
 #include "checkpoint/control.h"
 
+#include "access/rmgr.h"
 #include "access/transam.h"
 #include "access/xlogreader.h"
+#include "catalog/pg_control.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
 #include "fe_utils/string_utils.h"
@@ -71,11 +73,32 @@ typedef struct OrioledbKeyMap
 	 * records of the attempt being read.
 	 */
 	XLogRecPtr	divergerec;
+
+	/*
+	 * The last common checkpoint and its redo pointer, read from its record.
+	 * Recovery of the rewound target starts there.
+	 */
+	XLogRecPtr	startpoint;
+	XLogRecPtr	startRedo;
+
 	StringInfo	rewind_keys;
 	bool		rewind_keys_found;
+
+	/*
+	 * SYS_TREES_O_INDICES entries the target's WAL deletes.  The source sends
+	 * the whole tree of such an index, because the target may have dropped
+	 * it.
+	 */
+	OIndexChunkKey *deleted_indices;
+	int			ndeleted_indices;
+	int			deleted_indices_allocated;
 }			OrioledbKeyMap;
 
 static void orioledb_tree_add(OrioledbTree * tree, OrioledbKey * key);
+static bool is_o_indices_tree(OrioledbTreeKey * tree_key);
+static void mark_target_indices(OrioledbKeyMap * map);
+static void remember_deleted_index(OrioledbKeyMap * map, char *data,
+								   uint32 len);
 
 static char copy_header[11] = "PGCOPY\n\377\r\n\0";
 
@@ -98,8 +121,14 @@ create_orioledb_key_map(void)
 	result->minReplayXid = InvalidOXid;
 	result->fill_map = false;
 	result->divergerec = InvalidXLogRecPtr;
+	result->startpoint = InvalidXLogRecPtr;
+	result->startRedo = InvalidXLogRecPtr;
 	result->rewind_keys = NULL;
 	result->rewind_keys_found = false;
+	result->deleted_indices_allocated = 8;
+	result->ndeleted_indices = 0;
+	result->deleted_indices = palloc(sizeof(OIndexChunkKey) *
+									 result->deleted_indices_allocated);
 	result->trees = palloc0(sizeof(OrioledbTree) * result->allocated);
 	return result;
 }
@@ -338,78 +367,6 @@ serialize_key_map(StringInfo str, OrioledbKeyMap * map)
 	appendHton16StringInfo(str, -1);
 }
 
-static void
-run_pg_ctl(const char *argv0, const char *target_args[])
-{
-#define PGCTL_VERSIONSTR "pg_ctl (PostgreSQL) " PG_VERSION "\n"
-	PQExpBuffer cmd;
-	int			ret;
-	char		exec_path[MAXPGPATH + 1];
-	const char *progname;
-	const char **target_arg;
-
-	progname = get_progname(argv0);
-
-	if ((ret = find_other_exec(argv0, "pg_ctl",
-							   PGCTL_VERSIONSTR,
-							   exec_path)) < 0)
-	{
-		char		full_path[MAXPGPATH];
-
-		if (find_my_exec(argv0, full_path) < 0)
-			strlcpy(full_path, progname, sizeof(full_path));
-
-		if (ret == -1)
-			pg_fatal("The program \"%s\" is needed by %s but was not found in the\n"
-					 "same directory as \"%s\".\n"
-					 "Check your installation.",
-					 "postgres", progname, full_path);
-		else
-			pg_fatal("The program \"%s\" was found by \"%s\"\n"
-					 "but was not the same version as %s.\n"
-					 "Check your installation.",
-					 "postgres", full_path, progname);
-	}
-
-	cmd = createPQExpBuffer();
-	appendShellString(cmd, exec_path);
-	for (target_arg = target_args; *target_arg; target_arg++)
-	{
-		appendPQExpBufferChar(cmd, ' ');
-		appendShellString(cmd, *target_arg);
-	}
-
-	pg_log_debug("executing \"%s\"", cmd->data);
-	if (system(cmd->data) != 0)
-		pg_fatal("failed command: %s", cmd->data);
-	destroyPQExpBuffer(cmd);
-}
-
-static void
-start_target_postgres(const char *argv0, const char *datadir)
-{
-	const char **pg_ctl_args;
-	char	   *orioledb_rewind_log;
-	const char *log_file;
-
-	orioledb_rewind_log = getenv("ORIOLEDB_REWIND_LOG");
-	log_file = orioledb_rewind_log ? orioledb_rewind_log : DEVNULL;
-	pg_ctl_args =
-		(const char *[])
-	{
-		"start", "-D", datadir, "-l", log_file, NULL
-	};
-	run_pg_ctl(argv0, pg_ctl_args);
-}
-
-static void
-stop_target_postgres(const char *argv0, const char *datadir)
-{
-	const char *args[] = {"stop", "-D", datadir, NULL};
-
-	run_pg_ctl(argv0, args);
-}
-
 /*
  * Runs a command.
  * In the event of a failure, exit immediately.
@@ -547,59 +504,6 @@ libpq_function_copy_out(PGconn * connection, const char *query,
 	}
 }
 
-typedef struct TargetInfo
-{
-	long		port;
-	bool		is_tcp;
-	char		host[FLEXIBLE_ARRAY_MEMBER];
-}			TargetInfo;
-
-static TargetInfo *
-get_target_info(const char *datadir)
-{
-	FILE	   *postmaster_pid_file;
-	long		port = 0;
-	TargetInfo *info = NULL;
-	char		fullpath[MAXPGPATH];
-
-#define			MAX_LINE 1024
-	char		buffer[MAX_LINE];
-	int			linenum;
-
-	snprintf(fullpath, sizeof(fullpath), "%s/%s", datadir, "postmaster.pid");
-	if ((postmaster_pid_file = fopen(fullpath, "r")) == NULL)
-		pg_fatal("could not open file \"%s\" for reading: %m",
-				 fullpath);
-	linenum = 0;
-	while (fgets(buffer, MAX_LINE, postmaster_pid_file))
-	{
-		if (linenum == 3)
-			port = strtol(buffer, NULL, 10);
-		else if (linenum == 4 || linenum == 5)
-		{
-			int			len = strnlen(buffer, MAX_LINE);
-
-			if (buffer[len - 1] == '\n')
-				buffer[len - 1] = '\0';
-			len--;
-			if (len > 0)
-			{
-				info = palloc0(offsetof(TargetInfo, host) + (len + 1));
-				info->is_tcp = linenum == 5;
-				Assert(port != 0);
-				info->port = port;
-				strncpy(info->host, buffer, len);
-				break;
-			}
-		}
-		linenum++;
-	}
-
-	fclose(postmaster_pid_file);
-	Assert(info);
-	return info;
-}
-
 static bool
 libpq_is_orioledb_available(PGconn * connection, bool target)
 {
@@ -621,26 +525,6 @@ libpq_is_orioledb_available(PGconn * connection, bool target)
 }
 
 static bool
-libpq_is_readonly(PGconn * connection, bool target)
-{
-	bool		result = true;
-	PGresult   *res;
-
-	res = PQexec(connection, "SHOW transaction_read_only;");
-	if (PQresultStatus(res) != PGRES_TUPLES_OK)
-		result = false;
-	else
-	{
-		result = strcmp(PQgetvalue(res, 0, 0), "on") == 0;
-	}
-	PQclear(res);
-
-	if (result)
-		pg_log_debug("%s is in read-only mode", target ? "target" : "source");
-	return result;
-}
-
-static bool
 libpq_is_orioledb_installed(PGconn * connection, bool target)
 {
 	bool		result = true;
@@ -658,63 +542,6 @@ libpq_is_orioledb_installed(PGconn * connection, bool target)
 		pg_log_debug("extension 'orioledb' is not installed on %s",
 					 target ? "target" : "source");
 	return result;
-}
-
-static bool
-sort_rows_on_target(OrioledbKeyMap * orioledb_map, const char *argv0,
-					const char *datadir, bool debug, StringInfo result)
-{
-	PGconn	   *target_conn;
-	StringInfo	str;
-	PGresult   *res;
-	TargetInfo *target_info;
-	bool		sorted = false;
-
-	start_target_postgres(argv0, datadir);
-	str = makeStringInfo();
-	target_info = get_target_info(datadir);
-	appendStringInfo(str, "host='%s' port=%ld dbname=template1",
-					 target_info->host,
-					 target_info->port);
-	target_conn = PQconnectdb(str->data);
-	if (PQstatus(target_conn) == CONNECTION_BAD)
-		pg_fatal("%s: %s",
-				 str->data,
-				 PQerrorMessage(target_conn));
-	pfree(target_info);
-	pfree(str->data);
-	pfree(str);
-
-	if (libpq_is_orioledb_available(target_conn, true) &&
-		!libpq_is_readonly(target_conn, true))
-	{
-		res = PQexec(target_conn, "CREATE EXTENSION orioledb;");
-		if (PQresultStatus(res) != PGRES_COMMAND_OK)
-			pg_fatal("could not create extension on target: %d: %s",
-					 PQresultStatus(res),
-					 PQresultErrorMessage(res));
-		PQclear(res);
-
-		str = makeStringInfo();
-		serialize_key_map(str, orioledb_map);
-		libpq_create_table_and_copy_data(target_conn, str, true);
-		pfree(str->data);
-		pfree(str);
-		libpq_function_copy_out(target_conn,
-								"public.orioledb_pg_rewind_sorted_keys("
-								"'target_keys'::regclass)",
-								result);
-
-		res = PQexec(target_conn, "DROP EXTENSION orioledb;");
-		if (PQresultStatus(res) != PGRES_COMMAND_OK)
-			pg_fatal("could not drop extension on target: %s",
-					 PQresultErrorMessage(res));
-		PQclear(res);
-		sorted = true;
-	}
-
-	stop_target_postgres(argv0, datadir);
-	return sorted;
 }
 
 static void
@@ -744,16 +571,19 @@ write_binary(int fd, char *path, const void *buf, size_t nbyte)
 }
 
 /*
- * Read the target's orioledb_data/control file and extract lastXid.
- * Returns InvalidOXid if the file cannot be read or CRC is invalid.
+ * Read the target's orioledb_data/control file and extract lastXid and the
+ * checkpoint number.  Returns InvalidOXid and sets the number to 0 if the
+ * file cannot be read or CRC is invalid.
  */
 static OXid
-read_target_last_xid(const char *datadir_target)
+read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
 {
 	char		path[MAXPGPATH];
 	int			fd;
 	CheckpointControl control;
 	pg_crc32c	expected_crc;
+
+	*checkpointNumber = 0;
 
 	snprintf(path, sizeof(path), "%s/orioledb_data/control", datadir_target);
 
@@ -786,101 +616,26 @@ read_target_last_xid(const char *datadir_target)
 		return InvalidOXid;
 	}
 
+	*checkpointNumber = control.lastCheckpointNumber;
 	return control.lastXid;
-}
-
-static void
-patch_orioledb_control_file(const char *datadir, OXid divXid)
-{
-	char		path[MAXPGPATH];
-	int			fd;
-	CheckpointControl control;
-	pg_crc32c	expected_crc;
-
-	snprintf(path, sizeof(path), "%s/orioledb_data/control", datadir);
-
-	fd = open(path, O_RDWR | PG_BINARY);
-	if (fd < 0)
-	{
-		pg_log_debug("could not open orioledb control file \"%s\" for patching: %m", path);
-		return;
-	}
-
-	if (read(fd, &control, sizeof(CheckpointControl)) != sizeof(CheckpointControl))
-	{
-		pg_log_debug("could not read orioledb control file \"%s\": %m", path);
-		close(fd);
-		return;
-	}
-
-	/* Verify CRC before modifying */
-	expected_crc = control.crc;
-	INIT_CRC32C(control.crc);
-	COMP_CRC32C(control.crc,
-				(char *) &control,
-				offsetof(CheckpointControl, crc));
-	FIN_CRC32C(control.crc);
-
-	if (!EQ_CRC32C(expected_crc, control.crc))
-	{
-		pg_log_debug("orioledb control file \"%s\" has invalid CRC, skipping patch", path);
-		close(fd);
-		return;
-	}
-
-	/*
-	 * Patch xid retain range to divXid so that globalXmin/runXmin are
-	 * initialized to a value <= the divergence point xmin, allowing WAL
-	 * replay to proceed without asserting xmin >= globalXmin.
-	 *
-	 * divXid is the xmin from the last commit/rollback record at or before
-	 * the divergence point, so it is safe to use as both Xmin and Xmax:
-	 * recovery will advance these forward as it replays WAL.
-	 */
-	control.checkpointRetainXmin = divXid;
-	control.checkpointRetainXmax = divXid;
-	control.lastXid = divXid;
-
-	/* Recompute CRC */
-	INIT_CRC32C(control.crc);
-	COMP_CRC32C(control.crc,
-				(char *) &control,
-				offsetof(CheckpointControl, crc));
-	FIN_CRC32C(control.crc);
-
-	if (lseek(fd, 0, SEEK_SET) < 0)
-	{
-		pg_log_debug("could not seek orioledb control file \"%s\": %m", path);
-		close(fd);
-		return;
-	}
-
-	write_binary(fd, path, &control, sizeof(CheckpointControl));
-
-	if (close(fd) != 0)
-		pg_fatal("could not close orioledb control file \"%s\": %m", path);
-
-	pg_log_debug("patched orioledb control file: checkpointRetainXmin/Xmax/lastXid -> %lu",
-				 (unsigned long) divXid);
 }
 
 static void
 orioledb_process_row_map(OrioledbKeyMap * orioledb_map, const char *argv0,
 						 const char *datadir, bool debug, PGconn * conn,
-						 XLogRecPtr startpoint, OXid lastXid)
+						 XLogRecPtr startpoint, XLogRecPtr startRedo,
+						 OXid lastXid, uint32 checkpointNumber)
 {
 	StringInfo	str;
 	int			fd = -1;
 	char		path[MAXPGPATH] = "";
 	uint32		datalen;
-	bool		sorted;
 
 	str = makeStringInfo();
-	pg_log_debug("Sorting rows on target");
-	sorted = sort_rows_on_target(orioledb_map, argv0, datadir, debug, str);
+	mark_target_indices(orioledb_map);
+	serialize_key_map(str, orioledb_map);
 
-	if (sorted &&
-		libpq_is_orioledb_available(conn, false) &&
+	if (libpq_is_orioledb_available(conn, false) &&
 		libpq_is_orioledb_installed(conn, false))
 	{
 		pg_log_debug("Copying sorted rows to source");
@@ -905,6 +660,8 @@ orioledb_process_row_map(OrioledbKeyMap * orioledb_map, const char *argv0,
 
 		write_binary(fd, path, &startpoint, sizeof(XLogRecPtr));
 		write_binary(fd, path, &lastXid, sizeof(OXid));
+		write_binary(fd, path, &checkpointNumber, sizeof(uint32));
+		write_binary(fd, path, &startRedo, sizeof(XLogRecPtr));
 		write_binary(fd, path, str->data, datalen);
 
 		if (close(fd) != 0)
@@ -913,7 +670,6 @@ orioledb_process_row_map(OrioledbKeyMap * orioledb_map, const char *argv0,
 		pfree(str->data);
 		pfree(str);
 	}
-	patch_orioledb_control_file(datadir, lastXid);
 }
 
 /* Read u32 by address, advance the address on sizeof(u32).  */
@@ -995,6 +751,13 @@ add_rewind_key_entries(OrioledbKeyMap * map, char *ptr, char *end,
 		map->tree_key = tree_key;
 		orioledb_key_map_add_key(map,
 								 create_orioledb_key(len, ptr, formatFlags));
+
+		/*
+		 * A transaction open at the fork may have dropped the index on the
+		 * target before the last common checkpoint, where the target's WAL
+		 * scan does not look.
+		 */
+		remember_deleted_index(map, ptr, len);
 		ptr += len;
 		nkeys++;
 	}
@@ -1111,6 +874,89 @@ add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn)
 				 "for divergence point %s", switchpoint);
 }
 
+static bool
+is_o_indices_tree(OrioledbTreeKey * tree_key)
+{
+	return tree_key->datoid == SYS_TREES_DATOID &&
+		tree_key->reloid == SYS_TREES_O_INDICES;
+}
+
+/*
+ * Remembers an entry of SYS_TREES_O_INDICES, the tree of map->tree_key, whose
+ * index the target may have dropped.
+ */
+static void
+remember_deleted_index(OrioledbKeyMap * map, char *data, uint32 len)
+{
+	if (!is_o_indices_tree(&map->tree_key) || len < sizeof(OIndexChunkKey))
+		return;
+
+	if (map->ndeleted_indices == map->deleted_indices_allocated)
+	{
+		map->deleted_indices_allocated *= 2;
+		map->deleted_indices = repalloc(map->deleted_indices,
+										sizeof(OIndexChunkKey) *
+										map->deleted_indices_allocated);
+	}
+	memcpy(&map->deleted_indices[map->ndeleted_indices++], data,
+		   sizeof(OIndexChunkKey));
+}
+
+/*
+ * Appends to every SYS_TREES_O_INDICES key whether its index may still exist
+ * on the target: not if the target's WAL deletes an entry of that index.
+ * Then the source sends the whole tree.  That is a superset when the index
+ * does exist on the target (the deletion was rolled back, or the entry was
+ * written again): the target upserts the source's rows.
+ */
+static void
+mark_target_indices(OrioledbKeyMap * map)
+{
+	int			i;
+
+	for (i = 0; i < map->ntrees; i++)
+	{
+		OrioledbTree *tree = &map->trees[i];
+		uint32		j;
+
+		if (!is_o_indices_tree(&tree->tree_key))
+			continue;
+
+		for (j = 0; j < tree->nkeys; j++)
+		{
+			OrioledbKey *key = tree->keys[j];
+			OrioledbKey *marked;
+			OIndexChunkKey ix_key;
+			uint8		exists = true;
+			int			k;
+
+			if (key->dataLength < sizeof(OIndexChunkKey))
+				pg_fatal("invalid OrioleDB index entry key of length %u",
+						 key->dataLength);
+			memcpy(&ix_key, key->data, sizeof(OIndexChunkKey));
+			for (k = 0; k < map->ndeleted_indices; k++)
+			{
+				OIndexChunkKey *deleted = &map->deleted_indices[k];
+
+				if (deleted->type == ix_key.type &&
+					memcmp(&deleted->oids, &ix_key.oids, sizeof(ORelOids)) == 0)
+				{
+					exists = false;
+					break;
+				}
+			}
+
+			marked = palloc0(offsetof(OrioledbKey, data) + key->dataLength + 1);
+			marked->tupleFormatFlags = key->tupleFormatFlags;
+			marked->dataLength = key->dataLength + 1;
+			memcpy(marked->data, key->data, key->dataLength);
+			marked->data[key->dataLength] = (char) exists;
+			pfree(key);
+			tree->keys[j] = marked;
+		}
+	}
+}
+
 static WalParseResult
 pg_rewind_check_version(const WalReaderState *r)
 {
@@ -1180,6 +1026,10 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 				 * read_two_tuples
 				 */
 				Assert(!rec->u.modify.read_two_tuples);
+				if (orioledb_map->fill_map && rec->type == WAL_REC_DELETE)
+					remember_deleted_index(orioledb_map,
+										   rec->u.modify.t1.data,
+										   rec->u.modify.len1);
 				if (orioledb_map->fill_map)
 				{
 					OrioledbKey *key;
@@ -1247,9 +1097,19 @@ static void
 extract_row_info(XLogReaderState *record, void *arg)
 {
 	RmgrId		rmid = XLogRecGetRmid(record);
+	OrioledbKeyMap *map = (OrioledbKeyMap *) arg;
+	uint8		info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
 
-	if (rmid == ORIOLEDB_RMGR_ID &&
-		(XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+	if (rmid == RM_XLOG_ID && record->ReadRecPtr == map->startpoint &&
+		(info == XLOG_CHECKPOINT_SHUTDOWN || info == XLOG_CHECKPOINT_ONLINE))
+	{
+		CheckPoint	checkpoint;
+
+		memcpy(&checkpoint, XLogRecGetData(record), sizeof(CheckPoint));
+		map->startRedo = checkpoint.redo;
+	}
+	else if (rmid == ORIOLEDB_RMGR_ID &&
+			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
 		extract_rewind_keys(record, (OrioledbKeyMap *) arg);
 	/* Only containers carry changes */
 	else if (rmid == ORIOLEDB_RMGR_ID &&
@@ -1286,6 +1146,7 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	OrioledbKeyMap *orioledb_map;
 	PGconn	   *source_conn;
 	OXid		targetLastXid;
+	uint32		targetCheckpointNumber;
 
 	/*
 	 * The row-level rewind below fetches new row versions from a running
@@ -1308,14 +1169,19 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 		pg_fatal("%s", PQerrorMessage(source_conn));
 
 	/* Read target's control file NOW, before source files overwrite it */
-	targetLastXid = read_target_last_xid(datadir_target);
+	targetLastXid = read_target_last_xid(datadir_target,
+										 &targetCheckpointNumber);
 	pg_log_debug("target lastXid from control file: %lu",
 				 (unsigned long) targetLastXid);
 
 	orioledb_map->fill_map = true;
 	orioledb_map->divergerec = divergerec;
+	orioledb_map->startpoint = startpoint;
 	SimpleXLogRead(datadir_target, startpoint, tliIndex, endpoint,
 				   restoreCommand, extract_row_info, orioledb_map);
+	if (XLogRecPtrIsInvalid(orioledb_map->startRedo))
+		pg_fatal("could not read the last common checkpoint record at %X/%X",
+				 LSN_FORMAT_ARGS(startpoint));
 	add_divergence_rewind_keys(orioledb_map, source_conn);
 
 	/*
@@ -1354,8 +1220,8 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	if (debug)
 		orioledb_key_map_print(orioledb_map);
 	orioledb_process_row_map(orioledb_map, argv0, datadir_target, debug,
-							 source_conn, startpoint,
-							 orioledb_map->divXid);
+							 source_conn, startpoint, orioledb_map->startRedo,
+							 orioledb_map->divXid, targetCheckpointNumber);
 	free_orioledb_key_map(orioledb_map);
 	PQfinish(source_conn);
 

@@ -70,3 +70,4 @@ unique_page_unlocked
 evict_before_invalidation
 index_build_flush_root_split
 before_wal_after_commit
+joint_commit_written
