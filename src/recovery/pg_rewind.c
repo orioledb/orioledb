@@ -82,6 +82,14 @@ typedef struct KeyIterator
 	BTreeIterator *iter;
 } KeyIterator;
 
+/* Indexes the source sends whole trees of, see process_key() */
+typedef struct RevivedIndices
+{
+	OIndexChunkKey *keys;
+	uint32		nkeys;
+	uint32		allocated;
+} RevivedIndices;
+
 static BTreeDescr *cmp_tree_desc;
 
 static void
@@ -365,8 +373,32 @@ free_key_iterator(KeyIterator *it)
 }
 
 static void
+add_revived_index(RevivedIndices *revived, OIndexChunkKey *ix_key)
+{
+	uint32		i;
+
+	/* An index has several entries if its definition has several chunks */
+	for (i = 0; i < revived->nkeys; i++)
+	{
+		if (revived->keys[i].type == ix_key->type &&
+			memcmp(&revived->keys[i].oids, &ix_key->oids,
+				   sizeof(ORelOids)) == 0)
+			return;
+	}
+	if (revived->nkeys == revived->allocated)
+	{
+		revived->allocated = revived->allocated ? revived->allocated * 2 : 4;
+		revived->keys = revived->keys ?
+			repalloc(revived->keys,
+					 sizeof(OIndexChunkKey) * revived->allocated) :
+			palloc(sizeof(OIndexChunkKey) * revived->allocated);
+	}
+	revived->keys[revived->nkeys++] = *ix_key;
+}
+
+static void
 process_key(StringInfo str, KeyArrayElement *old_key,
-			KeyIterator *it, BTreeDescr *td)
+			KeyIterator *it, BTreeDescr *td, RevivedIndices *revived)
 {
 	bool		found = false;
 	OTuple		old_tup = {.data = old_key->data,
@@ -404,10 +436,8 @@ process_key(StringInfo str, KeyArrayElement *old_key,
 				sizeof(uint8);
 			uint8		target_found = *(uint8 *) found_ptr;
 
-			if (target_found)
-				appendHton32StringInfo(str, 0);
-			else
-				append_revived_tree(str, (OIndexChunkKey *) old_key->data);
+			if (!target_found)
+				add_revived_index(revived, (OIndexChunkKey *) old_key->data);
 		}
 		key_iterator_iterate(it);
 	}
@@ -419,6 +449,146 @@ process_key(StringInfo str, KeyArrayElement *old_key,
 		append_tuple(str, old_key->tupleFormatFlags,
 					 old_key->data, old_key->dataLength, &deleted);
 	}
+}
+
+/*
+ * Whether two chunk keys of SYS_TREES_O_TABLES or SYS_TREES_O_INDICES belong to
+ * the same entry, i.e. differ at most in the chunk number.
+ */
+static bool
+same_entry_chunk_key(BTreeDescr *td, int sys_tree_num, Pointer a, Pointer b)
+{
+	union
+	{
+		OTableChunkKey table;
+		OIndexChunkKey index;
+	}			ka,
+				kb;
+	OTuple		ta = {.data = (Pointer) &ka},
+				tb = {.data = (Pointer) &kb};
+
+	if (sys_tree_num == SYS_TREES_O_TABLES)
+	{
+		memcpy(&ka.table, a, sizeof(OTableChunkKey));
+		memcpy(&kb.table, b, sizeof(OTableChunkKey));
+		kb.table.chunknum = ka.table.chunknum;
+	}
+	else
+	{
+		memcpy(&ka.index, a, sizeof(OIndexChunkKey));
+		memcpy(&kb.index, b, sizeof(OIndexChunkKey));
+		kb.index.chunknum = ka.index.chunknum;
+	}
+	return o_btree_cmp(td, &ta, BTreeKeyNonLeafKey,
+					   &tb, BTreeKeyNonLeafKey) == 0;
+}
+
+static uint32
+entry_chunknum(int sys_tree_num, Pointer key)
+{
+	if (sys_tree_num == SYS_TREES_O_TABLES)
+		return ((OTableChunkKey *) key)->chunknum;
+	return ((OIndexChunkKey *) key)->chunknum;
+}
+
+/*
+ * An entry of SYS_TREES_O_TABLES or SYS_TREES_O_INDICES is stored as chunks
+ * that an update overwrites in place, so the target's keys cover only the
+ * chunks its own WAL touched.  If the source's entry is longer, the rest of
+ * it would be missing, and the target would read a truncated definition when
+ * it starts, before replaying the source's WAL.  Add the keys of the source's
+ * other chunks of every entry that has a key.
+ *
+ * The keys must be sorted: the chunks of an entry are adjacent.  Returns the
+ * new number of keys, they need sorting again.
+ */
+static uint32
+add_entry_chunks(KeyArrayElement ***key_array_ptr, uint32 nkeys,
+				 BTreeDescr *td, int sys_tree_num)
+{
+	KeyArrayElement **key_array = *key_array_ptr;
+	size_t		klen = sys_tree_num == SYS_TREES_O_TABLES ?
+		sizeof(OTableChunkKey) : sizeof(OIndexChunkKey);
+	size_t		extra = sys_tree_num == SYS_TREES_O_INDICES ? 1 : 0;
+	uint32		total = nkeys;
+	uint32		allocated = nkeys;
+	uint32		i = 0;
+
+	while (i < nkeys)
+	{
+		uint32		end = i + 1;
+		uint32		j;
+		union
+		{
+			OTableChunkKey table;
+			OIndexChunkKey index;
+		}			bound;
+		BTreeIterator *iter;
+		OTuple		tup;
+
+		while (end < nkeys &&
+			   same_entry_chunk_key(td, sys_tree_num, key_array[i]->data,
+									key_array[end]->data))
+			end++;
+
+		memcpy(&bound, key_array[i]->data, klen);
+		if (sys_tree_num == SYS_TREES_O_TABLES)
+			bound.table.chunknum = 0;
+		else
+			bound.index.chunknum = 0;
+
+		iter = o_btree_iterator_create(td, &bound, BTreeKeyBound,
+									   &o_non_deleted_snapshot,
+									   ForwardScanDirection);
+		while (true)
+		{
+			uint32		chunknum;
+			bool		requested = false;
+
+			tup = o_btree_iterator_fetch(iter, NULL, NULL, BTreeKeyNone,
+										 true, NULL);
+			if (O_TUPLE_IS_NULL(tup))
+				break;
+			if (!same_entry_chunk_key(td, sys_tree_num, key_array[i]->data,
+									  tup.data))
+			{
+				pfree(tup.data);
+				break;
+			}
+
+			chunknum = entry_chunknum(sys_tree_num, tup.data);
+			for (j = i; j < end && !requested; j++)
+				requested = entry_chunknum(sys_tree_num,
+										   key_array[j]->data) == chunknum;
+			if (!requested)
+			{
+				KeyArrayElement *key;
+
+				if (total == allocated)
+				{
+					allocated *= 2;
+					key_array = repalloc(key_array,
+										 sizeof(KeyArrayElement *) * allocated);
+				}
+				key = palloc0(offsetof(KeyArrayElement, data) + klen + extra);
+				key->tupleFormatFlags = tup.formatFlags;
+				key->dataLength = klen + extra;
+				memcpy(key->data, tup.data, klen);
+
+				/* The same as the keys of the entry, see process_key() */
+				if (extra)
+					key->data[klen] =
+						key_array[i]->data[key_array[i]->dataLength - 1];
+				key_array[total++] = key;
+			}
+			pfree(tup.data);
+		}
+		btree_iterator_free(iter);
+		i = end;
+	}
+
+	*key_array_ptr = key_array;
+	return total;
 }
 
 static void
@@ -433,6 +603,7 @@ process_tree(StringInfo str, TableRow *row)
 	OTableDescr *descr = NULL;
 	OIndexDescr *indexDescr = NULL;
 	int			sys_tree_num = -1;
+	RevivedIndices revived = {0};
 
 	sys_tree_num = fill_descrs(row->oids, row->ix_type,
 							   &descr, &indexDescr);
@@ -456,20 +627,47 @@ process_tree(StringInfo str, TableRow *row)
 		cmp_tree_desc = td;
 		nkeys = sort_key_array(key_array, row->nkeys);
 
+		o_btree_load_shmem(td);
+
+		if (sys_tree_num == SYS_TREES_O_TABLES ||
+			sys_tree_num == SYS_TREES_O_INDICES)
+		{
+			nkeys = add_entry_chunks(&key_array, nkeys, td, sys_tree_num);
+			nkeys = sort_key_array(key_array, nkeys);
+		}
+
 		appendStringInfoChar(str, O_REWIND_FOUND);
 		appendHton32StringInfo(str, nkeys);
-
-		o_btree_load_shmem(td);
 
 		key_iter = create_key_iterator(td, key_array[0],
 									   key_array[nkeys - 1]);
 		for (i = 0; i < nkeys; i++)
 		{
-			process_key(str, key_array[i], key_iter, td);
+			process_key(str, key_array[i], key_iter, td, &revived);
 			pfree(key_array[i]);
 		}
 		pfree(key_array);
 		free_key_iterator(key_iter);
+
+		/*
+		 * The whole trees of the indexes the target may have dropped follow
+		 * all the entries of SYS_TREES_O_INDICES.  The target reads an index
+		 * entry to find its tree, which it can only do when all the chunks of
+		 * the entry are applied.
+		 */
+		if (sys_tree_num == SYS_TREES_O_INDICES)
+		{
+			appendHton32StringInfo(str, revived.nkeys);
+			for (i = 0; i < revived.nkeys; i++)
+			{
+				appendHton32StringInfo(str, revived.keys[i].type);
+				appendHton32StringInfo(str, revived.keys[i].oids.datoid);
+				appendHton32StringInfo(str, revived.keys[i].oids.reloid);
+				appendHton32StringInfo(str, revived.keys[i].oids.relnode);
+				appendHton32StringInfo(str, revived.keys[i].oids.spcoid);
+				append_revived_tree(str, &revived.keys[i]);
+			}
+		}
 	}
 	else
 	{
@@ -666,6 +864,93 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 }
 
 /*
+ * The trees replay_revived_indices() applied whole.  The later sections must
+ * not write them again: every rewind row runs under REWIND_OXID, so a second
+ * write of a key takes the finished row of the first for its own and rolls it
+ * back, with undo that may be gone already.
+ */
+static ORelOids *revived_trees = NULL;
+static uint32 nrevived_trees = 0;
+
+bool
+rewind_tree_revived(ORelOids oids)
+{
+	uint32		i;
+
+	for (i = 0; i < nrevived_trees; i++)
+	{
+		if (ORelOidsIsEqual(revived_trees[i], oids))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Applies the whole trees of the indexes that follow the rows of
+ * SYS_TREES_O_INDICES in the rewind file, see process_tree().  All the
+ * entries are applied by now, so an index entry is complete when it is read.
+ */
+static void
+replay_revived_indices(File rewind_file, char *read_buf, off_t *offset)
+{
+	uint32		nindices;
+	uint32		i;
+
+	if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32), *offset,
+				  WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not read the number of revived indexes "
+							   "from rewind file %s",
+							   FilePathName(rewind_file))));
+	*offset += sizeof(uint32);
+	nindices = pg_ntoh32(*(uint32 *) read_buf);
+	Assert(revived_trees == NULL);
+	revived_trees = palloc(sizeof(ORelOids) * Max(nindices, 1));
+
+	for (i = 0; i < nindices; i++)
+	{
+		uint32		ix_key[5];
+		uint32		nitems;
+		uint32		j;
+		ORelOids	oids;
+		OIndexDescr *indexDescr;
+
+		if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(ix_key), *offset,
+					  WAIT_EVENT_DATA_FILE_READ) != sizeof(ix_key))
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not read a revived index from "
+								   "rewind file %s",
+								   FilePathName(rewind_file))));
+		*offset += sizeof(ix_key);
+		memcpy(ix_key, read_buf, sizeof(ix_key));
+		oids.datoid = pg_ntoh32(ix_key[1]);
+		oids.reloid = pg_ntoh32(ix_key[2]);
+		oids.relnode = pg_ntoh32(ix_key[3]);
+		oids.spcoid = pg_ntoh32(ix_key[4]);
+
+		indexDescr = o_fetch_index_descr(oids, pg_ntoh32(ix_key[0]), false,
+										 NULL);
+		Assert(indexDescr);
+		revived_trees[nrevived_trees++] = oids;
+
+		if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32), *offset,
+					  WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not read the number of rows of a "
+								   "revived index (%u %u %u) from rewind "
+								   "file %s",
+								   oids.datoid, oids.reloid, oids.relnode,
+								   FilePathName(rewind_file))));
+		*offset += sizeof(uint32);
+		nitems = pg_ntoh32(*(uint32 *) read_buf);
+
+		for (j = 0; j < nitems; j++)
+			(void) replay_rewind_row(rewind_file, read_buf, offset,
+									 NULL, indexDescr, -1, true);
+	}
+}
+
+/*
  * Keys of the rows the promotion rolled back.
  *
  * At promotion recovery_finish() rolls back the transactions still in
@@ -699,8 +984,8 @@ static bool rewind_keys_captured = false;
 static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
 
 #define REWIND_KEYS_PART_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.part"
-/* Type, the four oids of the tree, format flags and key length */
-#define REWIND_KEY_ENTRY_HEADER_SIZE	(5 * sizeof(uint32) + sizeof(uint8) + sizeof(uint32))
+/* Type, the four oids of the tree, deleted, format flags and key length */
+#define REWIND_KEY_ENTRY_HEADER_SIZE	(5 * sizeof(uint32) + 2 * sizeof(uint8) + sizeof(uint32))
 #define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
 
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_keys);
@@ -765,6 +1050,8 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 	appendHton32StringInfo(rewind_keys, oids.reloid);
 	appendHton32StringInfo(rewind_keys, oids.relnode);
 	appendHton32StringInfo(rewind_keys, oids.spcoid);
+	/* pg_rewind revives an index whose entry the transaction deleted */
+	appendStringInfoChar(rewind_keys, (char) (action == BTreeOperationDelete));
 	appendStringInfoChar(rewind_keys, (char) key.formatFlags);
 	appendHton32StringInfo(rewind_keys, (uint32) len);
 	appendBinaryStringInfoNT(rewind_keys, key.data, len);
@@ -936,14 +1223,18 @@ rewind_keys_read_parts(void)
 		char		stop;
 		char		path[MAXPGPATH];
 		char	   *data;
-		uint64		len;
+		uint64		len = 0;
 
 		if (sscanf(de->d_name, "pg_rewind_keys.%d.part%c", &worker_id,
 				   &stop) != 1)
 			continue;
 		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", de->d_name);
 		data = rewind_keys_read_file(path, &len);
-		Assert(data != NULL);
+		/* Only this process removes the part files */
+		if (data == NULL)
+			ereport(FATAL,
+					(errcode_for_file_access(),
+					 errmsg("rewind keys file \"%s\" disappeared", path)));
 		appendBinaryStringInfoNT(rewind_keys, data, len);
 		pfree(data);
 	}
@@ -1352,11 +1643,31 @@ replay_rewind(void)
 
 			sys_tree_num = fill_descrs(cur_oids, ix_type, &descr, &indexDescr);
 
+			/*
+			 * Only read the rows of a revived tree.  A table whose primary
+			 * index is revived lost all its trees on the target (dropped or
+			 * rewritten), so they are all revived.  Revived secondary indexes
+			 * of other tables are skipped by apply_tbl_modify_record().
+			 */
+			if (indexDescr && sys_tree_num < 0 &&
+				rewind_tree_revived(indexDescr->oids))
+			{
+#ifdef USE_ASSERT_CHECKING
+				if (descr)
+				{
+					int			ix;
+
+					for (ix = 0; ix < descr->nIndices; ix++)
+						Assert(rewind_tree_revived(descr->indices[ix]->oids));
+				}
+#endif
+				descr = NULL;
+				indexDescr = NULL;
+			}
+
 			for (i = 0; i < nkeys; i++)
 			{
-				int			j;
 				int			row_header_size = sizeof(uint8);
-				OTuple		rewind_row = {0};
 
 				if (OFileRead(rewind_file, (Pointer) &read_buf,
 							  row_header_size, offset,
@@ -1374,45 +1685,13 @@ replay_rewind(void)
 
 				found = *((uint8 *) (read_buf));
 
-				rewind_row = replay_rewind_row(rewind_file, read_buf, &offset,
-											   descr, indexDescr,
-											   sys_tree_num, found);
-
-				if (sys_tree_num == SYS_TREES_O_INDICES && found)
-				{
-					uint32		ix_nitems;
-					OIndexChunkKey *ix_key;
-
-					ix_key = palloc0(sizeof(OIndexChunkKey));
-					memcpy(ix_key, rewind_row.data, sizeof(OIndexChunkKey));
-
-					indexDescr = o_fetch_index_descr(ix_key->oids,
-													 ix_key->type,
-													 false, NULL);
-					Assert(indexDescr);
-
-					if (OFileRead(rewind_file, (Pointer) &read_buf,
-								  sizeof(uint32), offset,
-								  WAIT_EVENT_DATA_FILE_READ) !=
-						sizeof(uint32))
-						ereport(FATAL, (errcode_for_file_access(),
-										errmsg("could not read keys amount for "
-											   "removed tree (%u %u %u %u) "
-											   "from rewind file %s",
-											   ix_key->type,
-											   ix_key->oids.datoid,
-											   ix_key->oids.reloid,
-											   ix_key->oids.relnode,
-											   FilePathName(rewind_file))));
-					offset += sizeof(uint32);
-					ix_nitems = pg_ntoh32(*(uint32 *) read_buf);
-
-					for (j = 0; j < ix_nitems; j++)
-						replay_rewind_row(rewind_file, read_buf, &offset,
-										  NULL, indexDescr, -1, true);
-					pfree(ix_key);
-				}
+				(void) replay_rewind_row(rewind_file, read_buf, &offset,
+										 descr, indexDescr,
+										 sys_tree_num, found);
 			}
+
+			if (sys_tree_num == SYS_TREES_O_INDICES)
+				replay_revived_indices(rewind_file, read_buf, &offset);
 		}
 		readed = OFileRead(rewind_file, (Pointer) &read_buf, tree_header_size,
 						   offset, WAIT_EVENT_DATA_FILE_READ);
@@ -1482,6 +1761,11 @@ replay_rewind(void)
 	checkpoint_state->reloid = InvalidOid;
 	checkpoint_state->relnode = InvalidOid;
 	checkpoint_state->tablespace = InvalidOid;
+
+	if (revived_trees)
+		pfree(revived_trees);
+	revived_trees = NULL;
+	nrevived_trees = 0;
 
 	elog(LOG, "orioledb rewind ended");
 }
