@@ -1083,6 +1083,43 @@ SELECT val_1 FROM o_test_duplicate_key_fields ORDER BY val_1;
 (5 rows)
 
 RESET enable_seqscan;
+-- SK index with a repeated column before a nullable column: the duplicate-
+-- column compaction must compact both values[] and isnull[] so that NULL
+-- flags travel with their values.  Without the fix, for index (a, a, b):
+--   * NULL b is stored as 0 (non-null a's isnull flag stays in b's slot)
+--   * NULL a causes non-null b to be stored as NULL (a's true isnull flag
+--     stays in b's slot)
+CREATE TABLE o_test_dup_key_null (
+	val_1 int,
+	val_2 int
+) USING orioledb;
+CREATE INDEX o_test_dup_key_null_ix ON o_test_dup_key_null (val_1, val_1, val_2);
+INSERT INTO o_test_dup_key_null VALUES (10, NULL);  -- non-null a, null b
+INSERT INTO o_test_dup_key_null VALUES (NULL, 55);  -- null a, non-null b
+INSERT INTO o_test_dup_key_null VALUES (20, 200);   -- both non-null
+-- Direction 1: non-null a, null b.  Without the fix val_2 is stored as 0.
+SELECT orioledb_tbl_structure('o_test_dup_key_null'::regclass, 'ne')::text
+	LIKE '%''10'', null, ''(0,%';
+ ?column? 
+----------
+ t
+(1 row)
+
+-- Direction 2: null a, non-null b.  Without the fix val_2 is stored as null.
+SELECT orioledb_tbl_structure('o_test_dup_key_null'::regclass, 'ne')::text
+	LIKE '%null, ''55'', ''(0,%';
+ ?column? 
+----------
+ t
+(1 row)
+
+SELECT orioledb_tbl_check('o_test_dup_key_null'::regclass);
+ orioledb_tbl_check 
+--------------------
+ t
+(1 row)
+
+DROP TABLE o_test_dup_key_null;
 CREATE TABLE o_test_pkey_fields_same_as_index (
 	val_1 int,
 	val_2 int,

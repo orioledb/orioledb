@@ -764,6 +764,7 @@ orioledb_aminsert(Relation rel, Datum *values, bool *isnull,
 			else
 			{
 				values[cur_attr] = values[i];
+				isnull[cur_attr] = isnull[i];
 				cur_attr++;
 			}
 		}
