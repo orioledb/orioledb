@@ -1856,7 +1856,10 @@ o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn,
 	oids = list_make2_oid(typoid, opclass);
 	Assert(processed);
 	if (*processed && list_member(*processed, oids))
+	{
+		MemoryContextSwitchTo(oldcxt);
 		return;
+	}
 	else
 	{
 		(*processed) = lappend(*processed, oids);
