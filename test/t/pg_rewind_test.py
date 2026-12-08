@@ -20,7 +20,8 @@ from testgres.consts import PG_AUTO_CONF_FILE
 from testgres.enums import NodeStatus
 from sys import platform
 
-from .base_test import BaseTest, generate_string
+from .base_test import BaseTest, generate_string, ThreadQueryExecutor, \
+    wait_checkpointer_stopevent, wait_stopevent
 
 REWIND_KEYS_WARNING = "Target and source servers don't have the OrioleDB rewind keys"
 
@@ -34,7 +35,8 @@ class PgRewindTest(BaseTest):
 	              rewind_log_file=None,
 	              extension_option="--extension",
 	              source_pgdata=None,
-	              expect_error=False):
+	              expect_error=False,
+	              kill_after_rewind_file=False):
 		if platform == "darwin":
 			dlsuffix = 'dylib'
 		elif platform == "win32":
@@ -68,6 +70,10 @@ class PgRewindTest(BaseTest):
 		                           stdout=subprocess.PIPE,
 		                           stderr=subprocess.PIPE)
 
+		if kill_after_rewind_file:
+			self.kill_after_rewind_file(process, target)
+			expect_error = True
+
 		# wait until it finishes and get stdout and stderr
 		out, err = process.communicate()
 		if (verbose == True):
@@ -82,6 +88,17 @@ class PgRewindTest(BaseTest):
 		else:
 			self.assertEqual(process.returncode, 0)
 		return process.returncode, out, err
+
+	def kill_after_rewind_file(self, process, target):
+		"""
+        SIGKILL pg_rewind as soon as the plugin has written the rewind file,
+        before pg_rewind updates the target's files.
+        """
+		rewind = os.path.join(target, 'orioledb_data', 'rewind')
+		while process.poll() is None and not os.path.exists(rewind):
+			pass
+		self.assertIsNone(process.poll(), "pg_rewind ended before the kill")
+		process.kill()
 
 	def pg_rewind_master(self,
 	                     master: testgres.PostgresNode,
@@ -306,7 +323,8 @@ class PgRewindTest(BaseTest):
 	                           setup_sql,
 	                           trx_sql,
 	                           committed_sql=None,
-	                           before_rewind=None):
+	                           before_rewind=None,
+	                           source_pgdata=False):
 		"""
         Run setup_sql on the master and stream it to the replica.  Then run
         trx_sql in a transaction that is still in progress when the replica
@@ -339,7 +357,7 @@ class PgRewindTest(BaseTest):
 		con.close()
 		if before_rewind:
 			before_rewind()
-		return self.rewind_and_follow(master, replica)
+		return self.rewind_and_follow(master, replica, source_pgdata)
 
 	def rewind_and_follow(self,
 	                      master: testgres.PostgresNode,
@@ -1669,16 +1687,23 @@ class PgRewindTest(BaseTest):
 			self.assertEqual(self.table_digest(master, table),
 			                 self.table_digest(replica, table))
 
-	def exercise_rewound(self, master, replica, tables=('o_test', )):
+	def exercise_rewound(self,
+	                     master,
+	                     replica,
+	                     tables=('o_test', ),
+	                     row_level=True):
 		"""
         The rewind leaves the undo metadata of the target as it is and only
         reseeds its xid horizons.  The rewound master follows the source:
         check it stays consistent through the source's new transactions (their
         oxids may be below what the target used), a restartpoint, a crash
         restart, a promotion with rollbacks and another crash restart.
+        row_level is false for a stopped source, whose OrioleDB files are
+        copied in full.
         """
-		with open(master.pg_log_file, 'r') as log_file:
-			self.assertIn('orioledb rewind ended', log_file.read())
+		if row_level:
+			with open(master.pg_log_file, 'r') as log_file:
+				self.assertIn('orioledb rewind ended', log_file.read())
 		self.assert_same_tables(master, replica, tables)
 		self.check_tbl(replica)
 		self.check_horizons_order(master)
@@ -2217,6 +2242,354 @@ class PgRewindTest(BaseTest):
 				self.catchup_orioledb(replica)
 				self.assert_same_tables(replica, master)
 				self.check_tbl(master)
+
+	def test_pg_rewind_killed_after_rewind_file(self):
+		"""
+        pg_rewind is killed right after the plugin wrote the rewind file.
+        Running it again must give a correct rewound node.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def killed_rewind():
+					master.stop()
+					self.pg_rewind_master(master,
+					                      replica.port,
+					                      'origin',
+					                      kill_after_rewind_file=True)
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=killed_rewind)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_crash_before_first_checkpoint(self):
+		"""
+        The rewound node crashes after it starts and before it writes any
+        OrioleDB checkpoint, so the rewind file is still there and its
+        control file is still the one from before pg_rewind.  It must
+        restart and catch up.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				control = os.path.join(master.data_dir, 'orioledb_data',
+				                       'control')
+				before_start = []
+				start = self.start_master_as_standby
+
+				def start_and_remember(*args, **kwargs):
+					with open(control, 'rb') as f:
+						before_start.append(f.read())
+					start(*args, **kwargs)
+
+				self.start_master_as_standby = start_and_remember
+				self.rewind_in_progress_trx(
+				    master, replica, self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;")
+				master.stop(['-m', 'immediate'])
+				with open(control, 'rb') as f:
+					self.assertEqual(before_start[0], f.read())
+				master.start()
+				self.catchup_orioledb(master)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_crash_during_rewind_replay(self):
+		"""
+        The rewound node is killed while it applies the rewind file at start.
+        The next start applies the file again and must give a correct node.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def start_and_kill(master, replica, primary_conninfo,
+				                   master_slot):
+					master._assign_master(replica)
+					master.append_conf(port=master.port)
+					master.append_conf(
+					    primary_conninfo=options_string(**primary_conninfo),
+					    primary_slot_name=master_slot,
+					    filename=PG_AUTO_CONF_FILE)
+					with open(os.path.join(master.data_dir, "standby.signal"),
+					          'a'):
+						pass
+					master.start(wait=False)
+					log = master.pg_log_file
+					while True:
+						with open(log, 'r') as f:
+							text = f.read()
+						if 'orioledb rewind started' in text:
+							break
+					subprocess.run([
+					    get_bin_path('pg_ctl'), '-D', master.data_dir, 'stop',
+					    '-m', 'immediate'
+					],
+					               check=True)
+					with open(log, 'r') as f:
+						self.assertNotIn('orioledb rewind ended', f.read())
+					master.start()
+
+				self.start_master_as_standby = start_and_kill
+				self.rewind_in_progress_trx(
+				    master, replica, self.create_table_sql('o_test', 300000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 2) = 1;")
+				with open(master.pg_log_file, 'r') as f:
+					self.assertIn('orioledb rewind ended', f.read())
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_crash_in_first_checkpoint(self):
+		"""
+        The rewound node crashes in its first checkpoint after it wrote the
+        OrioleDB control file and before it removed the rewind file.  The
+        next start applies the rewind file again over the files of that
+        checkpoint and must give a correct node.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				start = self.start_master_as_standby
+
+				def start_with_stopevents(master, *args, **kwargs):
+					master.append_conf("orioledb.enable_stopevents = true")
+					start(master, *args, **kwargs)
+
+				self.start_master_as_standby = start_with_stopevents
+				self.rewind_in_progress_trx(
+				    master, replica, self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;")
+				data = os.path.join(master.data_dir, 'orioledb_data')
+				rewind = os.path.join(data, 'rewind')
+				self.assertTrue(os.path.exists(rewind))
+				with open(os.path.join(data, 'control'), 'rb') as f:
+					control = f.read()
+
+				replica.safe_psql(
+				    "UPDATE o_test SET val = 'source' WHERE mod(id, 10) = 2;"
+				    "CHECKPOINT;")
+				self.catchup_orioledb(master)
+				master.safe_psql("SELECT pg_stopevent_set("
+				                 "'checkpoint_before_post_process', 'true')")
+				t = ThreadQueryExecutor(master.connect(), "CHECKPOINT;")
+				t.start()
+				wait_checkpointer_stopevent(master)
+				with open(os.path.join(data, 'control'), 'rb') as f:
+					self.assertNotEqual(control, f.read())
+				self.assertTrue(os.path.exists(rewind))
+				master.stop(['-m', 'immediate'])
+				try:
+					t.join()
+				except Exception:
+					pass
+
+				replica.safe_psql(
+				    "UPDATE o_test SET val = 'later' WHERE mod(id, 10) = 3;")
+				master.start()
+				self.catchup_orioledb(master)
+				with open(master.pg_log_file, 'r') as f:
+					self.assertIn('does not match recovery', f.read())
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_start_after_killed_rewind(self):
+		"""
+        pg_rewind is killed right after the plugin wrote the rewind file, and
+        the old primary is started as it is.  It must keep its own data: the
+        rewind file of the unfinished run must not be applied.  Then it is
+        rewound properly.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def killed_rewind_then_start():
+					own = self.table_digest(master, 'o_test')
+					master.stop()
+					self.pg_rewind_master(master,
+					                      replica.port,
+					                      'origin',
+					                      kill_after_rewind_file=True)
+					self.assertTrue(
+					    os.path.exists(
+					        os.path.join(master.data_dir, 'orioledb_data',
+					                     'rewind')))
+					master.start()
+					self.assertEqual(own, self.table_digest(master, 'o_test'))
+					# Crash recovery with redo, before its first checkpoint
+					master.safe_psql(
+					    "UPDATE o_test SET val = 'own' WHERE id = 5;")
+					own = self.table_digest(master, 'o_test')
+					master.stop(['-m', 'immediate'])
+					master.start()
+					self.assertEqual(own, self.table_digest(master, 'o_test'))
+					master.stop()
+					with open(master.pg_log_file, 'r') as f:
+						log = f.read()
+					self.assertIn('does not match recovery', log)
+					self.assertNotIn('orioledb rewind started', log)
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=killed_rewind_then_start)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_standby_start_after_killed_rewind(self):
+		"""
+        pg_rewind is killed right after the plugin wrote the rewind file, and
+        the old primary is started as a standby of the promoted node anyway.
+        PostgreSQL refuses it before recovery, so the rewind file is not
+        applied, and a later complete pg_rewind gives a correct node.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def killed_rewind_then_standby():
+					master.stop()
+					self.pg_rewind_master(master,
+					                      replica.port,
+					                      'origin',
+					                      kill_after_rewind_file=True)
+					with self.assertRaises(Exception):
+						self.start_master_as_standby(
+						    master, replica, {
+						        "host": replica.host,
+						        "port": replica.port,
+						        "gssencmode": 'disable'
+						    }, 'origin')
+					with open(master.pg_log_file, 'r') as f:
+						log = f.read()
+					self.assertIn('is not a child of this server', log)
+					self.assertNotIn('orioledb rewind started', log)
+
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=killed_rewind_then_standby)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_in_progress_joint_commit(self):
+		"""
+        A transaction changes an OrioleDB table and a heap table, and the
+        fork falls between its OrioleDB joint commit record and the builtin
+        commit record.  The promoted replica has the joint commit but no
+        builtin commit, so it rolls the transaction back and must log its
+        keys; the master commits it.
+        """
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = true")
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(
+				    self.create_table_sql('o_test', 1000) +
+				    self.create_table_sql('h_test', 1000, 'heap'))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+
+				con = master.connect()
+				pid = con.execute("SELECT pg_backend_pid()")[0][0]
+				con.begin()
+				for t in ('o_test', 'h_test'):
+					con.execute(
+					    f"UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT")
+				master.safe_psql(
+				    "SELECT pg_stopevent_set('joint_commit_written', 'true')")
+				commit = ThreadQueryExecutor(con, "COMMIT")
+				commit.start()
+				wait_stopevent(master, pid)
+				master.safe_psql("SELECT pg_switch_wal()")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT")
+				master.safe_psql(
+				    "SELECT pg_stopevent_reset('joint_commit_written')")
+				commit.join()
+				con.close()
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'trx'")[0][0], 100)
+				self.assertTrue(self.divergence_keys(replica))
+
+				self.rewind_and_follow(master, replica)
+				for node in (master, replica):
+					for t in ('o_test', 'h_test'):
+						self.assertEqual(
+						    node.execute(f"SELECT count(*), count(*) FILTER "
+						                 f"(WHERE val = 'orig') FROM {t}")[0],
+						    (1000, 1000))
+
+	def test_pg_rewind_source_pgdata_in_progress_trx(self):
+		"""
+        A transaction in progress at the fork, rewound from the data
+        directory of a cleanly shut down source: the OrioleDB files are
+        copied in full.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    source_pgdata=True)
+				self.assert_same_tables(master, replica)
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica, row_level=False)
+
+	def test_pg_rewind_source_pgdata_tablespace(self):
+		"""
+        OrioleDB data in a tablespace, rewound from the data directory of a
+        cleanly shut down source.
+        """
+		with self.node as master:
+			master.append_conf(allow_in_place_tablespaces=True)
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica_sql, master_sql = self.divergence_sql('o_test')
+				self.rewind_diverged(
+				    master,
+				    replica, [
+				        "CREATE TABLESPACE o_ts LOCATION '';",
+				        "SET default_tablespace = o_ts;" +
+				        self.create_table_sql('o_test', 10000)
+				    ],
+				    replica_sql,
+				    master_sql,
+				    source_pgdata=True)
+				self.assertEqual(self.table_digest(master, 'o_test'),
+				                 self.table_digest(replica, 'o_test'))
 
 	def test_pg_rewind_keys_removed_with_wal(self):
 		"""

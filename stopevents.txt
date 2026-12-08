@@ -72,3 +72,4 @@ index_build_flush_root_split
 before_wal_after_commit
 undo_credit_refill
 undo_chunk_switch_after_bump
+joint_commit_written

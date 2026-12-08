@@ -47,7 +47,6 @@
 #define O_REWIND_FOUND '\1'
 #define O_REWIND_NOT_FOUND '\0'
 
-PG_FUNCTION_INFO_V1(orioledb_pg_rewind_sorted_keys);
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_new_row_versions);
 
 typedef struct KeyArrayElement
@@ -107,13 +106,6 @@ appendHton64StringInfo(StringInfo str, uint64 data)
 	uint64		u64data = pg_hton64(data);
 
 	appendBinaryStringInfoNT(str, (const char *) &u64data, sizeof(u64data));
-}
-
-static void
-appendOidStringInfo(StringInfo str, Oid oid)
-{
-	appendHton32StringInfo(str, sizeof(Oid));
-	appendHton32StringInfo(str, oid);
 }
 
 static void
@@ -272,101 +264,6 @@ sort_key_array(KeyArrayElement **key_array, uint32 nkeys)
 	new_nkeys = dst + 1;
 
 	return new_nkeys;
-}
-
-Datum
-orioledb_pg_rewind_sorted_keys(PG_FUNCTION_ARGS)
-{
-	Oid			reloid = PG_GETARG_OID(0);
-	Relation	rel;
-	TableScanDesc scan;
-	TableRow   *row;
-	bytea	   *result;
-	StringInfo	result_str;
-
-	rel = table_open(reloid, AccessShareLock);
-	scan = table_beginscan_catalog(rel, 0, NULL);
-
-	result_str = makeStringInfo();
-
-	while ((row = table_next_row(rel, scan)) != NULL)
-	{
-		OTableDescr *descr = NULL;
-		OIndexDescr *indexDescr = NULL;
-		int			sys_tree_num;
-
-		sys_tree_num = fill_descrs(row->oids, row->ix_type,
-								   &descr, &indexDescr);
-
-		if ((indexDescr) || (sys_tree_num > 0))
-		{
-			int			i;
-			char	   *keys_data_start = VARDATA(row->keys);
-			char	   *ptr = keys_data_start;
-			KeyArrayElement **key_array;
-			StringInfo	keys_str;
-			uint32		new_nkeys;
-
-			key_array = create_key_array(row->nkeys, 0, &ptr);
-			Assert((ptr - keys_data_start) == (VARSIZE(row->keys) - VARHDRSZ));
-			if (sys_tree_num > 0)
-				cmp_tree_desc = get_sys_tree(sys_tree_num);
-			else
-				cmp_tree_desc = &indexDescr->desc;
-
-			new_nkeys = sort_key_array(key_array, row->nkeys);
-
-			appendHton16StringInfo(result_str, 7);
-			appendHton32StringInfo(result_str, sizeof(row->ix_type));
-			appendHton32StringInfo(result_str, row->ix_type);
-			appendOidStringInfo(result_str, row->oids.datoid);
-			appendOidStringInfo(result_str, row->oids.reloid);
-			appendOidStringInfo(result_str, row->oids.relnode);
-			appendOidStringInfo(result_str, row->oids.spcoid);
-			appendHton32StringInfo(result_str, sizeof(new_nkeys));
-			appendHton32StringInfo(result_str, new_nkeys);
-
-			keys_str = makeStringInfo();
-			for (i = 0; i < new_nkeys; i++)
-			{
-				append_tuple(keys_str, key_array[i]->tupleFormatFlags,
-							 key_array[i]->data, key_array[i]->dataLength,
-							 NULL);
-
-				if (sys_tree_num == SYS_TREES_O_INDICES)
-				{
-					OIndexChunkKey *ix_key = (OIndexChunkKey *)
-						key_array[i]->data;
-					OIndexDescr *id;
-					uint8		index_exist;
-
-					id = o_fetch_index_descr(ix_key->oids, ix_key->type,
-											 false, NULL);
-					index_exist = id != NULL;
-					appendBinaryStringInfoNT(keys_str, (Pointer) &index_exist,
-											 sizeof(uint8));
-				}
-
-				pfree(key_array[i]);
-			}
-			pfree(key_array);
-
-			appendHton32StringInfo(result_str, keys_str->len);
-			appendBinaryStringInfoNT(result_str, keys_str->data,
-									 keys_str->len);
-			pfree(keys_str->data);
-			pfree(keys_str);
-		}
-	}
-	table_endscan(scan);
-	table_close(rel, AccessShareLock);
-
-	result = (bytea *) palloc(VARHDRSZ + result_str->len);
-	SET_VARSIZE(result, VARHDRSZ + result_str->len);
-	memcpy(VARDATA(result), result_str->data, result_str->len);
-	pfree(result_str->data);
-	pfree(result_str);
-	PG_RETURN_BYTEA_P(result);
 }
 
 static TupleFetchCallbackResult
@@ -542,26 +439,31 @@ process_tree(StringInfo str, TableRow *row)
 
 	if (indexDescr || (sys_tree_num > 0))
 	{
-		/* orioledb_pg_rewind_sorted_keys adds additional */
-		/* uint8 field for SYS_TREES_O_INDICES tree, which specifies that */
-		/* tree was dropped on target so full tree rewind needed */
-		key_array = create_key_array(row->nkeys,
-									 sys_tree_num == SYS_TREES_O_INDICES ?
-									 sizeof(uint8) : 0,
-									 &ptr);
+		uint32		nkeys;
+
+		/*
+		 * The last byte of every SYS_TREES_O_INDICES key says whether the
+		 * index may still exist on the target, see process_key().  pg_rewind
+		 * counts it in the key length.
+		 */
+		key_array = create_key_array(row->nkeys, 0, &ptr);
 
 		Assert((ptr - keys_data_start) == (VARSIZE(row->keys) - VARHDRSZ));
 
-		appendStringInfoChar(str, O_REWIND_FOUND);
-		appendHton32StringInfo(str, row->nkeys);
-
 		td = sys_tree_num > 0 ? get_sys_tree(sys_tree_num) : &indexDescr->desc;
+
+		/* process_key() walks the tree once, in its key order */
+		cmp_tree_desc = td;
+		nkeys = sort_key_array(key_array, row->nkeys);
+
+		appendStringInfoChar(str, O_REWIND_FOUND);
+		appendHton32StringInfo(str, nkeys);
 
 		o_btree_load_shmem(td);
 
 		key_iter = create_key_iterator(td, key_array[0],
-									   key_array[row->nkeys - 1]);
-		for (i = 0; i < row->nkeys; i++)
+									   key_array[nkeys - 1]);
+		for (i = 0; i < nkeys; i++)
 		{
 			process_key(str, key_array[i], key_iter, td);
 			pfree(key_array[i]);
@@ -1292,14 +1194,14 @@ replay_rewind(void)
 	uint8		found;
 	XLogRecPtr	startpoint;
 	OXid		lastXid;
+	uint32		checkpointNumber;
+	XLogRecPtr	startRedo;
 
 	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
 								   O_RDONLY | PG_BINARY);
 
 	if (rewind_file < 0)
 		return;
-
-	elog(LOG, "orioledb rewind started");
 
 	Assert(tree_header_size < O_BTREE_MAX_TUPLE_SIZE * 2);
 
@@ -1321,6 +1223,52 @@ replay_rewind(void)
 						errmsg("could not read lastXid from rewind file %s",
 							   FilePathName(rewind_file))));
 	lastXid = *((OXid *) (read_buf));
+
+	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(uint32),
+					   offset, WAIT_EVENT_DATA_FILE_READ);
+	offset += sizeof(uint32);
+	if (readed != sizeof(uint32))
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not read checkpoint number from rewind file %s",
+							   FilePathName(rewind_file))));
+	checkpointNumber = *((uint32 *) (read_buf));
+
+	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(XLogRecPtr),
+					   offset, WAIT_EVENT_DATA_FILE_READ);
+	offset += sizeof(XLogRecPtr);
+	if (readed != sizeof(XLogRecPtr))
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not read redo pointer from rewind file %s",
+							   FilePathName(rewind_file))));
+	startRedo = *((XLogRecPtr *) (read_buf));
+
+	/*
+	 * The file belongs to the recovery pg_rewind prepared: from the redo
+	 * pointer of the last common checkpoint, on the target's OrioleDB
+	 * checkpoint of that number.  A later checkpoint already holds the
+	 * applied rows; it removes the file only after it wrote the control file,
+	 * so a crash in between leaves the file behind, and applying it again
+	 * would overwrite rows whose undo that checkpoint released.  A recovery
+	 * from another redo pointer is the target's own, after an interrupted
+	 * pg_rewind, and must not get the source's rows.
+	 */
+	if (checkpointNumber != checkpoint_state->lastCheckpointNumber ||
+		startRedo != GetRedoRecPtr())
+	{
+		FileClose(rewind_file);
+		if (unlink(ORIOLEDB_DATA_DIR "/rewind") < 0 && errno != ENOENT)
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not remove rewind file: %m")));
+		elog(LOG, "orioledb rewind file for checkpoint %u and redo %X/%X "
+			 "does not match recovery from checkpoint %u and redo %X/%X, "
+			 "removed",
+			 checkpointNumber, LSN_FORMAT_ARGS(startRedo),
+			 checkpoint_state->lastCheckpointNumber,
+			 LSN_FORMAT_ARGS(GetRedoRecPtr()));
+		return;
+	}
+
+	elog(LOG, "orioledb rewind started");
 
 	readed = OFileRead(rewind_file, (Pointer) &read_buf, tree_header_size,
 					   offset, WAIT_EVENT_DATA_FILE_READ);
@@ -1461,12 +1409,14 @@ replay_rewind(void)
 	 * instead of inheriting the stale FROZEN slot the target's own xidmap
 	 * left behind.
 	 *
-	 * checkpointRetainXmin == checkpointRetainXmax == divXid makes the xidmap
-	 * range loaded by checkpoint_shmem_init() empty, so no target xidmap
-	 * slots are trusted: every oxid < divXid is settled below the floor
-	 * (handled via the o_buffers write path, which never trips the FROZEN
-	 * assert), and every oxid >= divXid is initialised fresh by
-	 * advance_oxids() as WAL_REC_XID arrives.
+	 * These replace the horizons checkpoint_shmem_init() took from the
+	 * target's own control file.  checkpointRetainXmin ==
+	 * checkpointRetainXmax == divXid leaves no target xidmap slots trusted:
+	 * every oxid < divXid is settled below the floor (handled via the
+	 * o_buffers write path, which never trips the FROZEN assert), and every
+	 * oxid >= divXid is initialised fresh by advance_oxids() as WAL_REC_XID
+	 * arrives.  The rewind file stays until the first checkpoint, so a
+	 * restart before it seeds these again.
 	 */
 	pg_atomic_init_u64(&xid_meta->nextXid, lastXid);
 	pg_atomic_init_u64(&xid_meta->runXmin, lastXid);
