@@ -1,3 +1,5 @@
+#include <dirent.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 #include "postgres_fe.h"
@@ -13,10 +15,12 @@
 
 #include "access/rmgr.h"
 #include "access/transam.h"
+#include "access/xlog_internal.h"
 #include "access/xlogreader.h"
 #include "catalog/pg_control.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
+#include "fe_utils/archive.h"
 #include "fe_utils/string_utils.h"
 #include "fmgr.h"
 #include "libpq-fe.h"
@@ -99,6 +103,9 @@ static bool is_o_indices_tree(OrioledbTreeKey * tree_key);
 static void mark_target_indices(OrioledbKeyMap * map);
 static void remember_deleted_index(OrioledbKeyMap * map, char *data,
 								   uint32 len);
+
+/* pg_rewind's WAL segment size */
+extern int	WalSegSz;
 
 static char copy_header[11] = "PGCOPY\n\377\r\n\0";
 
@@ -772,7 +779,8 @@ add_rewind_key_entries(OrioledbKeyMap * map, char *ptr, char *end,
  * one a crash interrupted has no last record, and a restart logs them over.
  */
 static void
-extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map)
+extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map,
+					const char *where)
 {
 	char	   *ptr = XLogRecGetData(record);
 	uint32		len = XLogRecGetDataLen(record);
@@ -807,11 +815,192 @@ extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map)
 		nkeys = add_rewind_key_entries(map, map->rewind_keys->data,
 									   map->rewind_keys->data +
 									   map->rewind_keys->len,
-									   "OrioleDB rewind keys of the target");
+									   "OrioleDB rewind keys");
 		map->rewind_keys_found = true;
 		pg_log_info("added %d keys of rows rolled back at the divergence point, "
-					"found on the target", nkeys);
+					"found in %s", nkeys, where);
 	}
+}
+
+/*
+ * Whether the target's own timeline history switches at the switchpoint, so
+ * the target is the node promoted there.  Only the history of the target's
+ * current timeline counts: other history files in its pg_wal may have come
+ * from the archive.
+ */
+static bool
+target_promoted_at(const char *datadir, XLogRecPtr switchpoint)
+{
+	char		path[MAXPGPATH];
+	char		line[1024];
+	int			fd;
+	ControlFileData control;
+	FILE	   *history;
+	bool		found = false;
+
+	snprintf(path, sizeof(path), "%s/global/pg_control", datadir);
+	fd = open(path, O_RDONLY | PG_BINARY);
+	if (fd < 0)
+		return false;
+	if (read(fd, &control, sizeof(ControlFileData)) != sizeof(ControlFileData))
+	{
+		close(fd);
+		return false;
+	}
+	close(fd);
+
+	snprintf(path, sizeof(path), "%s/pg_wal/%08X.history", datadir,
+			 control.checkPointCopy.ThisTimeLineID);
+	history = fopen(path, "r");
+	if (history == NULL)
+		return false;
+	while (!found && fgets(line, sizeof(line), history) != NULL)
+	{
+		TimeLineID	tli;
+		uint32		hi,
+					lo;
+
+		if (sscanf(line, "%u\t%X/%X", &tli, &hi, &lo) == 3 &&
+			(((XLogRecPtr) hi << 32) | lo) == switchpoint)
+			found = true;
+	}
+	fclose(history);
+	return found;
+}
+
+typedef struct ArchivePageReadPrivate
+{
+	TimeLineID	tli;
+	const char *restoreCommand;
+	int			fd;
+	XLogSegNo	segno;
+}			ArchivePageReadPrivate;
+
+/*
+ * Reads a page of the source's timeline from the archive: restores each
+ * segment through the target's restore_command into the reader's directory.
+ */
+static int
+archive_page_read(XLogReaderState *xlogreader, XLogRecPtr targetPagePtr,
+				  int reqLen, XLogRecPtr targetRecPtr, char *readBuf)
+{
+	ArchivePageReadPrivate *private = xlogreader->private_data;
+	XLogSegNo	segno;
+
+	XLByteToSeg(targetPagePtr, segno, WalSegSz);
+	if (private->fd >= 0 && segno != private->segno)
+	{
+		close(private->fd);
+		private->fd = -1;
+	}
+	if (private->fd < 0)
+	{
+		char		fname[MAXFNAMELEN];
+
+		XLogFileName(fname, private->tli, segno, WalSegSz);
+		private->fd = RestoreArchivedFile(xlogreader->segcxt.ws_dir, fname,
+										  WalSegSz, private->restoreCommand);
+		if (private->fd < 0)
+			return -1;
+		private->segno = segno;
+	}
+	if (pg_pread(private->fd, readBuf, XLOG_BLCKSZ,
+				 XLogSegmentOffset(targetPagePtr, WalSegSz)) != XLOG_BLCKSZ)
+		return -1;
+	return XLOG_BLCKSZ;
+}
+
+static void
+remove_dir(const char *path)
+{
+	DIR		   *dir = opendir(path);
+	struct dirent *de;
+	char		file[MAXPGPATH];
+
+	if (dir == NULL)
+		return;
+	while ((de = readdir(dir)) != NULL)
+	{
+		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
+			continue;
+		snprintf(file, sizeof(file), "%s/%s", path, de->d_name);
+		if (unlink(file) != 0)
+			pg_fatal("could not remove file \"%s\": %m", file);
+	}
+	closedir(dir);
+	if (rmdir(path) != 0)
+		pg_fatal("could not remove directory \"%s\": %m", path);
+}
+
+/*
+ * Reads the promotion's keys from the source's timeline in the archive, for
+ * a source that recycled the segment holding them.  The target's
+ * restore_command points at that archive: the rewound target replays the
+ * same WAL through it.
+ */
+static void
+read_rewind_keys_from_archive(OrioledbKeyMap * map, PGconn * conn,
+							  const char *switchpoint,
+							  const char *datadir_target,
+							  const char *restoreCommand)
+{
+	const char *params[1] = {switchpoint};
+	PGresult   *res;
+	ArchivePageReadPrivate private;
+	XLogReaderState *reader;
+	char		dir[MAXPGPATH];
+	char		waldir[MAXPGPATH];
+
+	res = PQexecParams(conn,
+					   "SELECT public.orioledb_pg_rewind_divergence_timeline($1::pg_lsn)",
+					   1, NULL, params, NULL, NULL, 0);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not get the timeline of the divergence point %s "
+				 "from the source server: %s",
+				 switchpoint, PQresultErrorMessage(res));
+	if (PQntuples(res) != 1 || PQgetisnull(res, 0, 0))
+	{
+		PQclear(res);
+		return;
+	}
+	private.tli = (TimeLineID) strtoul(PQgetvalue(res, 0, 0), NULL, 10);
+	PQclear(res);
+	private.restoreCommand = restoreCommand;
+	private.fd = -1;
+	private.segno = 0;
+
+	snprintf(dir, sizeof(dir), "%s/orioledb_data/pg_rewind_archive",
+			 datadir_target);
+	snprintf(waldir, sizeof(waldir), "%s/" XLOGDIR, dir);
+	remove_dir(waldir);
+	remove_dir(dir);
+	if (mkdir(dir, pg_dir_create_mode) != 0 ||
+		mkdir(waldir, pg_dir_create_mode) != 0)
+		pg_fatal("could not create directory \"%s\": %m", waldir);
+
+	reader = XLogReaderAllocate(WalSegSz, dir,
+								XL_ROUTINE(.page_read = &archive_page_read),
+								&private);
+	if (reader == NULL)
+		pg_fatal("out of memory while allocating a WAL reading processor");
+	XLogBeginRead(reader, map->divergerec);
+	if (map->rewind_keys != NULL)
+		resetStringInfo(map->rewind_keys);
+	while (!map->rewind_keys_found)
+	{
+		char	   *errormsg;
+
+		if (XLogReadRecord(reader, &errormsg) == NULL)
+			break;
+		if (XLogRecGetRmid(reader) == ORIOLEDB_RMGR_ID &&
+			(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+			extract_rewind_keys(reader, map, "the archive");
+	}
+	XLogReaderFree(reader);
+	if (private.fd >= 0)
+		close(private.fd);
+	remove_dir(waldir);
+	remove_dir(dir);
 }
 
 /*
@@ -835,7 +1024,9 @@ extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map)
  * extract_rewind_keys() takes them from the target's WAL then.
  */
 static void
-add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn)
+add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn,
+						   const char *datadir_target,
+						   const char *restoreCommand)
 {
 	char		switchpoint[32];
 	const char *params[1];
@@ -851,9 +1042,27 @@ add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn)
 						   "SELECT public.orioledb_pg_rewind_divergence_keys($1::pg_lsn)",
 						   1, NULL, params, NULL, NULL, 1);
 		if (PQresultStatus(res) != PGRES_TUPLES_OK)
-			pg_fatal("could not read the OrioleDB rewind keys of the divergence point %s "
-					 "from the source server: %s",
-					 switchpoint, PQresultErrorMessage(res));
+		{
+			char	   *error = pg_strdup(PQresultErrorMessage(res));
+
+			PQclear(res);
+			if (restoreCommand == NULL)
+			{
+				pg_log_error("could not read the OrioleDB rewind keys of the divergence point %s "
+							 "from the source server: %s", switchpoint, error);
+				pg_log_error_hint("If the source's WAL is archived, use --restore-target-wal "
+								  "to read the keys from the archive.");
+				exit(1);
+			}
+			read_rewind_keys_from_archive(map, conn, switchpoint,
+										  datadir_target, restoreCommand);
+			if (!map->rewind_keys_found)
+				pg_fatal("could not read the OrioleDB rewind keys of the divergence point %s "
+						 "from the source server (%s) nor from the archive",
+						 switchpoint, error);
+			pg_free(error);
+			return;
+		}
 		if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
 		{
 			char	   *keys = PQgetvalue(res, 0, 0);
@@ -869,6 +1078,16 @@ add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn)
 		PQclear(res);
 	}
 
+	if (!map->rewind_keys_found &&
+		target_promoted_at(datadir_target, map->divergerec))
+	{
+		pg_log_error("the target server was promoted at divergence point %s, "
+					 "but its promotion did not log the OrioleDB rewind keys",
+					 switchpoint);
+		pg_log_error_detail("The promotion was interrupted before the keys were flushed.");
+		pg_log_error_hint("Make a fresh copy of the source instead of using pg_rewind.");
+		exit(1);
+	}
 	if (!map->rewind_keys_found)
 		pg_fatal("neither source nor target server has the OrioleDB rewind keys "
 				 "for divergence point %s", switchpoint);
@@ -1110,7 +1329,7 @@ extract_row_info(XLogReaderState *record, void *arg)
 	}
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
-		extract_rewind_keys(record, (OrioledbKeyMap *) arg);
+		extract_rewind_keys(record, (OrioledbKeyMap *) arg, "the target's WAL");
 	/* Only containers carry changes */
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)
@@ -1182,7 +1401,8 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	if (XLogRecPtrIsInvalid(orioledb_map->startRedo))
 		pg_fatal("could not read the last common checkpoint record at %X/%X",
 				 LSN_FORMAT_ARGS(startpoint));
-	add_divergence_rewind_keys(orioledb_map, source_conn);
+	add_divergence_rewind_keys(orioledb_map, source_conn, datadir_target,
+							   restoreCommand);
 
 	/*
 	 * Choose the xid floor (divXid) used to seed globalXmin /
