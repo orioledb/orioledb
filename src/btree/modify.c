@@ -601,7 +601,12 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 
 		if (oxid == context->opOxid)
 		{
+			/*
+			 * A rewind row overwrites whatever it finds: a tuple with its
+			 * oxid comes from another rewind row, see RECOVERY_WRITTEN_BY().
+			 */
 			if (context->action == BTreeOperationLock ||
+				rewind_rows_applying ||
 				(UndoLocationIsValid(context->savepointUndoLocation) &&
 				 (!UndoLocationIsValid(context->conflictTupHdr.undoLocation) ||
 				  context->conflictTupHdr.undoLocation < context->savepointUndoLocation)) ||
