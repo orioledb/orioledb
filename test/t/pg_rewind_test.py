@@ -1152,6 +1152,57 @@ class PgRewindTest(BaseTest):
         """
 		self.check_in_progress_trx_rewind("DROP TABLE {t};")
 
+	def test_pg_rewind_in_progress_target_trx_update_drop(self):
+		"""
+        The master updates fork-time rows and drops the table in one
+        transaction, the promoted replica rolls it back.
+        """
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1;"
+		    "DROP TABLE {t};")
+
+	def test_pg_rewind_in_progress_target_trx_update_drop_index(self):
+		"""
+        The master updates fork-time rows and drops their secondary index in
+        one transaction, the promoted replica rolls it back.
+        """
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1;"
+		    "DROP INDEX {t}_val_idx;")
+
+	def check_update_drop_rewind(self, drop_sql):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);", [], [
+				        "UPDATE o_test SET val = 'master' "
+				        "WHERE mod(id, 10) = 1;", drop_sql
+				    ])
+				self.assertEqual(self.table_digest(master, 'o_test'),
+				                 self.table_digest(replica, 'o_test'))
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_target_update_drop(self):
+		"""
+        After the fork the master updates fork-time rows, then drops the
+        table.
+        """
+		self.check_update_drop_rewind("DROP TABLE o_test;")
+
+	def test_pg_rewind_target_update_drop_index(self):
+		"""
+        After the fork the master updates fork-time rows, then drops their
+        secondary index.
+        """
+		self.check_update_drop_rewind("DROP INDEX o_test_val_idx;")
+
 	def test_pg_rewind_in_progress_target_trx_keeps_committed(self):
 		"""
         A transaction that commits while the rewound one is in progress
@@ -2702,6 +2753,361 @@ class PgRewindTest(BaseTest):
 				self.assertEqual(self.table_digest(master, 'o_test'),
 				                 self.table_digest(replica, 'o_test'))
 
+	def check_follows(self, master, replica, tables, more_sql):
+		"""
+        The rewound master has the source's rows in tables, scans agree with
+        and without indexes, and it keeps up with more_sql on the source.
+        """
+		self.assert_same_tables(master, replica, tables)
+		self.run_sql(replica, more_sql)
+		self.catchup_orioledb(master)
+		self.assert_same_tables(master, replica, tables)
+		for node in (master, replica):
+			con = node.connect()
+			con.execute("SET enable_seqscan = off")
+			con.execute("SET enable_bitmapscan = off")
+			for table in tables:
+				self.assertEqual(
+				    con.execute(
+				        f"SELECT count(*), coalesce(sum(hashtext(t::text)), 0) "
+				        f"FROM {table} t WHERE id > 0"),
+				    replica.execute(
+				        f"SELECT count(*), coalesce(sum(hashtext(t::text)), 0) "
+				        f"FROM {table} t"))
+			con.close()
+
+	def test_pg_rewind_sys_trees_table_versions(self):
+		"""
+        Table definitions diverge: columns added and dropped on both sides,
+        and a table whose definition spans several chunks of the system
+        trees.
+        """
+		wide_cols = ", ".join(f"c{i} int" for i in range(1, 301))
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE tv (id int PRIMARY KEY, a int, b text) "
+				    "USING orioledb;"
+				    "INSERT INTO tv SELECT i, i, 'b' || i "
+				    "FROM generate_series(1, 200) i;",
+				    f"CREATE TABLE wide (id int PRIMARY KEY, {wide_cols}) "
+				    "USING orioledb;"
+				    "INSERT INTO wide (id, c1, c300) SELECT i, i, -i "
+				    "FROM generate_series(1, 50) i;"
+				], [
+				    "ALTER TABLE tv ADD COLUMN c int DEFAULT 5;",
+				    "UPDATE tv SET c = id WHERE mod(id, 3) = 0;",
+				    "ALTER TABLE wide DROP COLUMN c10;",
+				    "ALTER TABLE wide ADD COLUMN c301 text DEFAULT 'src';",
+				    "UPDATE wide SET c301 = 'u' || id WHERE mod(id, 2) = 0;"
+				], [
+				    "ALTER TABLE tv DROP COLUMN b;",
+				    "ALTER TABLE tv ADD COLUMN d text DEFAULT 'tgt';",
+				    "UPDATE tv SET d = 'm' || id WHERE mod(id, 4) = 0;",
+				    "ALTER TABLE wide ADD COLUMN c302 int DEFAULT 7;",
+				    "UPDATE wide SET c302 = id WHERE mod(id, 5) = 0;",
+				    "CHECKPOINT;"
+				])
+				self.check_follows(master, replica, ('tv', 'wide'), [
+				    "ALTER TABLE tv ADD COLUMN e int DEFAULT 9;",
+				    "INSERT INTO tv (id, a, c) SELECT i, i, i "
+				    "FROM generate_series(201, 260) i;",
+				    "UPDATE wide SET c301 = 'later' WHERE id < 10;"
+				])
+
+	def test_pg_rewind_sys_trees_toast_values(self):
+		"""
+        TOAST values changed on both sides: the same row with longer and
+        shorter values in both directions, a value made inline, a row deleted
+        on one side and updated on the other.
+        """
+
+		def val(tag, blocks):
+			# Incompressible, so the value spans several TOAST chunks
+			return (f"(SELECT string_agg(md5(t.id::text || '{tag}' || g), '') "
+			        f"FROM generate_series(1, {blocks}) g)")
+
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE tt (id int PRIMARY KEY, a text, b text) "
+				    "USING orioledb;",
+				    f"INSERT INTO tt (id) SELECT i FROM generate_series(1, 100) i;"
+				    f"UPDATE tt t SET a = {val('a0', 200)}, b = {val('b0', 200)};"
+				], [
+				    f"UPDATE tt t SET a = {val('sa', 400)} WHERE id <= 20;",
+				    f"UPDATE tt t SET a = {val('sa', 150)} WHERE id BETWEEN 21 AND 40;",
+				    "UPDATE tt SET a = 'short' WHERE id BETWEEN 61 AND 80;",
+				    f"UPDATE tt t SET a = {val('sa', 300)} WHERE id BETWEEN 81 AND 90;",
+				    "DELETE FROM tt WHERE id BETWEEN 91 AND 100;",
+				    f"INSERT INTO tt (id, a, b) SELECT t.id, {val('si', 120)}, 'x' "
+				    "FROM generate_series(101, 110) t(id);"
+				], [
+				    f"UPDATE tt t SET a = {val('ta', 150)} WHERE id <= 20;",
+				    f"UPDATE tt t SET a = {val('ta', 400)} WHERE id BETWEEN 21 AND 40;",
+				    "UPDATE tt SET a = 'tiny' WHERE id BETWEEN 41 AND 60;",
+				    "DELETE FROM tt WHERE id BETWEEN 81 AND 90;",
+				    f"UPDATE tt t SET b = {val('tb', 300)} WHERE id BETWEEN 91 AND 100;",
+				    f"INSERT INTO tt (id, a, b) SELECT t.id, {val('ti', 80)}, 'y' "
+				    "FROM generate_series(101, 110) t(id);", "CHECKPOINT;"
+				])
+				self.check_follows(master, replica, ('tt', ), [
+				    f"UPDATE tt t SET b = {val('later', 250)} WHERE id <= 30;"
+				])
+				master.safe_psql("CHECKPOINT")
+				master.stop(['-m', 'immediate'])
+				master.start()
+				self.catchup_orioledb(master)
+				self.assert_same_tables(master, replica, ('tt', ))
+
+	def test_pg_rewind_sys_trees_table_grows(self):
+		"""
+        The table definition grows by many more chunks of the system trees on
+        the source than on the target, in both directions.
+        """
+		many = ", ".join(f"ADD COLUMN m{i} int DEFAULT {i}"
+		                 for i in range(1, 251))
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE grow_src (id int PRIMARY KEY, a int) "
+				    "USING orioledb;"
+				    "INSERT INTO grow_src SELECT i, i FROM generate_series(1, 50) i;"
+				    "CREATE TABLE grow_tgt (id int PRIMARY KEY, a int) "
+				    "USING orioledb;"
+				    "INSERT INTO grow_tgt SELECT i, i FROM generate_series(1, 50) i;"
+				], [
+				    f"ALTER TABLE grow_src {many};",
+				    "ALTER TABLE grow_tgt ADD COLUMN s int DEFAULT 1;",
+				    "UPDATE grow_src SET a = -a WHERE id < 20;",
+				    "UPDATE grow_tgt SET a = a + 1000 WHERE id > 30;"
+				], [
+				    "ALTER TABLE grow_src ADD COLUMN t int DEFAULT 2;",
+				    f"ALTER TABLE grow_tgt {many};",
+				    "UPDATE grow_tgt SET a = -a WHERE id < 20;",
+				    "UPDATE grow_src SET a = a + 1000 WHERE id > 30;",
+				    "CHECKPOINT;"
+				])
+				self.check_follows(master, replica, ('grow_src', 'grow_tgt'), [
+				    "UPDATE grow_src SET a = 0 WHERE id > 40;",
+				    "UPDATE grow_tgt SET a = 0 WHERE id > 40;"
+				])
+
+	def test_pg_rewind_sys_trees_grows_before_fork(self):
+		"""
+        The table definition grows by many chunks after the last common
+        checkpoint and before the fork, both nodes have it.  Only the target
+        changes rows after the fork and checkpoints, so its files hold the
+        grown definition when the replay starts at the common checkpoint.
+        """
+		many = ", ".join(f"ADD COLUMN m{i} int DEFAULT {i}"
+		                 for i in range(1, 251))
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                    CREATE TABLE gb (id int PRIMARY KEY, a int) USING orioledb;
+                    INSERT INTO gb SELECT i, i FROM generate_series(1, 50) i;
+                """)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				master.safe_psql(f"ALTER TABLE gb {many};")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				master.safe_psql("UPDATE gb SET a = -a WHERE id < 20;")
+				master.safe_psql("CHECKPOINT;")
+				self.rewind_and_follow(master, replica)
+				self.check_follows(master, replica, ('gb', ),
+				                   ["UPDATE gb SET a = 0 WHERE id > 40;"])
+
+	def test_pg_rewind_sys_trees_type_caches(self):
+		"""
+        Both sides create different types after the fork, in the same order,
+        so the same oids name different types on the two nodes, and tables
+        that use them.  The rewound master must decode the source's rows
+        with the source's types.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica,
+				    ["CREATE TABLE base (id int PRIMARY KEY) USING orioledb;"],
+				    [
+				        "CREATE TYPE t1 AS (a int, b text);"
+				        "CREATE TYPE t2 AS ENUM ('p', 'q', 'r');"
+				        "CREATE TYPE t3 AS RANGE (subtype = int8);"
+				        "CREATE DOMAIN t4 AS int CHECK (VALUE > 0);"
+				        "CREATE TABLE types (id int PRIMARY KEY, c t1, e t2, "
+				        "rg t3, d t4, s text COLLATE \"C\") USING orioledb;"
+				        "CREATE INDEX types_e ON types (e);"
+				        "CREATE INDEX types_s ON types (s);"
+				        "INSERT INTO types SELECT i, ROW(i, 'v' || i)::t1, "
+				        "(ARRAY['p', 'q', 'r'])[mod(i, 3) + 1]::t2, "
+				        "t3(i, i + 10), i, 's' || i "
+				        "FROM generate_series(1, 300) i;"
+				    ], [
+				        "CREATE TYPE t2 AS ENUM ('x', 'y');"
+				        "CREATE TYPE t1 AS (z float8, w text, v int);"
+				        "CREATE TYPE t3 AS RANGE (subtype = float8);"
+				        "CREATE TABLE types (id int PRIMARY KEY, e t2, c t1, "
+				        "rg t3) USING orioledb;"
+				        "CREATE INDEX types_e ON types (e);"
+				        "INSERT INTO types SELECT i, "
+				        "(ARRAY['x', 'y'])[mod(i, 2) + 1]::t2, "
+				        "ROW(i * 0.5, 'w', i)::t1, t3(i, i + 0.5) "
+				        "FROM generate_series(1, 500) i;", "CHECKPOINT;"
+				    ])
+				self.check_follows(master, replica, ('types', ), [
+				    "ALTER TYPE t2 ADD VALUE 'o' BEFORE 'p';",
+				    "INSERT INTO types SELECT i, ROW(i, 'n')::t1, 'o', "
+				    "t3(i, i + 1), i, 'n' || i "
+				    "FROM generate_series(301, 350) i;"
+				])
+				self.assertEqual(
+				    master.execute(
+				        "SELECT e::text, count(*) FROM types GROUP BY e ORDER BY e"
+				    ),
+				    replica.execute(
+				        "SELECT e::text, count(*) FROM types GROUP BY e ORDER BY e"
+				    ))
+
+	def test_pg_rewind_sys_trees_proc_caches(self):
+		"""
+        Both sides create different functions and an operator class after
+        the fork, in the same order, so the same oids name different
+        functions, and indexes that use them.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE base (id int PRIMARY KEY) USING orioledb;"
+				], [
+				    "CREATE FUNCTION f1(int) RETURNS int IMMUTABLE "
+				    "LANGUAGE sql AS 'SELECT $1 * 2';"
+				    "CREATE FUNCTION rev_cmp(int, int) RETURNS int IMMUTABLE "
+				    "LANGUAGE sql AS 'SELECT btint4cmp($2, $1)';"
+				    "CREATE OPERATOR CLASS rev_ops FOR TYPE int USING btree AS "
+				    "OPERATOR 1 >, OPERATOR 2 >=, OPERATOR 3 =, "
+				    "OPERATOR 4 <=, OPERATOR 5 <, FUNCTION 1 rev_cmp(int, int);"
+				    "CREATE TABLE procs (id int PRIMARY KEY, v int) "
+				    "USING orioledb;"
+				    "CREATE INDEX procs_f ON procs (f1(v));"
+				    "CREATE INDEX procs_rev ON procs (v rev_ops);"
+				    "INSERT INTO procs SELECT i, mod(i * 7, 101) "
+				    "FROM generate_series(1, 300) i;"
+				], [
+				    "CREATE FUNCTION f1(int) RETURNS int IMMUTABLE "
+				    "LANGUAGE sql AS 'SELECT $1 + 1000';"
+				    "CREATE TABLE procs (id int PRIMARY KEY, v int) "
+				    "USING orioledb;"
+				    "CREATE INDEX procs_f ON procs (f1(v));"
+				    "INSERT INTO procs SELECT i, i FROM generate_series(1, 500) i;",
+				    "CHECKPOINT;"
+				])
+				self.check_follows(master, replica, ('procs', ), [
+				    "INSERT INTO procs SELECT i, mod(i, 13) "
+				    "FROM generate_series(301, 340) i;"
+				])
+				queries = [
+				    "SELECT id FROM procs WHERE f1(v) = 14 ORDER BY id",
+				    "SELECT v FROM procs WHERE v > 90 "
+				    "ORDER BY v USING > LIMIT 20"
+				]
+				for query in queries:
+					results = []
+					for node in (master, replica):
+						con = node.connect()
+						con.execute("SET enable_seqscan = off")
+						results.append(con.execute(query))
+						con.close()
+					self.assertEqual(results[0], results[1])
+
+	def test_pg_rewind_sys_trees_in_progress_ddl(self):
+		"""
+        A transaction open at the fork changes a table definition and
+        creates a table: the promoted replica rolls it back, the master
+        commits it.  The system tree keys come from the promotion's record.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master, replica, self.create_table_sql('o_test', 1000),
+				    "ALTER TABLE o_test ADD COLUMN extra int DEFAULT 7;"
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;"
+				    "CREATE TABLE o_new (id int PRIMARY KEY, v text) "
+				    "USING orioledb;"
+				    "INSERT INTO o_new SELECT i, repeat('n', 100) "
+				    "FROM generate_series(1, 500) i;")
+				self.assertIsNone(
+				    master.execute("SELECT to_regclass('o_new')")[0][0])
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM pg_attribute "
+				                   "WHERE attrelid = 'o_test'::regclass "
+				                   "AND attname = 'extra'")[0][0], 0)
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_sys_trees_database(self):
+		"""
+        The master creates a database with an OrioleDB table after the fork;
+        the source does not.  After the rewind the source creates a database
+        of its own, which likely gets the same oid.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def make_db(name, rows):
+
+					def run(node):
+						node.safe_psql(f"CREATE DATABASE {name};")
+						node.safe_psql(
+						    "CREATE EXTENSION orioledb;"
+						    "CREATE TABLE t (id int PRIMARY KEY, v text) "
+						    "USING orioledb;"
+						    f"INSERT INTO t SELECT i, '{name}' || i "
+						    f"FROM generate_series(1, {rows}) i;",
+						    dbname=name)
+
+					return run
+
+				self.rewind_diverged(master, replica,
+				                     self.create_table_sql('o_test', 100), [],
+				                     [make_db('tgt', 300), "CHECKPOINT;"])
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM pg_database "
+				                   "WHERE datname = 'tgt'")[0][0], 0)
+				make_db('src', 200)(replica)
+				self.catchup_orioledb(master)
+				for dbname in ('src', ):
+					self.assertEqual(
+					    master.execute(
+					        "SELECT count(*), sum(hashtext(t::text)) FROM t t",
+					        dbname=dbname),
+					    replica.execute(
+					        "SELECT count(*), sum(hashtext(t::text)) FROM t t",
+					        dbname=dbname))
+
 	def test_pg_rewind_keys_removed_with_wal(self):
 		"""
         The keys of a promotion are WAL: without WAL archiving they go away
@@ -3391,7 +3797,23 @@ class PgRewindTest(BaseTest):
 			self.test_case.catchup_orioledb(self.master)
 			self.test_case.assertEqual(
 			    self.master.execute("SELECT COUNT(*) FROM test2")[0][0], 5)
-			return {}
+			# The rollback takes back what after_promote() added on the
+			# replica
+			return {
+			    'replica': {
+			        'tables': {
+			            '-': ['test2', 'test2', 'test2', 'test2']
+			        },
+			        'indices': {
+			            '+': ['test2_pkey'],
+			            '-': [
+			                'ctid_primary', 'ctid_primary', 'ctid_primary',
+			                'test2_renamed', 'test2_renamed', 'toast', 'toast',
+			                'toast', 'toast'
+			            ]
+			        }
+			    }
+			}
 
 	class _ReplicaTableDropTest(_PgRewindTest):
 
@@ -3565,10 +3987,10 @@ class PgRewindTest(BaseTest):
 				    self._SecondaryIndexRevivalTest(self),
 				    self._PrimaryIndexRevivalTest(self),
 				    self._TableRevivalTest(self),
-				    # self._RewindSysTreesInProgressTest(self),
-				    # self._ReplicaTableDropTest(self),
-				    # self._NewTablesOnTargetAfterPromoteTest(self),
-				    # self._ToastAfterSysTreeRevivalTest(self)
+				    self._RewindSysTreesInProgressTest(self),
+				    self._ReplicaTableDropTest(self),
+				    self._NewTablesOnTargetAfterPromoteTest(self),
+				    self._ToastAfterSysTreeRevivalTest(self)
 				]
 
 				master.safe_psql("""
