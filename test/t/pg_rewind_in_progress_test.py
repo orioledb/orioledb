@@ -160,6 +160,38 @@ class PgRewindInProgressTest(PgRewindBase):
         """
 		self.check_in_progress_trx_rewind("DROP TABLE {t};")
 
+	def test_pg_rewind_in_progress_target_trx_update_drop(self):
+		"""
+        The master updates fork-time rows and drops the table in one
+        transaction, the promoted replica rolls it back.
+        """
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1;"
+		    "DROP TABLE {t};")
+
+	def test_pg_rewind_in_progress_target_trx_update_drop_index(self):
+		"""
+        The master updates fork-time rows and drops their secondary index in
+        one transaction, the promoted replica rolls it back.
+        """
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1;"
+		    "DROP INDEX {t}_val_idx;")
+
+	def test_pg_rewind_target_update_drop(self):
+		"""
+        After the fork the master updates fork-time rows, then drops the
+        table.
+        """
+		self.check_update_drop_rewind("DROP TABLE o_test;")
+
+	def test_pg_rewind_target_update_drop_index(self):
+		"""
+        After the fork the master updates fork-time rows, then drops their
+        secondary index.
+        """
+		self.check_update_drop_rewind("DROP INDEX o_test_val_idx;")
+
 	def test_pg_rewind_in_progress_target_trx_keeps_committed(self):
 		"""
         A transaction that commits while the rewound one is in progress
