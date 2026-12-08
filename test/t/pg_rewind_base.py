@@ -386,6 +386,25 @@ class PgRewindBase(BaseTest):
 						self.assertTrue(any('Index' in row[0] for row in plan))
 					con.close()
 
+	def check_update_drop_rewind(self, drop_sql):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val_idx ON o_test (val);", [], [
+				        "UPDATE o_test SET val = 'master' "
+				        "WHERE mod(id, 10) = 1;", drop_sql
+				    ])
+				self.assertEqual(self.table_digest(master, 'o_test'),
+				                 self.table_digest(replica, 'o_test'))
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica)
+
 	def check_rewind_keys_promotion_crash(self, event, keys_expected=True):
 		with self.node as master:
 			self.enable_archive(master)
@@ -667,6 +686,29 @@ class PgRewindBase(BaseTest):
 				    "CREATE INDEX o_test_val_idx ON o_test (val);",
 				    work(replica_work), work(master_work))
 				self.exercise_rewound(master, replica, ('o_test', 'h_test'))
+
+	def check_follows(self, master, replica, tables, more_sql):
+		"""
+        The rewound master has the source's rows in tables, scans agree with
+        and without indexes, and it keeps up with more_sql on the source.
+        """
+		self.assert_same_tables(master, replica, tables)
+		self.run_sql(replica, more_sql)
+		self.catchup_orioledb(master)
+		self.assert_same_tables(master, replica, tables)
+		for node in (master, replica):
+			con = node.connect()
+			con.execute("SET enable_seqscan = off")
+			con.execute("SET enable_bitmapscan = off")
+			for table in tables:
+				self.assertEqual(
+				    con.execute(
+				        f"SELECT count(*), coalesce(sum(hashtext(t::text)), 0) "
+				        f"FROM {table} t WHERE id > 0"),
+				    replica.execute(
+				        f"SELECT count(*), coalesce(sum(hashtext(t::text)), 0) "
+				        f"FROM {table} t"))
+			con.close()
 
 	def _substract_lists(self, list1: list, list2: list) -> list:
 		remaining = Counter(list2)
@@ -987,7 +1029,23 @@ class PgRewindBase(BaseTest):
 			self.test_case.catchup_orioledb(self.master)
 			self.test_case.assertEqual(
 			    self.master.execute("SELECT COUNT(*) FROM test2")[0][0], 5)
-			return {}
+			# The rollback takes back what after_promote() added on the
+			# replica
+			return {
+			    'replica': {
+			        'tables': {
+			            '-': ['test2', 'test2', 'test2', 'test2']
+			        },
+			        'indices': {
+			            '+': ['test2_pkey'],
+			            '-': [
+			                'ctid_primary', 'ctid_primary', 'ctid_primary',
+			                'test2_renamed', 'test2_renamed', 'toast', 'toast',
+			                'toast', 'toast'
+			            ]
+			        }
+			    }
+			}
 
 	class _ReplicaTableDropTest(_PgRewindTest):
 

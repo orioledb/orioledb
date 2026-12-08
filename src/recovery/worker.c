@@ -1128,6 +1128,10 @@ apply_tbl_insert(OTableDescr *descr, OTuple tuple,
 		if (!isPrimary && id->state != OINDEX_STATE_VALID)
 			continue;
 
+		/* pg_rewind has applied the whole tree */
+		if (!isPrimary && rewind_tree_revived(id->oids))
+			continue;
+
 		if (!isPrimary)
 		{
 			stuple = tts_orioledb_make_secondary_tuple(slot, descr->indices[i], true);
@@ -1236,6 +1240,10 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 
 		/* CIC: skip BUILDING secondaries.  See apply_tbl_insert. */
 		if (!isPrimary && id->state != OINDEX_STATE_VALID)
+			continue;
+
+		/* pg_rewind has applied the whole tree */
+		if (!isPrimary && rewind_tree_revived(id->oids))
 			continue;
 
 		if (isPrimary)

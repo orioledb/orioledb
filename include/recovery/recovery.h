@@ -33,6 +33,7 @@ extern void rewind_keys_remove_parts(void);
 extern void rewind_keys_finish_process(int worker_id);
 extern void rewind_keys_captured_all(XLogRecPtr switchpoint);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
+extern bool rewind_tree_revived(ORelOids oids);
 extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);
 
 extern Size recovery_shmem_needs(void);
