@@ -14,3 +14,9 @@ RETURNS bytea
 AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
 REVOKE ALL ON FUNCTION orioledb_pg_rewind_new_row_versions(old_rows_table oid) FROM PUBLIC;
+
+CREATE FUNCTION orioledb_pg_rewind_divergence_keys(switchpoint pg_lsn)
+RETURNS bytea
+AS 'MODULE_PATHNAME'
+VOLATILE LANGUAGE C;
+REVOKE ALL ON FUNCTION orioledb_pg_rewind_divergence_keys(switchpoint pg_lsn) FROM PUBLIC;

@@ -15,8 +15,10 @@
 #include "access/xlogreader.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
+#include "fe_utils/string_utils.h"
 #include "fmgr.h"
 #include "libpq-fe.h"
+#include "pqexpbuffer.h"
 #include "pg_rewind_ext.h"
 #include "replication/message.h"
 
@@ -25,7 +27,7 @@ typedef struct OrioledbKey
 	uint8		tupleFormatFlags;
 	uint32		dataLength;
 	char		data[FLEXIBLE_ARRAY_MEMBER];
-} OrioledbKey;
+}			OrioledbKey;
 
 typedef struct
 {
@@ -34,7 +36,7 @@ typedef struct
 	Oid			reloid;
 	Oid			relnode;
 	Oid			spcoid;
-} OrioledbTreeKey;
+}			OrioledbTreeKey;
 
 typedef struct OrioledbTree
 {
@@ -42,27 +44,38 @@ typedef struct OrioledbTree
 	uint32		nkeys;
 	int			allocated;
 	OrioledbKey **keys;
-} OrioledbTree;
+}			OrioledbTree;
 
 typedef struct OrioledbKeyMap
 {
 	int			ntrees;
 	int			allocated;
 	OXid		divXid;
+
 	/*
-	 * Smallest OXid carried by a WAL_REC_XID record in the replayed WAL
-	 * range (i.e. the source's first transaction after the divergence
-	 * point).  It is the lowest xid recovery will ever reference during
-	 * replay, so it is a safe -- and tight -- floor for seeding
-	 * globalXmin / checkpointRetainXmin after rewind.
+	 * Smallest OXid carried by a WAL_REC_XID record in the replayed WAL range
+	 * (i.e. the source's first transaction after the divergence point).  It
+	 * is the lowest xid recovery will ever reference during replay, so it is
+	 * a safe -- and tight -- floor for seeding globalXmin /
+	 * checkpointRetainXmin after rewind.
 	 */
 	OXid		minReplayXid;
 	OrioledbTree *trees;
 	bool		fill_map;
 	OrioledbTreeKey tree_key;
-} OrioledbKeyMap;
 
-static void orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key);
+	/*
+	 * The keys the promotion at the divergence point rolled back.  They are
+	 * logged on the promoted node's timeline: the target's WAL scan finds
+	 * them there if the target is the promoted node.  'rewind_keys' holds the
+	 * records of the attempt being read.
+	 */
+	XLogRecPtr	divergerec;
+	StringInfo	rewind_keys;
+	bool		rewind_keys_found;
+}			OrioledbKeyMap;
+
+static void orioledb_tree_add(OrioledbTree * tree, OrioledbKey * key);
 
 static char copy_header[11] = "PGCOPY\n\377\r\n\0";
 
@@ -84,12 +97,15 @@ create_orioledb_key_map(void)
 	result->divXid = InvalidOXid;
 	result->minReplayXid = InvalidOXid;
 	result->fill_map = false;
+	result->divergerec = InvalidXLogRecPtr;
+	result->rewind_keys = NULL;
+	result->rewind_keys_found = false;
 	result->trees = palloc0(sizeof(OrioledbTree) * result->allocated);
 	return result;
 }
 
 static void
-fill_orioledb_tree(OrioledbTree *tree, OrioledbTreeKey tree_key)
+fill_orioledb_tree(OrioledbTree * tree, OrioledbTreeKey tree_key)
 {
 	tree->tree_key = tree_key;
 	tree->allocated = 8;
@@ -109,7 +125,7 @@ create_orioledb_key(size_t dataLength, char data[], uint8 tupleFormatFlags)
 }
 
 static void
-free_orioledb_key_map(OrioledbKeyMap *map)
+free_orioledb_key_map(OrioledbKeyMap * map)
 {
 	int			i;
 
@@ -162,7 +178,7 @@ typedef struct
 	int			(*const compar) (const void *, const void *);
 	void	   *last_visited;
 	int			last_compar_result;
-} bsearch_insertion_state;
+}			bsearch_insertion_state;
 
 static int
 bsearch_insertion_compare(const void *a, const void *b)
@@ -175,7 +191,7 @@ bsearch_insertion_compare(const void *a, const void *b)
 }
 
 static void
-orioledb_key_map_add_tree(OrioledbKeyMap *map, OrioledbTreeKey tree_key)
+orioledb_key_map_add_tree(OrioledbKeyMap * map, OrioledbTreeKey tree_key)
 {
 	int			insert_index = 0;
 
@@ -208,7 +224,7 @@ orioledb_key_map_add_tree(OrioledbKeyMap *map, OrioledbTreeKey tree_key)
 }
 
 static void
-orioledb_key_map_add_key(OrioledbKeyMap *map, OrioledbKey *key)
+orioledb_key_map_add_key(OrioledbKeyMap * map, OrioledbKey * key)
 {
 	void	   *result = bsearch(&map->tree_key, map->trees, map->ntrees,
 								 sizeof(OrioledbTree), orioledb_key_cmp);
@@ -218,7 +234,7 @@ orioledb_key_map_add_key(OrioledbKeyMap *map, OrioledbKey *key)
 }
 
 static void
-orioledb_key_map_print(OrioledbKeyMap *map)
+orioledb_key_map_print(OrioledbKeyMap * map)
 {
 	int			i;
 
@@ -233,7 +249,7 @@ orioledb_key_map_print(OrioledbKeyMap *map)
 }
 
 static void
-orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
+orioledb_tree_add(OrioledbTree * tree, OrioledbKey * key)
 {
 	tree->keys[tree->nkeys] = key;
 	tree->nkeys++;
@@ -269,7 +285,7 @@ appendOidStringInfo(StringInfo str, Oid oid)
 }
 
 static void
-serialize_tree(StringInfo str, OrioledbTree *tree)
+serialize_tree(StringInfo str, OrioledbTree * tree)
 {
 	int			j;
 	StringInfo	keys_str;
@@ -309,7 +325,7 @@ serialize_tree(StringInfo str, OrioledbTree *tree)
 }
 
 static void
-serialize_key_map(StringInfo str, OrioledbKeyMap *map)
+serialize_key_map(StringInfo str, OrioledbKeyMap * map)
 {
 	int			i;
 
@@ -325,11 +341,10 @@ serialize_key_map(StringInfo str, OrioledbKeyMap *map)
 static void
 run_pg_ctl(const char *argv0, const char *target_args[])
 {
-#define MAXCMDLEN (4 * MAXPGPATH)
 #define PGCTL_VERSIONSTR "pg_ctl (PostgreSQL) " PG_VERSION "\n"
+	PQExpBuffer cmd;
 	int			ret;
 	char		exec_path[MAXPGPATH + 1];
-	char		cmd[MAXCMDLEN + 1];
 	const char *progname;
 	const char **target_arg;
 
@@ -356,20 +371,18 @@ run_pg_ctl(const char *argv0, const char *target_args[])
 					 "postgres", full_path, progname);
 	}
 
-	cmd[0] = '\0';
-	strncat(cmd, exec_path, MAXCMDLEN);
-	strncat(cmd, " ", MAXCMDLEN);
-	target_arg = target_args;
-	while (*target_arg)
+	cmd = createPQExpBuffer();
+	appendShellString(cmd, exec_path);
+	for (target_arg = target_args; *target_arg; target_arg++)
 	{
-		strncat(cmd, *target_arg, MAXCMDLEN);
-		strncat(cmd, " ", MAXCMDLEN);
-		target_arg++;
+		appendPQExpBufferChar(cmd, ' ');
+		appendShellString(cmd, *target_arg);
 	}
-	pg_log_debug("executing \"%s\"", cmd);
-	if (system(cmd) != 0)
-		pg_fatal("Failed command: %s", cmd);
-	return;
+
+	pg_log_debug("executing \"%s\"", cmd->data);
+	if (system(cmd->data) != 0)
+		pg_fatal("failed command: %s", cmd->data);
+	destroyPQExpBuffer(cmd);
 }
 
 static void
@@ -402,7 +415,7 @@ stop_target_postgres(const char *argv0, const char *datadir)
  * In the event of a failure, exit immediately.
  */
 static void
-run_simple_command(PGconn *connection, const char *sql, bool target)
+run_simple_command(PGconn * connection, const char *sql, bool target)
 {
 	PGresult   *res;
 
@@ -417,7 +430,7 @@ run_simple_command(PGconn *connection, const char *sql, bool target)
 }
 
 static void
-libpq_create_table_and_copy_data(PGconn *connection,
+libpq_create_table_and_copy_data(PGconn * connection,
 								 StringInfo str,
 								 bool target)
 {
@@ -475,7 +488,7 @@ libpq_create_table_and_copy_data(PGconn *connection,
 }
 
 static void
-libpq_function_copy_out(PGconn *connection, const char *query,
+libpq_function_copy_out(PGconn * connection, const char *query,
 						StringInfo result_str)
 {
 	PGresult   *res;
@@ -539,7 +552,7 @@ typedef struct TargetInfo
 	long		port;
 	bool		is_tcp;
 	char		host[FLEXIBLE_ARRAY_MEMBER];
-} TargetInfo;
+}			TargetInfo;
 
 static TargetInfo *
 get_target_info(const char *datadir)
@@ -588,7 +601,7 @@ get_target_info(const char *datadir)
 }
 
 static bool
-libpq_is_orioledb_available(PGconn *connection, bool target)
+libpq_is_orioledb_available(PGconn * connection, bool target)
 {
 	bool		result = true;
 	PGresult   *res;
@@ -608,7 +621,7 @@ libpq_is_orioledb_available(PGconn *connection, bool target)
 }
 
 static bool
-libpq_is_readonly(PGconn *connection, bool target)
+libpq_is_readonly(PGconn * connection, bool target)
 {
 	bool		result = true;
 	PGresult   *res;
@@ -628,7 +641,7 @@ libpq_is_readonly(PGconn *connection, bool target)
 }
 
 static bool
-libpq_is_orioledb_installed(PGconn *connection, bool target)
+libpq_is_orioledb_installed(PGconn * connection, bool target)
 {
 	bool		result = true;
 	PGresult   *res;
@@ -648,7 +661,7 @@ libpq_is_orioledb_installed(PGconn *connection, bool target)
 }
 
 static bool
-sort_rows_on_target(OrioledbKeyMap *orioledb_map, const char *argv0,
+sort_rows_on_target(OrioledbKeyMap * orioledb_map, const char *argv0,
 					const char *datadir, bool debug, StringInfo result)
 {
 	PGconn	   *target_conn;
@@ -852,8 +865,8 @@ patch_orioledb_control_file(const char *datadir, OXid divXid)
 }
 
 static void
-orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *argv0,
-						 const char *datadir, bool debug, PGconn *conn,
+orioledb_process_row_map(OrioledbKeyMap * orioledb_map, const char *argv0,
+						 const char *datadir, bool debug, PGconn * conn,
 						 XLogRecPtr startpoint, OXid lastXid)
 {
 	StringInfo	str;
@@ -914,22 +927,40 @@ read_ntoh32(char **ptr)
 	return pg_ntoh32(u32data);
 }
 
+static uint16
+read_ntoh16(char **ptr)
+{
+	uint16		u16data;
+
+	memcpy(&u16data, *ptr, sizeof(u16data));
+	*ptr += sizeof(u16data);
+	return pg_ntoh16(u16data);
+}
+
+static uint64
+read_ntoh64(char **ptr)
+{
+	uint64		u64data;
+
+	memcpy(&u64data, *ptr, sizeof(u64data));
+	*ptr += sizeof(u64data);
+	return pg_ntoh64(u64data);
+}
+
 /*
- * Add the keys of a rewind keys file (see rewind_keys_save()) to the key map.
- * Returns the number of keys.
+ * Add the entries of the keys the promotion rolled back (see
+ * rewind_keys_capture()) to the key map.  Returns the number of keys.
  */
 static int
-add_rewind_keys(OrioledbKeyMap *map, char *ptr, char *end,
-				const char *what)
+add_rewind_key_entries(OrioledbKeyMap * map, char *ptr, char *end,
+					   const char *what)
 {
 	int			nkeys = 0;
 
-	if (end - ptr < (int) sizeof(uint32) || read_ntoh32(&ptr) != REWIND_KEYS_MAGIC)
-		pg_fatal("unexpected contents of %s", what);
-
 	while (ptr < end)
 	{
-		OrioledbTreeKey tree_key = { 0 };
+		OrioledbTreeKey tree_key = {0};
+		ORelOids	tree_oids;
 		uint8		formatFlags;
 		uint32		len;
 
@@ -941,6 +972,16 @@ add_rewind_keys(OrioledbKeyMap *map, char *ptr, char *end,
 		tree_key.reloid = read_ntoh32(&ptr);
 		tree_key.relnode = read_ntoh32(&ptr);
 		tree_key.spcoid = read_ntoh32(&ptr);
+		tree_oids.datoid = tree_key.datoid;
+		tree_oids.reloid = tree_key.reloid;
+		tree_oids.relnode = tree_key.relnode;
+		tree_oids.spcoid = tree_key.spcoid;
+		if (tree_key.type < oIndexInvalid || tree_key.type > oIndexExclusion ||
+			(!IS_SYS_TREE_OIDS(tree_oids) &&
+			 tree_key.type != oIndexInvalid &&
+			 tree_key.type != oIndexToast &&
+			 tree_key.type != oIndexBridge))
+			pg_fatal("unsupported tree type in %s", what);
 
 		formatFlags = *(uint8 *) ptr;
 		ptr += sizeof(uint8);
@@ -952,14 +993,63 @@ add_rewind_keys(OrioledbKeyMap *map, char *ptr, char *end,
 
 		orioledb_key_map_add_tree(map, tree_key);
 		map->tree_key = tree_key;
-		orioledb_key_map_add_key(map, create_orioledb_key(len, ptr, formatFlags));
+		orioledb_key_map_add_key(map,
+								 create_orioledb_key(len, ptr, formatFlags));
 		ptr += len;
 		nkeys++;
 	}
-
 	return nkeys;
 }
 
+/*
+ * Handle ORIOLEDB_XLOG_REWIND_KEYS record of the target's WAL.  The records
+ * of the promotion at the divergence point are put together here; this is the
+ * promoted target case.  A promotion logs its keys in one or several records
+ * which come first after the switchpoint.  Take the first complete set: the
+ * one a crash interrupted has no last record, and a restart logs them over.
+ */
+static void
+extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map)
+{
+	char	   *ptr = XLogRecGetData(record);
+	uint32		len = XLogRecGetDataLen(record);
+	uint16		version;
+	uint16		flags;
+	XLogRecPtr	switchpoint;
+	uint32		payload_len;
+
+	if (len < REWIND_KEYS_WAL_HEADER_SIZE)
+		pg_fatal("truncated OrioleDB rewind keys WAL record at %X/%X",
+				 LSN_FORMAT_ARGS(record->ReadRecPtr));
+	version = read_ntoh16(&ptr);
+	flags = read_ntoh16(&ptr);
+	switchpoint = read_ntoh64(&ptr);
+	payload_len = read_ntoh32(&ptr);
+	if (version != REWIND_KEYS_WAL_VERSION ||
+		len != REWIND_KEYS_WAL_HEADER_SIZE + payload_len)
+		pg_fatal("invalid OrioleDB rewind keys WAL record at %X/%X",
+				 LSN_FORMAT_ARGS(record->ReadRecPtr));
+	if (switchpoint != map->divergerec || map->rewind_keys_found)
+		return;
+
+	if (map->rewind_keys == NULL)
+		map->rewind_keys = makeStringInfo();
+	if (flags & REWIND_KEYS_FIRST)
+		resetStringInfo(map->rewind_keys);
+	appendBinaryStringInfoNT(map->rewind_keys, ptr, payload_len);
+	if (flags & REWIND_KEYS_LAST)
+	{
+		int			nkeys;
+
+		nkeys = add_rewind_key_entries(map, map->rewind_keys->data,
+									   map->rewind_keys->data +
+									   map->rewind_keys->len,
+									   "OrioleDB rewind keys of the target");
+		map->rewind_keys_found = true;
+		pg_log_info("added %d keys of rows rolled back at the divergence point, "
+					"found on the target", nkeys);
+	}
+}
 
 /*
  * Add the keys of the rows the promotion at the divergence point rolled
@@ -976,80 +1066,49 @@ add_rewind_keys(OrioledbKeyMap *map, char *ptr, char *end,
  *                                [B: recovery_finish(), rolls T back]
  *
  * We can't easily roll the already-committed transaction back.  The promotion
- * is usually the source's, but it is the target's when a promoted standby is
- * rewound back into its old primary.  So here we look at both: the promoted
- * server and its standbys keep the keys under the switchpoint, which is the
- * divergence point.
+ * logs the keys of the rows it rolled back to WAL right after the switchpoint.
+ * It is usually the source's, so ask the source server to read them.  It is
+ * the target's when a promoted standby is rewound back into its old primary:
+ * extract_rewind_keys() takes them from the target's WAL then.
  */
 static void
-add_divergence_rewind_keys(OrioledbKeyMap *orioledb_map, PGconn *conn,
-						   const char *datadir_target, XLogRecPtr divergerec)
+add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn)
 {
-	char		path[MAXPGPATH];
-	char		target_path[MAXPGPATH];
-	char		what[MAXPGPATH + 32];
+	char		switchpoint[32];
 	const char *params[1];
 	PGresult   *res;
-	bool		found = false;
-	int			nkeys = 0;
-	int			fd;
 
-	snprintf(path, sizeof(path), REWIND_KEYS_FILENAME_FORMAT,
-			 LSN_FORMAT_ARGS(divergerec));
+	snprintf(switchpoint, sizeof(switchpoint), "%X/%X",
+			 LSN_FORMAT_ARGS(map->divergerec));
+	params[0] = switchpoint;
 
-	params[0] = path;
-	res = PQexecParams(conn,
-					   "SELECT pg_catalog.pg_read_binary_file($1, 0, s.size, true) "
-					   "FROM pg_catalog.pg_stat_file($1, true) s",
-					   1, NULL, params, NULL, NULL, 1);
-	if (PQresultStatus(res) != PGRES_TUPLES_OK)
-		pg_fatal("could not read \"%s\" from the source server: %s",
-				 path, PQresultErrorMessage(res));
-	if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
+	if (libpq_is_orioledb_installed(conn, false))
 	{
-		char	   *ptr = PQgetvalue(res, 0, 0);
+		res = PQexecParams(conn,
+						   "SELECT public.orioledb_pg_rewind_divergence_keys($1::pg_lsn)",
+						   1, NULL, params, NULL, NULL, 1);
+		if (PQresultStatus(res) != PGRES_TUPLES_OK)
+			pg_fatal("could not read the OrioleDB rewind keys of the divergence point %s "
+					 "from the source server: %s",
+					 switchpoint, PQresultErrorMessage(res));
+		if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
+		{
+			char	   *keys = PQgetvalue(res, 0, 0);
+			int			nkeys;
 
-		snprintf(what, sizeof(what), "\"%s\" on the source server", path);
-		nkeys += add_rewind_keys(orioledb_map, ptr,
-								 ptr + PQgetlength(res, 0, 0), what);
-		found = true;
+			nkeys = add_rewind_key_entries(map, keys,
+										   keys + PQgetlength(res, 0, 0),
+										   "OrioleDB rewind keys of the source");
+			map->rewind_keys_found = true;
+			pg_log_info("added %d keys of rows rolled back at the divergence point, "
+						"found on the source", nkeys);
+		}
+		PQclear(res);
 	}
-	PQclear(res);
 
-	snprintf(target_path, sizeof(target_path), "%s/%s", datadir_target, path);
-	fd = open(target_path, O_RDONLY | PG_BINARY, 0);
-	if (fd >= 0)
-	{
-		struct stat st;
-		char	   *buf;
-
-		if (fstat(fd, &st) != 0)
-			pg_fatal("could not stat file \"%s\": %m", target_path);
-		buf = pg_malloc(st.st_size);
-		if (read(fd, buf, st.st_size) != st.st_size)
-			pg_fatal("could not read file \"%s\": %m", target_path);
-		close(fd);
-
-		snprintf(what, sizeof(what), "\"%s\"", target_path);
-		nkeys += add_rewind_keys(orioledb_map, buf, buf + st.st_size, what);
-		pg_free(buf);
-		found = true;
-	}
-	else if (errno != ENOENT)
-		pg_fatal("could not open file \"%s\": %m", target_path);
-
-	if (!found)
-	{
-		/*
-		 * This situation may happen and it is ok, just in case we throw the
-		 * warning here.
-		 */
-		pg_log_warning("Target and source servers don't have the OrioleDB"
-					   "rewind keys of the divergence point %x/%X",
-					   LSN_FORMAT_ARGS(divergerec));
-	}
-	else
-		pg_log_info("added %d keys of rows rolled back at the divergence point", nkeys);
+	if (!map->rewind_keys_found)
+		pg_fatal("neither source nor target server has the OrioleDB rewind keys "
+				 "for divergence point %s", switchpoint);
 }
 
 static WalParseResult
@@ -1189,9 +1248,12 @@ extract_row_info(XLogReaderState *record, void *arg)
 {
 	RmgrId		rmid = XLogRecGetRmid(record);
 
-	/* Only containers carry changes; skip ORIOLEDB_XLOG_REWIND_KEYS */
 	if (rmid == ORIOLEDB_RMGR_ID &&
-		(XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)
+		(XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		extract_rewind_keys(record, (OrioledbKeyMap *) arg);
+	/* Only containers carry changes */
+	else if (rmid == ORIOLEDB_RMGR_ID &&
+			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)
 	{
 		Pointer		startPtr = (Pointer) XLogRecGetData(record);
 		int			msg_len = XLogRecGetDataLen(record);
@@ -1251,32 +1313,33 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 				 (unsigned long) targetLastXid);
 
 	orioledb_map->fill_map = true;
+	orioledb_map->divergerec = divergerec;
 	SimpleXLogRead(datadir_target, startpoint, tliIndex, endpoint,
 				   restoreCommand, extract_row_info, orioledb_map);
-	add_divergence_rewind_keys(orioledb_map, source_conn, datadir_target,
-							   divergerec);
+	add_divergence_rewind_keys(orioledb_map, source_conn);
+
 	/*
 	 * Choose the xid floor (divXid) used to seed globalXmin /
 	 * checkpointRetainXmin after rewind.  Recovery pins recovery_xmin to
-	 * checkpointRetainXmin and asserts that runXmin / globalXmin never
-	 * move below their seed, so divXid must be a true floor: it has to be
-	 * <= every xid recovery will reference.
+	 * checkpointRetainXmin and asserts that runXmin / globalXmin never move
+	 * below their seed, so divXid must be a true floor: it has to be <= every
+	 * xid recovery will reference.
 	 *
 	 * The lowest WAL_REC_XID oxid seen in the replayed range (minReplayXid)
 	 * is exactly that floor: it is the source's first transaction after the
 	 * divergence point, so no replayed xid is below it.  It is also strictly
-	 * above every in-progress oxid named by the common checkpoint's xids
-	 * file (those started before the divergence point), which lets recovery
-	 * drain them via the fast-path-abort path in update_run_xmin().
+	 * above every in-progress oxid named by the common checkpoint's xids file
+	 * (those started before the divergence point), which lets recovery drain
+	 * them via the fast-path-abort path in update_run_xmin().
 	 *
 	 * The target's own checkpoint lastXid (nextXid at the target's last
 	 * checkpoint) is NOT a safe floor in general: if the target
-	 * auto-checkpointed after divergence, its nextXid advances past xids
-	 * that the source's WAL still references, which would trip the
-	 * monotonicity invariant.  It is only used as a fallback when the
-	 * replayed range carries no orioledb transactions at all -- then no
-	 * replayed xid can violate the invariant, and the (necessarily higher)
-	 * lastXid still lets recovery drain any in-progress checkpoint oxids.
+	 * auto-checkpointed after divergence, its nextXid advances past xids that
+	 * the source's WAL still references, which would trip the monotonicity
+	 * invariant.  It is only used as a fallback when the replayed range
+	 * carries no orioledb transactions at all -- then no replayed xid can
+	 * violate the invariant, and the (necessarily higher) lastXid still lets
+	 * recovery drain any in-progress checkpoint oxids.
 	 */
 	if (OXidIsValid(orioledb_map->minReplayXid))
 		orioledb_map->divXid = orioledb_map->minReplayXid;
