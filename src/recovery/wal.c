@@ -24,6 +24,7 @@
 #include "recovery/wal_record.h"
 #include "tableam/descr.h"
 #include "transam/oxid.h"
+#include "utils/stopevent.h"
 
 #include "replication/message.h"
 #include "replication/origin.h"
@@ -368,6 +369,10 @@ wal_joint_commit(OXid oxid, TransactionId logicalXid, TransactionId xid,
 								subTransaction);
 	walPos = flush_local_wal(!subTransaction, false);
 	local_wal.has_material_changes = false;
+
+	/* Between this record and the builtin commit record */
+	if (!subTransaction)
+		STOPEVENT(STOPEVENT_JOINT_COMMIT_WRITTEN, NULL);
 
 	/*
 	 * Don't need to flush local WAL, because we only commit if builtin
