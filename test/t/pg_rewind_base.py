@@ -36,7 +36,8 @@ class PgRewindBase(BaseTest):
 	              extension_option="--extension",
 	              source_pgdata=None,
 	              expect_error=False,
-	              kill_after_rewind_file=False):
+	              kill_after_rewind_file=False,
+	              restore_target_wal=False):
 		if platform == "darwin":
 			dlsuffix = 'dylib'
 		elif platform == "win32":
@@ -57,6 +58,9 @@ class PgRewindBase(BaseTest):
 			    "--source-server",
 			    f"port={source_port} dbname={default_dbname()}"
 			])
+
+		if restore_target_wal:
+			pg_rewind_params.append("--restore-target-wal")
 
 		if verbose == True:
 			pg_rewind_params.extend(["--progress", "--debug"])
@@ -266,7 +270,8 @@ class PgRewindBase(BaseTest):
 	                           trx_sql,
 	                           committed_sql=None,
 	                           before_rewind=None,
-	                           source_pgdata=False):
+	                           source_pgdata=False,
+	                           **rewind_args):
 		"""
         Run setup_sql on the master and stream it to the replica.  Then run
         trx_sql in a transaction that is still in progress when the replica
@@ -299,7 +304,8 @@ class PgRewindBase(BaseTest):
 		con.close()
 		if before_rewind:
 			before_rewind()
-		return self.rewind_and_follow(master, replica, source_pgdata)
+		return self.rewind_and_follow(master, replica, source_pgdata,
+		                              **rewind_args)
 
 	def rewind_and_follow(self,
 	                      master: testgres.PostgresNode,
