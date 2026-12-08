@@ -58,6 +58,8 @@
 #include "pgstat.h"
 #include "postmaster/bgwriter.h"
 #include "storage/bufmgr.h"
+#include "storage/ipc.h"
+#include "storage/pmsignal.h"
 #include "storage/proc.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
@@ -769,6 +771,14 @@ wait_finish_active_commits(XLogRecPtr redo_pos)
 	{
 		while (pg_atomic_read_u64(&oProcData[i].commitInProgressXlogLocation) <= redo_pos)
 		{
+			/*
+			 * CHECK_FOR_INTERRUPTS() does not detect postmaster death.
+			 * postmaster_death_handler() only sets the flag that
+			 * PostmasterIsAlive() reads.
+			 */
+			if (IsUnderPostmaster && !PostmasterIsAlive())
+				proc_exit(1);
+
 			/*
 			 * A commit we are waiting for may be inside
 			 * RegisterSyncRequest(), which blocks until the checkpointer
