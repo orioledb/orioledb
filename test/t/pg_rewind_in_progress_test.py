@@ -2,9 +2,12 @@ import copy
 from itertools import chain
 from collections import Counter
 import os
+import re
 from shutil import rmtree
 import socket
+import struct
 import subprocess
+import time
 from tempfile import mkdtemp
 from typing import List
 from unittest import result
@@ -116,6 +119,39 @@ class PgRewindInProgressTest(PgRewindBase):
 		self.check_in_progress_trx_rewind(
 		    "DELETE FROM {t} WHERE mod(id, 10) = 2;")
 
+	def test_pg_rewind_in_progress_primary_key_update_single_worker(self):
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET id = id + 10000 WHERE mod(id, 10) = 4;",
+		    recovery_pool_size=1)
+
+	def test_pg_rewind_in_progress_toast_update(self):
+		self.check_in_progress_trx_rewind(
+		    "UPDATE {t} SET val = repeat('unfinished', 2000) "
+		    "WHERE mod(id, 10) = 5;")
+
+	def test_pg_rewind_more_than_four_mb_of_keys(self):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master, replica, """
+                        CREATE TABLE o_large_keys (
+                            id text PRIMARY KEY,
+                            val text
+                        ) USING orioledb;
+                        INSERT INTO o_large_keys
+                            SELECT lpad(id::text, 2000, 'x'), 'orig'
+                                FROM generate_series(1, 2500) id;
+                    """, "UPDATE o_large_keys SET val = 'unfinished'")
+				expected = [(2500, 2500)]
+				query = """
+                    SELECT count(*), count(*) FILTER (WHERE val = 'orig')
+                        FROM o_large_keys
+                """
+				self.assertEqual(master.execute(query), expected)
+				self.assertEqual(replica.execute(query), expected)
+
 	def test_pg_rewind_in_progress_target_trx_drop(self):
 		"""
         The master commits DROP TABLE, but the promoted replica rolls it back.
@@ -132,6 +168,84 @@ class PgRewindInProgressTest(PgRewindBase):
 		    "UPDATE {t} SET val = 'trx' WHERE mod(id, 10) = 1;",
 		    "UPDATE {t} SET val = 'committed' WHERE mod(id, 10) = 3;",
 		    orig_rows=900)
+
+	def test_pg_rewind_zero_entry_file(self):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    CREATE TABLE o_test (id integer PRIMARY KEY) USING orioledb;
+                    INSERT INTO o_test VALUES (1);
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT")
+
+				self.assertEqual(self.divergence_keys(replica), b'')
+
+				replica.safe_psql("INSERT INTO o_test VALUES (2)")
+				master.safe_psql("INSERT INTO o_test VALUES (3)")
+				self.rewind_and_follow(master, replica)
+				self.assertEqual(
+				    master.execute("SELECT * FROM o_test ORDER BY id"),
+				    [(1, ), (2, )])
+
+	def test_pg_rewind_zero_entry_file_without_replay(self):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			master.safe_psql("CREATE EXTENSION orioledb;")
+			master.stop()
+
+			# A clean shutdown checkpoint needs no WAL replay. PostgreSQL
+			# therefore skips RmgrCleanup() when this node enters standby and
+			# is promoted immediately.
+			signal_name = os.path.join(master.data_dir, "standby.signal")
+			with open(signal_name, 'a'):
+				os.utime(signal_name, None)
+			master.start()
+			master.promote()
+
+			self.assertEqual(self.divergence_keys(master), b'')
+
+	def test_pg_rewind_missing_rewind_keys_fails(self):
+		"""
+        The keys of the promotion are gone with the WAL around its
+        switchpoint: pg_rewind must stop instead of taking it for a promotion
+        without keys.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    CREATE TABLE h_test (id int);
+                """)
+				replica.append_conf(wal_keep_size='0')
+				replica.start()
+				self.catchup_orioledb(replica)
+				replica.promote()
+				for i in range(4):
+					replica.safe_psql("INSERT INTO h_test VALUES (1);")
+					replica.safe_psql("SELECT pg_switch_wal();")
+					replica.safe_psql("CHECKPOINT;")
+				master.safe_psql("INSERT INTO h_test VALUES (2);")
+
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				_, _, err = self.pg_rewind_master(master,
+				                                  replica.port,
+				                                  'origin',
+				                                  expect_error=True)
+				self.assertIn('could not read the OrioleDB rewind keys',
+				              err.decode())
 
 	def test_pg_rewind_in_progress_trx_promoted_target(self):
 		"""
@@ -191,18 +305,324 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.assertEqual(master.execute(query), [(1000, 200)])
 				self.assertEqual(replica.execute(query), [(1000, 200)])
 
-				# No timeline of the replica begins at its old switchpoint
-				# anymore: its next restartpoint removes the keys
+	# 1100 keys of about 2 kB: the promotion logs them in three WAL records
+	WIDE_KEYS_ROWS = 1100
+	WIDE_KEYS_SQL = f"""
+        CREATE EXTENSION pg_walinspect;
+        CREATE TABLE o_test (
+            id text PRIMARY KEY,
+            val text
+        ) USING orioledb;
+        INSERT INTO o_test SELECT id || repeat(md5(id::text), 62), 'orig'
+            FROM generate_series(1, {WIDE_KEYS_ROWS}) id;
+    """
+
+	def assert_keys_records(self, promoted):
+		switchpoint = self.switchpoint_of(promoted)
+		self.assertEqual(
+		    promoted.execute(f"""
+                SELECT count(*)
+                    FROM pg_get_wal_records_info(
+                        '{switchpoint}', pg_current_wal_insert_lsn())
+                    WHERE record_type = 'OrioleDB rewind keys'
+            """), [(3, )])
+
+	def assert_keys_added(self, err):
+		# pg_rewind put all the records together
+		self.assertEqual(
+		    re.findall(r'added (\d+) keys of rows rolled back', err.decode()),
+		    [str(self.WIDE_KEYS_ROWS)])
+
+	def test_pg_rewind_keys_several_records(self):
+		"""
+        The keys of the promotion take several WAL records.  The master is
+        rewound onto the promoted replica, which hands the keys over.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				_, _, err = self.rewind_in_progress_trx(
+				    master, replica, self.WIDE_KEYS_SQL,
+				    "UPDATE o_test SET val = 'trx';")
+				self.assert_keys_records(replica)
+				self.assert_keys_added(err)
+				self.assert_same_tables(master, replica)
+				query = "SELECT count(*) FILTER (WHERE val = 'orig') FROM o_test"
+				self.assertEqual(master.execute(query),
+				                 [(self.WIDE_KEYS_ROWS, )])
+
+	def test_pg_rewind_keys_several_records_promoted_target(self):
+		"""
+        The same, but the promoted replica is rewound back onto the master:
+        pg_rewind reads the keys from the replica's own WAL.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.WIDE_KEYS_SQL)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("UPDATE o_test SET val = 'trx'")
+				con.execute("SELECT orioledb_flush_local_wal()")
 				master.safe_psql("CHECKPOINT;")
 				self.catchup_orioledb(replica)
+				replica.promote()
 				replica.safe_psql("CHECKPOINT;")
-				wal = os.path.join(replica.data_dir, 'pg_wal')
-				self.assertEqual(self.rewind_keys_files(replica), [])
+				con.commit()
+				con.close()
+				self.assert_keys_records(replica)
 
-	def test_rewind_keys_removed_with_wal(self):
+				master_slot = 'origin'
+				master.safe_psql(
+				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
+				)
+				_, _, err = self.pg_rewind_master(replica, master.port,
+				                                  master_slot)
+				self.assert_keys_added(err)
+				# Stay on the master's timeline, not the replica's own one
+				replica.append_conf(recovery_target_timeline='current')
+				primary_conninfo = {
+				    "host": master.host,
+				    "port": master.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(replica, master, primary_conninfo,
+				                             master_slot)
+				self.catchup_orioledb(replica)
+				self.assert_same_tables(master, replica)
+				query = "SELECT count(*) FILTER (WHERE val = 'trx') FROM o_test"
+				self.assertEqual(replica.execute(query),
+				                 [(self.WIDE_KEYS_ROWS, )])
+
+	def test_pg_rewind_in_progress_trx_standby_follows_promoted(self):
 		"""
-        Without WAL archiving the keys of a promotion go away together with
-        the WAL around its switchpoint: nobody could catch up from it.
+        A standby of the replica holds the transaction in progress just like
+        the replica does.  The replica is promoted and rolls the transaction
+        back; the standby gets the rollback and the rewind keys through WAL.
+        It replays the keys without applying them, keeps replaying what the
+        promoted node does next, and has the keys in its own WAL.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("""
+                    UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;
+                    DELETE FROM o_test WHERE mod(id, 10) = 2;
+                    INSERT INTO o_test SELECT id, 'trx', 'x'
+                        FROM generate_series(1001, 1100) id;
+                """)
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				standby = self.spawn_standby_of(replica, 'standby')
+				standby.start()
+				lsn = replica.execute("SELECT pg_last_wal_replay_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				con.commit()
+				con.close()
+
+				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+				query = "SELECT count(*), count(*) FILTER (WHERE val = 'trx') FROM o_test"
+				self.assertEqual(replica.execute(query), [(1000, 0)])
+				self.assertEqual(standby.execute(query), [(1000, 0)])
+
+				keys = self.divergence_keys(replica)
+				self.assertTrue(keys)
+				self.assertEqual(self.divergence_keys(standby, replica), keys)
+
+				# What the promoted node does next reaches the standby
+				replica.safe_psql(
+				    "INSERT INTO o_test VALUES (2000, 'new', 'x')")
+				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+				self.assertEqual(standby.execute(query), [(1001, 0)])
+
+	def test_pg_rewind_keys_physical_slot_passes_record(self):
+		"""
+        A standby of the replica streams through a physical slot of the
+        replica.  The replica is promoted and logs the rewind keys; the
+        slot's restart_lsn moves past them and the standby replays them.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("""
+                    UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;
+                """)
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('standby')")
+				standby = self.spawn_standby_of(replica, 'standby')
+				standby.append_conf(primary_slot_name='standby')
+				standby.start()
+				lsn = replica.execute("SELECT pg_last_wal_replay_lsn()")[0][0]
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				con.commit()
+				con.close()
+
+				# The keys record is logged before the promotion completes
+				keys = self.divergence_keys(replica)
+				self.assertTrue(keys)
+				lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+				replica.poll_query_until(
+				    "SELECT restart_lsn >= "
+				    f"'{lsn}'::pg_lsn FROM pg_replication_slots "
+				    "WHERE slot_name = 'standby'",
+				    expected=True)
+				standby.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+				    expected=True)
+				self.assertEqual(self.divergence_keys(standby, replica), keys)
+
+	def test_pg_rewind_keys_second_promotion_in_source_history(self):
+		"""
+        The replica is promoted and rolls a transaction back, its standby
+        follows it and is promoted in turn.  The old master commits the
+        transaction and is rewound onto the second promoted node: the source
+        has two keys records, and the rewind uses the one of the switchpoint
+        where the old master forked.
+        """
+		master_slot = 'origin'
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("""
+                    UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;
+                    DELETE FROM o_test WHERE mod(id, 10) = 2;
+                """)
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				second = self.spawn_standby_of(replica, 'second')
+				try:
+					second.start()
+					lsn = replica.execute(
+					    "SELECT pg_last_wal_replay_lsn()")[0][0]
+					second.poll_query_until(
+					    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+					    expected=True)
+
+					replica.promote()
+					replica.safe_psql("CHECKPOINT;")
+					first_keys = self.divergence_keys(replica)
+					self.assertTrue(first_keys)
+					first_switchpoint = self.switchpoint_of(replica)
+					lsn = replica.execute("SELECT pg_current_wal_lsn()")[0][0]
+					second.poll_query_until(
+					    f"SELECT pg_last_wal_replay_lsn() >= '{lsn}'::pg_lsn",
+					    expected=True)
+
+					second.promote()
+					second.safe_psql("CHECKPOINT;")
+					con.commit()
+					con.close()
+
+					# Two promotions in the second node's history
+					second_switchpoint = self.switchpoint_of(second)
+					self.assertNotEqual(first_switchpoint, second_switchpoint)
+					self.assertEqual(
+					    second.execute(
+					        f"SELECT orioledb_pg_rewind_divergence_keys('{first_switchpoint}'::pg_lsn)"
+					    )[0][0].tobytes(), first_keys)
+					self.assertIsNotNone(
+					    second.execute(
+					        f"SELECT orioledb_pg_rewind_divergence_keys('{second_switchpoint}'::pg_lsn)"
+					    )[0][0])
+
+					second.safe_psql(f"""
+                        SELECT pg_create_physical_replication_slot('{master_slot}');
+                    """)
+					_, _, err = self.pg_rewind_master(master, second.port,
+					                                  master_slot)
+					self.assertNotIn(REWIND_KEYS_WARNING, err.decode())
+					self.start_master_as_standby(
+					    master, second, {
+					        "host": second.host,
+					        "port": second.port,
+					        "gssencmode": 'disable',
+					        "target_session_attrs": 'any'
+					    }, master_slot)
+					self.catchup_orioledb(master)
+
+					query = "SELECT count(*), count(*) FILTER (WHERE val = 'trx') FROM o_test"
+					self.assertEqual(second.execute(query), [(1000, 0)])
+					self.assertEqual(master.execute(query), [(1000, 0)])
+					self.assertEqual(self.table_digest(master, 'o_test'),
+					                 self.table_digest(second, 'o_test'))
+				finally:
+					second.cleanup()
+
+	def test_pg_rewind_keys_removed_with_wal(self):
+		"""
+        The keys of a promotion are WAL: without WAL archiving they go away
+        together with the WAL around its switchpoint.
         """
 		with self.node as master:
 			master.start()
@@ -215,15 +635,14 @@ class PgRewindInProgressTest(PgRewindBase):
 				replica.start()
 				self.catchup_orioledb(replica)
 				replica.promote()
-				self.assertEqual(len(self.rewind_keys_files(replica)), 1)
-				replica.safe_psql("CHECKPOINT;")
-				self.assertEqual(len(self.rewind_keys_files(replica)), 1)
+				self.assertEqual(self.divergence_keys(replica), b'')
 
 				for i in range(4):
 					replica.safe_psql("INSERT INTO h_test VALUES (1);")
 					replica.safe_psql("SELECT pg_switch_wal();")
 					replica.safe_psql("CHECKPOINT;")
-				self.assertEqual(self.rewind_keys_files(replica), [])
+				with self.assertRaises(Exception):
+					self.divergence_keys(replica)
 
 	def test_in_progress_trx_replication(self):
 		with self.node as master:
@@ -367,3 +786,170 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.assertEqual(
 				    replica.execute("SELECT COUNT(*) FROM test_table")[0][0],
 				    12)
+
+	def test_pg_rewind_in_progress_indexes(self):
+		"""
+        The rewind has to revert the transaction in every index of the
+        table: a plain one, a partial one whose predicate the transaction
+        crosses, a bridged one, and the TOAST rows behind a long value.
+        """
+		expected_rows = 300
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master, replica, """
+                        CREATE TABLE o_idx (
+                            id integer PRIMARY KEY,
+                            val text,
+                            big text,
+                            tags text[] COLLATE "C",
+                            hidden boolean DEFAULT false
+                        ) USING orioledb;
+                        CREATE INDEX o_idx_val ON o_idx (val);
+                        CREATE INDEX o_idx_live ON o_idx (val) WHERE NOT hidden;
+                        CREATE INDEX o_idx_tags ON o_idx USING gin (tags);
+                        INSERT INTO o_idx
+                            SELECT id, 'orig' || id, repeat('o', 3000),
+                                   ARRAY['orig', 't' || id], false
+                                FROM generate_series(1, 300) id;
+                    """, """
+                        UPDATE o_idx SET val = 'trx' || id,
+                                         big = repeat('u', 4000),
+                                         tags = ARRAY['trx', 'u' || id],
+                                         hidden = true
+                            WHERE mod(id, 3) = 0;
+                        DELETE FROM o_idx WHERE mod(id, 3) = 1;
+                        UPDATE o_idx SET id = id + 1000 WHERE mod(id, 9) = 2;
+                        INSERT INTO o_idx
+                            SELECT id, 'new' || id, repeat('n', 3000),
+                                   ARRAY['new'], false
+                                FROM generate_series(2001, 2100) id;
+                    """)
+				self.assertEqual(self.table_digest(master, 'o_idx'),
+				                 self.table_digest(replica, 'o_idx'))
+				for node in (master, replica):
+					self.assertEqual(
+					    node.execute("""
+                            SELECT count(*),
+                                   count(*) FILTER (WHERE hidden),
+                                   count(*) FILTER (WHERE val = 'orig3'),
+                                   count(*) FILTER (WHERE length(big) = 3000)
+                                FROM o_idx
+                        """), [(expected_rows, 0, 1, expected_rows)])
+					self.check_scans_agree(node, [
+					    "SELECT count(*) FROM o_idx WHERE val = 'orig3'",
+					    "SELECT count(*) FROM o_idx"
+					    "    WHERE val = 'orig4' AND NOT hidden",
+					    "SELECT count(*) FROM o_idx"
+					    "    WHERE tags @> ARRAY['orig']",
+					    "SELECT count(*) FROM o_idx WHERE tags @> ARRAY['trx']",
+					])
+
+	def test_pg_rewind_both_nodes_promoted_at_same_point(self):
+		"""
+        Two standbys of the same primary are promoted at the same point, then
+        one is rewound onto the other.  Both rolled the same transactions
+        back, so each logged a keys record at the same switchpoint and their
+        versions of those rows already agree: the rewind uses the keys of both.
+        """
+		master_slot = 'origin'
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				# Both standbys stop replaying at the same restore point and
+				# promote there, however much later WAL they have received:
+				# the master keeps logging (the bgwriter's running xacts
+				# every 15 s), and a promotion that replays more gets a later
+				# switchpoint.
+				replica.append_conf(primary_slot_name='replica',
+				                    recovery_target_name='same_point',
+				                    recovery_target_action='promote')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				twin = self.spawn_standby_of(master, 'twin')
+				try:
+					# The archive is what makes the two promotions pick
+					# different timeline ids, and without that pg_rewind sees
+					# one timeline and declines.
+					twin.append_conf(
+					    restore_command=f'cp {self.archive_dir}/%f %p',
+					    recovery_target_timeline='latest',
+					    recovery_target_name='same_point',
+					    recovery_target_action='pause')
+					twin.start()
+					con = master.connect()
+					con.begin()
+					con.execute(
+					    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1")
+					con.execute("SELECT orioledb_flush_local_wal()")
+					master.safe_psql("CHECKPOINT;")
+					master.execute(
+					    "SELECT pg_create_restore_point('same_point')")
+
+					# The same switchpoint for both, different timeline ids:
+					# the twin waits at the restore point until the replica
+					# has promoted, and the shared archive hands it the next
+					# free one.
+					replica.poll_query_until("SELECT pg_is_in_recovery()",
+					                         expected=False)
+					replica._master = None
+					replica.safe_psql("CHECKPOINT;")
+					twin.poll_query_until(
+					    "SELECT pg_get_wal_replay_pause_state()",
+					    expected='paused')
+					twin.promote()
+					twin.safe_psql("CHECKPOINT;")
+					# The restore point is behind both now: later starts must
+					# not stop there
+					for node in (replica, twin):
+						node.append_conf(recovery_target_name='')
+					con.commit()
+					con.close()
+					self.assertEqual(self.switchpoint_of(twin),
+					                 self.switchpoint_of(replica))
+					keys = [self.divergence_keys(n) for n in (replica, twin)]
+					self.assertTrue(all(keys), keys)
+					self.assertEqual(keys[0], keys[1])
+					self.assertNotEqual(
+					    twin.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"),
+					    replica.execute(
+					        "SELECT timeline_id FROM pg_control_checkpoint()"))
+
+					replica.safe_psql(
+					    "INSERT INTO o_test VALUES (2000, 'replica', 'x')")
+					twin.safe_psql(
+					    "INSERT INTO o_test VALUES (3000, 'twin', 'x')")
+
+					replica.safe_psql(f"""
+                        SELECT pg_create_physical_replication_slot('{master_slot}');
+                    """)
+					self.pg_rewind_master(twin, replica.port, master_slot)
+					self.start_master_as_standby(
+					    twin, replica, {
+					        "host": replica.host,
+					        "port": replica.port,
+					        "gssencmode": 'disable',
+					        "target_session_attrs": 'any'
+					    }, master_slot)
+					self.catchup_orioledb(twin)
+
+					self.assertEqual(self.table_digest(twin, 'o_test'),
+					                 self.table_digest(replica, 'o_test'))
+					query = """
+                        SELECT count(*),
+                               count(*) FILTER (WHERE val = 'orig')
+                            FROM o_test
+                    """
+					self.assertEqual(twin.execute(query), [(1001, 1000)])
+				finally:
+					twin.cleanup()
