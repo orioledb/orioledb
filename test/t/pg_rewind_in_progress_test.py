@@ -443,6 +443,57 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.assertEqual(master.execute(query), [(1000, 200)])
 				self.assertEqual(replica.execute(query), [(1000, 200)])
 
+	def test_pg_rewind_same_node_twice(self):
+		"""
+        The first rewind writes rows into the master under oxid 0.  The
+        master follows the replica, which updates the same rows in a
+        transaction that the master's promotion rolls back: the rows get
+        their oxid 0 versions back.  The replica commits the transaction and
+        the master is rewound onto it again, with those rows in its keys.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_in_progress_trx(
+				    master, replica, self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;")
+				self.assert_same_tables(master, replica)
+
+				con = replica.connect()
+				con.begin()
+				con.execute(
+				    "UPDATE o_test SET val = 'trx2' WHERE mod(id, 10) = 1;")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				self.catchup_orioledb(master)
+				master.promote()
+				master.safe_psql("CHECKPOINT;")
+				con.commit()
+				con.close()
+
+				master_slot = 'origin2'
+				replica.safe_psql(
+				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
+				)
+				_, _, err = self.pg_rewind_master(master, replica.port,
+				                                  master_slot)
+				self.assertNotIn(REWIND_KEYS_WARNING, err.decode())
+				# Stay on the replica's timeline, not the master's own one
+				master.append_conf(recovery_target_timeline='current')
+				primary_conninfo = {
+				    "host": replica.host,
+				    "port": replica.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(master, replica, primary_conninfo,
+				                             master_slot)
+				self.catchup_orioledb(master)
+				self.assert_same_tables(master, replica)
+				query = "SELECT count(*), count(*) FILTER (WHERE val = 'trx2') FROM o_test"
+				self.assertEqual(replica.execute(query), [(1000, 100)])
+				self.assertEqual(master.execute(query), [(1000, 100)])
+
 	def test_pg_rewind_in_progress_trx_standby_follows_promoted(self):
 		"""
         A standby of the replica holds the transaction in progress just like

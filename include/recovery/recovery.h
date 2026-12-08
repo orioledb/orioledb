@@ -34,6 +34,18 @@ extern void rewind_keys_finish_process(int worker_id);
 extern void rewind_keys_captured_all(XLogRecPtr switchpoint);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
 extern bool rewind_tree_revived(ORelOids oids);
+
+/*
+ * Whether a redo callback meets a tuple its own transaction wrote, and so
+ * must roll it back instead of overwriting it.  Not while replay_rewind()
+ * applies the rewind file: every row there is the source's version and
+ * overwrites the target's, and all of them run under REWIND_OXID, so a tuple
+ * with that oxid may be left by another row or by an earlier rewind, whose
+ * undo is gone.
+ */
+extern bool rewind_rows_applying;
+#define RECOVERY_WRITTEN_BY(xactInfo, oxid) \
+	(!rewind_rows_applying && XACT_INFO_WRITTEN_BY((xactInfo), (oxid)))
 extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);
 
 extern Size recovery_shmem_needs(void);
