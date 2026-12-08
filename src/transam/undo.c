@@ -2803,6 +2803,7 @@ undo_xact_callback(XactEvent event, void *arg)
 					on_commit_undo_stack((UndoLogType) i, oxid, true);
 				}
 
+				STOPEVENT(STOPEVENT_BEFORE_WAL_AFTER_COMMIT, NULL);
 				wal_after_commit();
 				clear_my_logical_wal_retain_location();
 				reset_cur_undo_locations();
