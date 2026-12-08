@@ -115,6 +115,55 @@ class PgRewindSysTreesTest(PgRewindBase):
 				self.catchup_orioledb(master)
 				self.assert_same_tables(master, replica, ('tt', ))
 
+	def test_pg_rewind_sys_trees_toast_expression_index(self):
+		"""
+        An expression index over a TOASTed column: applying a table row of
+        the rewind file computes the index key from the value, which must be
+        the source's value, not the target's TOAST chunks of the same key.
+        The source's value is longer, shorter or as long as the target's, and
+        for some rows the target changed another column only.
+        """
+
+		def val(tag, blocks):
+			return (f"(SELECT string_agg(md5(t.id::text || '{tag}' || g), '') "
+			        f"FROM generate_series(1, {blocks}) g)")
+
+		# Probe the expression index with each row's own md5(a)
+		probe = """
+            SET enable_seqscan = off;
+            SET enable_bitmapscan = off;
+            SET enable_hashjoin = off;
+            SET enable_mergejoin = off;
+            SELECT count(*), count(*) FILTER (WHERE x.id = y.id)
+              FROM tt x JOIN tt y ON md5(y.a) = md5(x.a);
+        """
+
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE tt (id int PRIMARY KEY, a text, b int) "
+				    "USING orioledb;"
+				    "CREATE INDEX tt_md5 ON tt (md5(a));",
+				    f"INSERT INTO tt (id) SELECT i FROM generate_series(1, 80) i;"
+				    f"UPDATE tt t SET a = {val('a0', 200)};"
+				], [
+				    f"UPDATE tt t SET a = {val('sa', 300)} WHERE id <= 20;",
+				    f"UPDATE tt t SET a = {val('sb', 150)} WHERE id BETWEEN 21 AND 40;",
+				    f"UPDATE tt t SET a = {val('sc', 200)} WHERE id BETWEEN 41 AND 60;",
+				    f"UPDATE tt t SET a = {val('sd', 250)} WHERE id BETWEEN 61 AND 80;"
+				], [
+				    f"UPDATE tt t SET a = {val('ta', 150)} WHERE id <= 20;",
+				    f"UPDATE tt t SET a = {val('tb', 300)} WHERE id BETWEEN 21 AND 40;",
+				    f"UPDATE tt t SET a = {val('tc', 200)} WHERE id BETWEEN 41 AND 60;",
+				    "UPDATE tt SET b = 1 WHERE id BETWEEN 61 AND 80;",
+				    "CHECKPOINT;"
+				])
+				self.assert_same_tables(master, replica, ('tt', ))
+				for node in (replica, master):
+					self.assertEqual(node.execute(probe)[-1], (80, 80))
+
 	def test_pg_rewind_sys_trees_table_grows(self):
 		"""
         The table definition grows by many more chunks of the system trees on
