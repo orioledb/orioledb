@@ -215,6 +215,67 @@ class PgRewindInProgressTest(PgRewindBase):
 
 			self.assertEqual(self.divergence_keys(master), b'')
 
+	def test_pg_rewind_promoted_target_without_keys(self):
+		"""
+        The promotion of the replica is interrupted before its rewind keys
+        are flushed, so the promoted replica has none.  Rewinding it back
+        onto the old primary must stop and say that the target's promotion
+        has no keys.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica.append_conf("orioledb.enable_stopevents = true\n"
+				                    "orioledb.restart_after_crash = off")
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    CREATE TABLE o_test (
+                        id integer PRIMARY KEY,
+                        val text
+                    ) USING orioledb;
+                    INSERT INTO o_test SELECT id, 'orig'
+                        FROM generate_series(1, 100) id;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("UPDATE o_test SET val = 'unfinished'")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT")
+				self.catchup_orioledb(replica)
+				event = 'pg_rewind_keys_before_wal_flush'
+				replica.safe_psql(
+				    f"SELECT pg_stopevent_set('{event}', 'true')")
+				subprocess.run([
+				    get_bin_path('pg_ctl'), '-D', replica.data_dir, '-W',
+				    'promote'
+				],
+				               check=True)
+				replica.poll_query_until(
+				    "SELECT coalesce(array_length(waiter_pids, 1), 0) > 0 "
+				    "FROM pg_stopevents() "
+				    f"WHERE stopevent = '{event}'",
+				    expected=True)
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				if replica.execute("SELECT pg_is_in_recovery()")[0][0]:
+					replica.promote()
+				con.commit()
+				con.close()
+
+				replica.stop()
+				_, _, err = self.pg_rewind(replica.data_dir,
+				                           master.port,
+				                           expect_error=True)
+				self.assertIn(
+				    'the target server was promoted at divergence point',
+				    err.decode())
+
 	def test_pg_rewind_missing_rewind_keys_fails(self):
 		"""
         The keys of the promotion are gone with the WAL around its
@@ -247,6 +308,50 @@ class PgRewindInProgressTest(PgRewindBase):
 				                                  expect_error=True)
 				self.assertIn('could not read the OrioleDB rewind keys',
 				              err.decode())
+				self.assertIn('use --restore-target-wal', err.decode())
+
+	def test_pg_rewind_keys_from_archive(self):
+		"""
+        The promoted replica recycled the segment holding its rewind keys,
+        which is still in the archive: with --restore-target-wal pg_rewind
+        reads the keys from there.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica.append_conf(wal_keep_size='0')
+				start = self.start_master_as_standby
+
+				def start_with_archive(master, *args, **kwargs):
+					# pg_rewind copied the source's postgresql.conf: the
+					# rewound node needs the archive to catch up too
+					master.append_conf(
+					    restore_command=f'cp {self.archive_dir}/%f %p',
+					    filename=PG_AUTO_CONF_FILE)
+					start(master, *args, **kwargs)
+
+				self.start_master_as_standby = start_with_archive
+
+				def recycle():
+					for i in range(4):
+						replica.safe_psql(
+						    f"UPDATE o_test SET pad = 'r{i}' WHERE id = 7;"
+						    "SELECT pg_switch_wal(); CHECKPOINT;")
+
+				_, _, err = self.rewind_in_progress_trx(
+				    master,
+				    replica,
+				    self.create_table_sql('o_test', 1000),
+				    "UPDATE o_test SET val = 'trx' WHERE mod(id, 10) = 1;",
+				    before_rewind=recycle,
+				    restore_target_wal=True)
+				self.assertIn('found in the archive', err.decode())
+				self.assert_same_tables(master, replica)
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test "
+				                   "WHERE val = 'orig'")[0][0], 1000)
+				self.exercise_rewound(master, replica)
 
 	def test_pg_rewind_in_progress_trx_promoted_target(self):
 		"""
