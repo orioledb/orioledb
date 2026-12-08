@@ -322,9 +322,12 @@ TESTGRESCHECKS_PART_2 = test/t/checkpoint_concurrent_test.py \
 						test/t/page_pool_test.py \
 						test/t/bitmap_partition_test.py \
 						test/t/undo_image_chain_test.py \
-						test/t/evict_seq_scan_race_test.py \
-						test/t/pg_rewind_test.py
-TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
+						test/t/evict_seq_scan_race_test.py
+TESTGRESCHECKS_PART_3 = test/t/pg_rewind_test.py \
+						test/t/pg_rewind_in_progress_test.py \
+						test/t/pg_rewind_horizons_test.py \
+						test/t/pg_rewind_sys_trees_test.py
+TESTGRESCHECKS_PART_4 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
 						test/t/rewind_time_test.py \
@@ -376,7 +379,7 @@ isolationcheck: $(INSTALL_REQUIREMENT)
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): $(INSTALL_REQUIREMENT)
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4): $(INSTALL_REQUIREMENT)
 	$(TEMP_INSTALL_COMMAND) \
 	python3 -W ignore::DeprecationWarning -m unittest -v $@
 
@@ -413,7 +416,7 @@ isolationcheck: | submake-isolation submake-orioledb temp-install
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): | submake-orioledb temp-install
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4): | submake-orioledb temp-install
 	PG_CONFIG="$(abs_top_builddir)/tmp_install$(bindir)/pg_config" \
 		$(with_temp_install) \
 		python3 -m unittest -v $@
@@ -516,13 +519,15 @@ submake-isolation:
 submake-orioledb:
 	$(MAKE) -C $(top_builddir)/contrib/orioledb
 
-testgrescheck: $(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3)
+testgrescheck: $(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4)
 
 testgrescheck_part_1: $(TESTGRESCHECKS_PART_1)
 
 testgrescheck_part_2: $(TESTGRESCHECKS_PART_2)
 
 testgrescheck_part_3: $(TESTGRESCHECKS_PART_3)
+
+testgrescheck_part_4: $(TESTGRESCHECKS_PART_4)
 
 temp-install: EXTRA_INSTALL=contrib/orioledb
 
@@ -548,4 +553,5 @@ yapf:
 .PHONY: submake-orioledb submake-regress check \
 	regresscheck isolationcheck testgrescheck perfcheck pgindent \
 	$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) \
+	$(TESTGRESCHECKS_PART_4) \
 	$(PERFCHECKS)

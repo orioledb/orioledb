@@ -859,6 +859,17 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 							 deleted);
 		finish_rewind_oxid();
 		toast_consistent = old_toast_consistent;
+
+#ifdef IS_DEV
+		{
+			static int	rows_applied = 0;
+
+			if (unlikely(debug_rewind_crash_after_rows > 0) &&
+				++rows_applied >= debug_rewind_crash_after_rows)
+				elog(FATAL, "orioledb.debug_rewind_crash_after_rows reached "
+					 "after %d rows", rows_applied);
+		}
+#endif
 	}
 	return rewind_row;
 }

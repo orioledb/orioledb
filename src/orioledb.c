@@ -183,6 +183,7 @@ XLogRecPtr	debug_recovery_crash_lsn = InvalidXLogRecPtr;
 static char *debug_recovery_crash_lsn_string;
 int			debug_commit_window_ms = 0;
 bool		debug_checkpoint_error = false;
+int			debug_rewind_crash_after_rows = 0;
 #endif
 
 /* For page eviction/read checkpoint test only */
@@ -1411,6 +1412,17 @@ _PG_init(void)
 							 NULL,
 							 NULL,
 							 NULL);
+	DefineCustomIntVariable("orioledb.debug_rewind_crash_after_rows",
+							"Makes the start after pg_rewind fail once it has"
+							" applied this many rows of the rewind file.",
+							"For tests of a crash in the middle of applying the"
+							" rewind file, so that the next start applies it"
+							" again.  Never set this on a real cluster.",
+							&debug_rewind_crash_after_rows,
+							0, 0, INT_MAX,
+							PGC_POSTMASTER,
+							0,
+							NULL, NULL, NULL);
 #endif							/* IS_DEV */
 
 	if (orioledb_s3_mode)

@@ -73,7 +73,9 @@ types of concurrency errors.
 - `testgrescheck_part_1` -- first half of testgres checks. Testgres tests are
   split into two nearly equal halves to avoid overly long individual CI runs.
 - `testgrescheck_part_2` -- second half of testgres checks.
-- `testgrescheck_part_3` -- testgres checks that the Valgrind CI jobs skip,
+- `testgrescheck_part_3` -- the pg_rewind tests.  They take longer under
+  Valgrind than the other halves, so they have a Valgrind CI job of their own.
+- `testgrescheck_part_4` -- testgres checks that the Valgrind CI jobs skip,
   usually because they take too long under Valgrind.
 - `installcheck` -- run all types of tests when installed using the PostgreSQL
   extension system (`USE_PGXS=1`).
@@ -169,6 +171,8 @@ clang) and each of the supported PostgreSQL major versions (16, 17 and 18).
 - `valgrind_1` -- runs `regresscheck`, `isolationcheck`, and
   `testgrescheck_part_1` under valgrind with asserts and with debug symbols.
 - `valgrind_2` -- runs `testgrescheck_part_2` under Valgrind with asserts and
+  with debug symbols.
+- `valgrind_3` -- runs `testgrescheck_part_3` under Valgrind with asserts and
   with debug symbols.
 - `pg_tests` -- runs PostgreSQL's own regression, isolation and subscription
   tests, then runs the regression and isolation tests again with
