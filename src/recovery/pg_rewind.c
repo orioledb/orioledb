@@ -704,6 +704,7 @@ static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
 #define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
 
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_keys);
+PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_timeline);
 
 void
 rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
@@ -1043,6 +1044,38 @@ rewind_keys_save(XLogRecPtr switchpoint)
 
 	/* The handed over parts, or the ones a crashed start left */
 	rewind_keys_remove_parts();
+}
+
+/*
+ * Returns the timeline of this server that begins at switchpoint, or NULL if
+ * none does.  pg_rewind reads the promotion's keys from that timeline's WAL
+ * in the archive when this server has recycled it.
+ */
+Datum
+orioledb_pg_rewind_divergence_timeline(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	switchpoint = PG_GETARG_LSN(0);
+	TimeLineID	tli;
+	List	   *history;
+	ListCell   *lc;
+	TimeLineID	result = 0;
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&tli);
+	else
+		tli = GetWALInsertionTimeLine();
+	history = readTimeLineHistory(tli);
+	foreach(lc, history)
+	{
+		TimeLineHistoryEntry *entry = (TimeLineHistoryEntry *) lfirst(lc);
+
+		if (entry->begin == switchpoint)
+			result = entry->tli;
+	}
+	list_free_deep(history);
+	if (result == 0)
+		PG_RETURN_NULL();
+	PG_RETURN_INT64((int64) result);
 }
 
 /*
