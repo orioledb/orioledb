@@ -1,0 +1,335 @@
+Read tenk1 in ctid order in the window tests whose result depends on row order.
+
+These queries run frame-based window functions over "tenk1 WHERE unique1 < 10"
+(or unique2) without an ORDER BY that fixes the row order, so the expected
+output relies on heap returning rows in TID order.  An unordered OrioleDB
+scan returns in-memory leaves before evicted ones, so after an eviction the
+frames, and their sums, change.  Ordering the input by ctid gives the
+insertion order on OrioleDB regardless of eviction, and the same order heap
+returns.  Applied only to the OrioleDB pass of pg_tests.  See #1576.
+
+diff --git a/src/test/regress/expected/window.out b/src/test/regress/expected/window.out
+--- a/src/test/regress/expected/window.out
++++ b/src/test/regress/expected/window.out
+@@ -391,7 +391,7 @@
+ (10 rows)
+ 
+ -- last_value returns the last row of the frame, which is CURRENT ROW in ORDER BY window.
+-SELECT last_value(four) OVER (ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;
++SELECT last_value(four) OVER (ORDER BY ten), ten, four FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique2 < 10;
+  last_value | ten | four 
+ ------------+-----+------
+           0 |   0 |    0
+@@ -835,7 +835,7 @@
+ 
+ SELECT sum(unique1) over (rows between current row and unbounded following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+   45 |       4 |    0
+@@ -852,7 +852,7 @@
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    7 |       4 |    0
+@@ -869,7 +869,7 @@
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following exclude no others),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    7 |       4 |    0
+@@ -886,7 +886,7 @@
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    3 |       4 |    0
+@@ -937,7 +937,7 @@
+ 
+ SELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  first_value | unique1 | four 
+ -------------+---------+------
+            8 |       0 |    0
+@@ -954,7 +954,7 @@
+ 
+ SELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  first_value | unique1 | four 
+ -------------+---------+------
+              |       0 |    0
+@@ -988,7 +988,7 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  last_value | unique1 | four 
+ ------------+---------+------
+           4 |       0 |    0
+@@ -1005,7 +1005,7 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  last_value | unique1 | four 
+ ------------+---------+------
+             |       0 |    0
+@@ -1022,7 +1022,7 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  last_value | unique1 | four 
+ ------------+---------+------
+           0 |       0 |    0
+@@ -1039,7 +1039,7 @@
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 1 preceding),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+      |       4 |    0
+@@ -1056,7 +1056,7 @@
+ 
+ SELECT sum(unique1) over (rows between 1 following and 3 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    9 |       4 |    0
+@@ -1073,7 +1073,7 @@
+ 
+ SELECT sum(unique1) over (rows between unbounded preceding and 1 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    6 |       4 |    0
+@@ -1159,7 +1159,7 @@
+ SELECT first_value(unique1) over w,
+ 	nth_value(unique1, 2) over w AS nth_2,
+ 	last_value(unique1) over w, unique1, four
+-FROM tenk1 WHERE unique1 < 10
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10
+ WINDOW w AS (order by four range between current row and unbounded following);
+  first_value | nth_2 | last_value | unique1 | four 
+ -------------+-------+------------+---------+------
+@@ -1364,7 +1364,7 @@
+ -- test overflow frame specifications
+ SELECT sum(unique1) over (rows between current row and 9223372036854775807 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+   41 |       4 |    0
+@@ -1398,7 +1398,7 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 9223372036854775807 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  last_value | unique1 | four 
+ ------------+---------+------
+           7 |       0 |    0
+@@ -1958,14 +1958,14 @@
+ BEGIN ATOMIC
+   SELECT sum(unique1) over (rows between x preceding and x following),
+          unique1, four
+-  FROM tenk1 WHERE unique1 < 10;
++  FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ END;
+ CREATE FUNCTION unbounded_syntax_test1b(x int) RETURNS TABLE (a int, b int, c int)
+ LANGUAGE SQL
+ AS $$
+   SELECT sum(unique1) over (rows between x preceding and x following),
+          unique1, four
+-  FROM tenk1 WHERE unique1 < 10;
++  FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ $$;
+ -- These will apply the argument to the window specification inside the function.
+ SELECT * FROM unbounded_syntax_test1a(2);
+@@ -2049,7 +2049,7 @@
+ CREATE FUNCTION unbounded(x int) RETURNS int LANGUAGE SQL IMMUTABLE RETURN x;
+ SELECT sum(unique1) over (rows between 1 preceding and 1 following),
+        unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    6 |       4 |    0
+@@ -2066,7 +2066,7 @@
+ 
+ SELECT sum(unique1) over (rows between unbounded(1) preceding and unbounded(1) following),
+        unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+  sum | unique1 | four 
+ -----+---------+------
+    6 |       4 |    0
+diff --git a/src/test/regress/sql/window.sql b/src/test/regress/sql/window.sql
+--- a/src/test/regress/sql/window.sql
++++ b/src/test/regress/sql/window.sql
+@@ -75,7 +75,7 @@
+ SELECT first_value(ten) OVER (PARTITION BY four ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;
+ 
+ -- last_value returns the last row of the frame, which is CURRENT ROW in ORDER BY window.
+-SELECT last_value(four) OVER (ORDER BY ten), ten, four FROM tenk1 WHERE unique2 < 10;
++SELECT last_value(four) OVER (ORDER BY ten), ten, four FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique2 < 10;
+ 
+ SELECT last_value(ten) OVER (PARTITION BY four), ten, four FROM
+ 	(SELECT * FROM tenk1 WHERE unique2 < 10 ORDER BY four, ten)s
+@@ -189,19 +189,19 @@
+ 
+ SELECT sum(unique1) over (rows between current row and unbounded following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following exclude no others),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 2 following exclude group),
+ 	unique1, four
+@@ -213,11 +213,11 @@
+ 
+ SELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT first_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),
+ 	unique1, four
+@@ -225,27 +225,27 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude group),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 2 following exclude ties),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 2 preceding and 1 preceding),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 1 following and 3 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between unbounded preceding and 1 following),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (w range between current row and unbounded following),
+ 	unique1, four
+@@ -266,7 +266,7 @@
+ SELECT first_value(unique1) over w,
+ 	nth_value(unique1, 2) over w AS nth_2,
+ 	last_value(unique1) over w, unique1, four
+-FROM tenk1 WHERE unique1 < 10
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10
+ WINDOW w AS (order by four range between current row and unbounded following);
+ 
+ SELECT sum(unique1) over
+@@ -333,7 +333,7 @@
+ -- test overflow frame specifications
+ SELECT sum(unique1) over (rows between current row and 9223372036854775807 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between 9223372036854775807 following and 1 following),
+ 	unique1, four
+@@ -341,7 +341,7 @@
+ 
+ SELECT last_value(unique1) over (ORDER BY four rows between current row and 9223372036854775807 following exclude current row),
+ 	unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ -- These test GROUPS mode with an offset large enough to cause overflow when
+ -- added to currentgroup.  Although the overflow doesn't produce visibly wrong
+@@ -512,7 +512,7 @@
+ BEGIN ATOMIC
+   SELECT sum(unique1) over (rows between x preceding and x following),
+          unique1, four
+-  FROM tenk1 WHERE unique1 < 10;
++  FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ END;
+ 
+ CREATE FUNCTION unbounded_syntax_test1b(x int) RETURNS TABLE (a int, b int, c int)
+@@ -520,7 +520,7 @@
+ AS $$
+   SELECT sum(unique1) over (rows between x preceding and x following),
+          unique1, four
+-  FROM tenk1 WHERE unique1 < 10;
++  FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ $$;
+ 
+ -- These will apply the argument to the window specification inside the function.
+@@ -555,11 +555,11 @@
+ 
+ SELECT sum(unique1) over (rows between 1 preceding and 1 following),
+        unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between unbounded(1) preceding and unbounded(1) following),
+        unique1, four
+-FROM tenk1 WHERE unique1 < 10;
++FROM (SELECT * FROM tenk1 ORDER BY ctid) tenk1 WHERE unique1 < 10;
+ 
+ SELECT sum(unique1) over (rows between unbounded.x preceding and unbounded.x following),
+        unique1, four

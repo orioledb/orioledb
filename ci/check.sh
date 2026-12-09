@@ -96,6 +96,8 @@ elif [ $CHECK_TYPE = "pg_tests" ]; then
         echo "default_table_access_method = 'orioledb'" >> $GITHUB_WORKSPACE/pgsql/pgdata/postgresql.conf
 
         git apply patches/limit.patch
+        # window's frame tests depend on the scan's row order (#1576)
+        git apply $GITHUB_WORKSPACE/orioledb/ci/window-order.patch
         if [ $PG_VERSION != "16" ]; then
             git apply patches/subscription_enable_oriole.diff
             git apply patches/027_stream_regress.patch
