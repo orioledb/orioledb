@@ -1044,6 +1044,28 @@ SELECT count(*) FROM t_null_sk WHERE val IS NULL;
 SET enable_seqscan = on;
 SELECT orioledb_tbl_check('t_null_sk'::regclass);
 
+-- AP) Unique SK via COPY: duplicate against an existing row must raise
+-- unique_violation through the batched path.
+CREATE TABLE t_copy_uniq (
+    id   integer PRIMARY KEY,
+    code int NOT NULL UNIQUE
+) USING orioledb;
+INSERT INTO t_copy_uniq VALUES (1, 100);
+SET orioledb.debug_disable_multi_insert = false;
+SET orioledb.debug_disable_sk_multi_insert = false;
+\set copyfile :abs_builddir '/results/copy_uniq.data'
+COPY (SELECT 2, 100) TO :'copyfile';
+COPY t_copy_uniq FROM :'copyfile';
+SELECT count(*) FROM t_copy_uniq;
+SELECT orioledb_tbl_check('t_copy_uniq'::regclass);
+
+-- AQ) Unique SK via COPY: in-batch duplicate must raise unique_violation.
+TRUNCATE t_copy_uniq;
+COPY (SELECT i, 42 FROM generate_series(1, 2) i) TO :'copyfile';
+COPY t_copy_uniq FROM :'copyfile';
+SELECT count(*) FROM t_copy_uniq;
+SELECT orioledb_tbl_check('t_copy_uniq'::regclass);
+
 DROP TABLE t_sk;
 DROP TABLE t_sk_unsorted;
 DROP TABLE t_sk_uniq;
@@ -1104,6 +1126,7 @@ DROP TABLE t_fallback_ctid;
 DROP TABLE t_multi_sk;
 DROP TABLE t_dense_sk;
 DROP TABLE t_null_sk;
+DROP TABLE t_copy_uniq;
 DROP FUNCTION generate_string(integer, integer);
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA multi_insert CASCADE;

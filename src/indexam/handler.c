@@ -884,12 +884,20 @@ orioledb_aminsertmulti(Relation rel,
 	if (rel->rd_index->indisprimary)
 		return;
 
+	/* Unique indexes need the full o_btree_insert_unique() logic. */
+	if (checkUnique != UNIQUE_CHECK_NO)
+		goto fallback;
+
 	ORelOidsSetFromRel(oids, rel);
 	ix_type = o_index_rel_get_ix_type(rel);
 	index_descr = o_fetch_index_descr(oids, ix_type, false, NULL);
 	Assert(index_descr != NULL);
 	descr = o_fetch_table_descr(index_descr->tableOids);
 	Assert(descr != NULL);
+
+	/* During CIC the per-row path spools into the builder's capture file. */
+	if (index_descr->state != OINDEX_STATE_VALID)
+		goto fallback;
 
 	for (ix_num = 0; ix_num < descr->nIndices; ix_num++)
 	{

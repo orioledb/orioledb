@@ -17,7 +17,7 @@ import threading
 import unittest
 import uuid
 
-from .base_test import BaseTest
+from .base_test import BaseTest, ThreadQueryExecutor, wait_stopevent
 
 ROWS_PER_SESSION = 5000
 TOAST_ROWS_PER_SESSION = 200
@@ -868,6 +868,81 @@ class MultiInsertTest(BaseTest):
 
 				c.execute(
 				    "SELECT orioledb_tbl_check('t_ctid_alias'::regclass)")
+				(ok, ) = c.fetchone()
+				self.assertTrue(ok)
+			finally:
+				con.close()
+		finally:
+			node.stop()
+
+	def test_copy_during_cic(self):
+		"""COPY while CREATE INDEX CONCURRENTLY is in BUILDING state.
+
+		The CIC spool mechanism captures DML while the index is being
+		built.  aminsertmulti must fall back to the per-row path (which
+		goes through o_tbl_index_insert and its spool logic) when the
+		index state is not VALID.
+		"""
+		node = self.node
+		node.append_conf("orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
+		node.safe_psql("""
+			CREATE TABLE t_cic_copy (
+				id   int PRIMARY KEY,
+				val  int NOT NULL
+			) USING orioledb;
+			INSERT INTO t_cic_copy
+				SELECT g, g FROM generate_series(1, 50) g;
+		""")
+		try:
+			ctrl = node.connect(autocommit=True)
+			ctrl.execute("SELECT pg_stopevent_set('cic_before_build', 'true')")
+
+			cic_conn = node.connect(autocommit=True)
+			cic_pid = cic_conn.execute("SELECT pg_backend_pid()")[0][0]
+			cic_thread = ThreadQueryExecutor(
+			    cic_conn,
+			    "CREATE INDEX CONCURRENTLY t_cic_copy_val ON t_cic_copy (val)")
+			cic_thread.start()
+			wait_stopevent(node, cic_pid)
+
+			# While CIC is parked at cic_before_build, COPY 50 more rows.
+			copy_conn = node.connect()
+			try:
+				c = copy_conn.cursor
+				c.execute("SET orioledb.debug_disable_multi_insert = false")
+				c.execute("SET orioledb.debug_disable_sk_multi_insert = false")
+				buf = io.StringIO()
+				for i in range(51, 101):
+					buf.write(f"{i}\t{i}\n")
+				buf.seek(0)
+				c.copy_expert("COPY t_cic_copy (id, val) FROM STDIN", buf)
+				copy_conn.connection.commit()
+			finally:
+				copy_conn.close()
+
+			ctrl.execute("SELECT pg_stopevent_reset('cic_before_build')")
+			cic_thread.join()
+			cic_conn.close()
+			ctrl.close()
+
+			con = node.connect()
+			try:
+				c = con.cursor
+				c.execute("SELECT count(*) FROM t_cic_copy")
+				(cnt, ) = c.fetchone()
+				self.assertEqual(cnt, 100)
+
+				c.execute("SET enable_seqscan = off")
+				c.execute(
+				    "SELECT count(*) FROM t_cic_copy WHERE val BETWEEN 1 AND 100"
+				)
+				(idx_cnt, ) = c.fetchone()
+				self.assertEqual(idx_cnt, 100)
+				c.execute("SET enable_seqscan = on")
+
+				c.execute("SELECT orioledb_tbl_check('t_cic_copy'::regclass)")
 				(ok, ) = c.fetchone()
 				self.assertTrue(ok)
 			finally:

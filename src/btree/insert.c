@@ -1281,6 +1281,11 @@ o_btree_multi_insert_loop(OTuple *tuples,
 				fire_sk_modify_pending_stopevent(descr, i + k + 1, false);
 			}
 		}
+		else
+		{
+			for (int k = 0; k < n; k++)
+				STOPEVENT(STOPEVENT_INDEX_INSERT, NULL);
+		}
 		i += n;
 
 		if (i >= nitems)
