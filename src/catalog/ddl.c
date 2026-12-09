@@ -130,6 +130,14 @@ typedef struct
 	Oid			dst_datoid;
 } createdb_params;
 
+/* Which tables o_check_pk_tablespace() checks for the names it gets */
+typedef enum
+{
+	O_PK_CHECK_TABLES,			/* the named tables */
+	O_PK_CHECK_PARTITIONS,		/* the named tables and their partitions */
+	O_PK_CHECK_CREATED,			/* the table CREATE TABLE made */
+} OPkCheckScope;
+
 static ProcessUtility_hook_type next_ProcessUtility_hook = NULL;
 static object_access_hook_type old_objectaccess_hook = NULL;
 
@@ -183,8 +191,8 @@ static void o_copy_orioledb_template(Oid src_dboid, Oid dst_dboid);
 static void o_validate_replica_identity(Relation rel, ReplicaIdentityStmt *stmt);
 static void o_process_added_column(AlterTableCmd *cmd);
 static void o_check_movedb(const AlterDatabaseStmt *stmt, movedb_params *movedb);
-static List *o_pk_tablespace_targets(Node *utilityStmt, bool *recurse);
-static void o_check_pk_tablespace(List *targets, bool recurse);
+static List *o_pk_tablespace_targets(Node *utilityStmt, OPkCheckScope *scope);
+static void o_check_pk_tablespace(List *targets, OPkCheckScope scope);
 static void o_movedb_failure_callback(int code, Datum arg);
 static void o_createdb_failure_callback(int code, Datum arg);
 
@@ -1028,13 +1036,26 @@ o_scan_pk_constraint(Node *elt, bool *has_pk, bool *pk_placed)
 	}
 }
 
+/*
+ * Look up the table of CREATE TABLE in the namespace it is created in.  A
+ * search over search_path finds a temp table of the same name first: the
+ * name is unqualified when the table does not exist yet (IF NOT EXISTS) or
+ * when a cached plan ran a copy of the statement.
+ */
+static Oid
+o_created_relid(const RangeVar *relation)
+{
+	return get_relname_relid(relation->relname,
+							 RangeVarGetCreationNamespace(relation));
+}
+
 static List *
-o_pk_tablespace_targets(Node *utilityStmt, bool *recurse)
+o_pk_tablespace_targets(Node *utilityStmt, OPkCheckScope *scope)
 {
 	List	   *targets = NIL;
 	ListCell   *lc;
 
-	*recurse = false;
+	*scope = O_PK_CHECK_TABLES;
 
 	if (IsA(utilityStmt, CreateStmt))
 	{
@@ -1043,8 +1064,10 @@ o_pk_tablespace_targets(Node *utilityStmt, bool *recurse)
 		bool		pk_placed = false;
 
 		if (stmt->if_not_exists &&
-			OidIsValid(RangeVarGetRelid(stmt->relation, NoLock, true)))
+			OidIsValid(o_created_relid(stmt->relation)))
 			return NIL;
+
+		*scope = O_PK_CHECK_CREATED;
 
 		foreach(lc, stmt->tableElts)
 			o_scan_pk_constraint((Node *) lfirst(lc), &has_pk, &pk_placed);
@@ -1073,7 +1096,12 @@ o_pk_tablespace_targets(Node *utilityStmt, bool *recurse)
 					if (has_pk && !pk_placed)
 					{
 						check_rel = true;
-						*recurse = true;
+
+						/* ONLY leaves the partitions as they are */
+						if (stmt->relation->inh)
+						{
+							*scope = O_PK_CHECK_PARTITIONS;
+						}
 					}
 					break;
 				case AT_SetTableSpace:
@@ -1082,7 +1110,7 @@ o_pk_tablespace_targets(Node *utilityStmt, bool *recurse)
 				case AT_AttachPartition:
 					targets = lappend(targets,
 									  castNode(PartitionCmd, cmd->def)->name);
-					*recurse = true;
+					*scope = O_PK_CHECK_PARTITIONS;
 					break;
 				default:
 					break;
@@ -1126,20 +1154,30 @@ o_check_rel_pk_tablespace(Oid relid)
 }
 
 static void
-o_check_pk_tablespace(List *targets, bool recurse)
+o_check_pk_tablespace(List *targets, OPkCheckScope scope)
 {
 	ListCell   *lc;
 
 	foreach(lc, targets)
 	{
-		Oid			relid = RangeVarGetRelid((RangeVar *) lfirst(lc),
-											 NoLock, true);
+		RangeVar   *relation = (RangeVar *) lfirst(lc);
+		Oid			relid;
+
+		if (scope == O_PK_CHECK_CREATED)
+		{
+			relid = o_created_relid(relation);
+		}
+		else
+		{
+			relid = RangeVarGetRelid(relation, NoLock, true);
+		}
 
 		if (!OidIsValid(relid))
 			continue;
 
 		/* Partitioned tables hold no data: check the partitions instead */
-		if (recurse && get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		if (scope == O_PK_CHECK_PARTITIONS &&
+			get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
 		{
 			ListCell   *lc2;
 
@@ -1165,7 +1203,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	ParseState *pstate;
 	bool		call_next = true;
 	List	   *pk_tablespace_targets;
-	bool		pk_tablespace_recurse;
+	OPkCheckScope pk_tablespace_scope;
 
 	/*
 	 * First use of this database after a cross-major restart: rewrite the
@@ -1927,7 +1965,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	}
 
 	pk_tablespace_targets = o_pk_tablespace_targets(pstmt->utilityStmt,
-													&pk_tablespace_recurse);
+													&pk_tablespace_scope);
 
 	if (call_next)
 	{
@@ -1945,7 +1983,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 
 	in_cluster_rebuild = false;
 
-	o_check_pk_tablespace(pk_tablespace_targets, pk_tablespace_recurse);
+	o_check_pk_tablespace(pk_tablespace_targets, pk_tablespace_scope);
 
 	if (IsA(pstmt->utilityStmt, ReindexStmt))
 	{
