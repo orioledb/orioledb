@@ -1867,9 +1867,9 @@ replay_rewind(void)
 	 * depends on the checkpoint: the replay pointers below and the xid
 	 * horizons further down.  Everything else stays the target's: the
 	 * checkpoint number, undo, and startupCommitSeqNo (the target's last CSN,
-	 * not below any CSN the replay assigns; the rewound rows are FROZEN).
-	 * The target's xids file is empty: pg_rewind needs a clean shutdown, and
-	 * its checkpoint aborts the transactions in progress.
+	 * not below any CSN the replay assigns; the rewound rows are FROZEN). The
+	 * target's xids file is empty: pg_rewind needs a clean shutdown, and its
+	 * checkpoint aborts the transactions in progress.
 	 */
 	checkpoint_state->controlToastConsistentPtr = startpoint;
 	checkpoint_state->controlReplayStartPtr = startpoint;

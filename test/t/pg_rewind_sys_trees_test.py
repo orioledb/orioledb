@@ -337,6 +337,51 @@ class PgRewindSysTreesTest(PgRewindBase):
 						con.close()
 					self.assertEqual(results[0], results[1])
 
+	def test_pg_rewind_sys_trees_collation_caches(self):
+		"""
+        Both sides create a collation of their own after the fork and a
+        table and an index that use it.  Each side then caches the class
+        entry of pg_collation under the same key, a catalog oid, at its own
+        lsn.  The rewound master must find the source's entry when it
+        replays the index creation, and order the source's rows with the
+        source's collation.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, [
+				    "CREATE TABLE base (id int PRIMARY KEY) USING orioledb;"
+				], [
+				    "CREATE COLLATION coll_x (provider = icu, "
+				    "locale = 'und');"
+				    "CREATE TABLE coll_t (id int PRIMARY KEY, "
+				    "s text COLLATE coll_x) USING orioledb;"
+				    "CREATE INDEX coll_t_s ON coll_t (s);"
+				    "INSERT INTO coll_t SELECT i, chr(97 + mod(i * 7, 26)) "
+				    "|| i FROM generate_series(1, 300) i;"
+				], [
+				    "CREATE COLLATION coll_y (provider = icu, "
+				    "locale = 'und-u-kn-true');"
+				    "CREATE TABLE coll_t (id int PRIMARY KEY, "
+				    "s text COLLATE coll_y) USING orioledb;"
+				    "CREATE INDEX coll_t_s ON coll_t (s);"
+				    "INSERT INTO coll_t SELECT i, 'z' || i "
+				    "FROM generate_series(1, 400) i;", "CHECKPOINT;"
+				])
+				self.check_follows(master, replica, ('coll_t', ), [
+				    "INSERT INTO coll_t SELECT i, 'k' || i "
+				    "FROM generate_series(301, 340) i;"
+				])
+				queries = [
+				    "SELECT id FROM coll_t ORDER BY s, id",
+				    "SELECT id FROM coll_t WHERE s > 'm' ORDER BY s, id"
+				]
+				self.check_scans_agree(master, queries)
+				for query in queries:
+					self.assertEqual(master.execute(query),
+					                 replica.execute(query), query)
+
 	def check_composite_type_refreshed(self, source_adds, target_adds):
 		"""
         Both sides add attributes to a composite type an index uses and then
