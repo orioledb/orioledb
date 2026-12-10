@@ -503,6 +503,8 @@ typedef struct
 	/*
 	 * Where the inserter takes the waiter's undo record from: the node of the
 	 * waiter's transaction, past its last record (see undo_tx_node()).
+	 * undoLastLocation may be stale by the time the inserter acts; it is a
+	 * hint for chunk selection, not a correctness constraint.
 	 */
 	int			undoNode;
 	UndoLocation undoLastLocation;

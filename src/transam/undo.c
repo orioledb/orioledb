@@ -709,6 +709,7 @@ undo_credit_enabled(UndoLogType undoType)
 static inline UndoNodeCreditPadded *
 undo_node_credit(UndoNode *node, UndoLogType undoType)
 {
+	Assert(undoType == UndoLogRegular || undoType == UndoLogRegularPageLevel);
 	return &node->credit[undoType == UndoLogRegular ? 0 : 1];
 }
 
@@ -1027,7 +1028,8 @@ undo_chunk_take(UndoLogType undoType, UndoNode *node, Size size,
 			/*
 			 * Somebody took the chunk anew since we read the cursor: the
 			 * location may belong to either chunk, and the end to the new
-			 * one.
+			 * one.  The cursor bump from fetch_add is harmless: the switcher
+			 * overwrites cursor and end of the new chunk.
 			 */
 			if (pg_atomic_read_u32(&chunk->gen) != gen)
 				continue;
@@ -1393,6 +1395,10 @@ update_min_undo_locations(UndoLogType undoType,
 		minReservedLocation = Min(minReservedLocation, tmp);
 	}
 
+	/*
+	 * During recovery undoNodes is non-NULL but all chunks have cursor=0 and
+	 * end=0, so undo_chunks_min_location returns InvalidUndoLocation.
+	 */
 	if (undoType == UndoLogRegular && undoNodes)
 	{
 		UndoLocation chunksLocation = undo_chunks_min_location(undoType,
@@ -3397,7 +3403,8 @@ add_new_undo_stack_item_to_process(UndoLogType undoType,
 	if (!UndoLocationIsValid(pg_atomic_read_u64(&oProcData[pgprocno].undoRetainLocations[undoType].transactionUndoRetainLocation)))
 	{
 		pg_atomic_write_u64(&oProcData[pgprocno].undoRetainLocations[undoType].transactionUndoRetainLocation, location);
-		undoRetainFromChunk = true;
+		if (undoWritingChunk)
+			undoRetainFromChunk = true;
 	}
 
 	/* The item's pages were marked dirty when get_undo_record() allocated it. */
