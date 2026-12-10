@@ -31,6 +31,11 @@ class RecoveryTest(BaseTest):
 			# block device; testgres defaults fsync=off for speed.
 			self.node.append_conf('postgresql.conf',
 			                      'log_min_messages = notice\nfsync = on\n')
+			# Without writeback hints, data reaches the block device only
+			# through fsync, so a missing fsync shows up after replay.
+			self.node.append_conf(
+			    'postgresql.conf', 'checkpoint_flush_after = 0\n'
+			    'bgwriter_flush_after = 0\nbackend_flush_after = 0\n')
 			# Appends above go to the page cache — flush them to the block
 			# device so replay-to-mark after a crash still sees the config
 			# the test was running with.
