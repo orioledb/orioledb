@@ -732,12 +732,7 @@ o_index_getbitmap(OBitmapHeapPlanState *bitmap_state,
 
 	index = index_open(bitmap_ix_scan->indexid, AccessShareLock);
 	table = table_open(index->rd_index->indrelid, AccessShareLock);
-	descr = relation_get_descr(table);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(table))));
+	descr = relation_get_descr_checked(table);
 	relation_close(table, AccessShareLock);
 	for (ix_num = 0; ix_num < descr->nIndices; ix_num++)
 	{
