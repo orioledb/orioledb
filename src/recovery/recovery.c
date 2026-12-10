@@ -2149,6 +2149,15 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 													 node,
 													 miter.cur);
 
+		/*
+		 * A rollback to savepoint leaves the part of the stack below the
+		 * savepoint alive: the transaction can still abort or commit, and
+		 * that part must be settled then.
+		 */
+		bool		keepStack = (COMMITSEQNO_IS_ABORTED(csn) &&
+								 parentSubid != InvalidSubTransactionId &&
+								 (int) stack->kind < (int) UndoLogsCount);
+
 		if ((int) stack->kind < (int) UndoLogsCount)
 		{
 			UndoLogType undoType = (UndoLogType) stack->kind;
@@ -2187,8 +2196,11 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 						apply_undo_stack(undoType, recovery_oxid,
 										 NULL, false);
 					else
+					{
 						rollback_to_savepoint(undoType, UndoStackHead,
 											  parentSubid, false);
+						get_cur_undo_locations(&stack->undoStack, undoType);
+					}
 				}
 				else
 				{
@@ -2197,6 +2209,8 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 				}
 			}
 		}
+		if (keepStack)
+			continue;
 		dlist_delete(miter.cur);
 		pfree(stack);
 	}
@@ -2244,8 +2258,42 @@ apply_deferred_checkpoint_undo(void)
 			if (d->parentSubid == InvalidSubTransactionId)
 				apply_undo_stack(undoType, recovery_oxid, NULL, false);
 			else
+			{
+				UndoStackLocations newLocs;
+				RecoveryXidState *state;
+				dlist_iter	iter;
+
 				rollback_to_savepoint(undoType, UndoStackHead,
 									  d->parentSubid, false);
+
+				/*
+				 * The transaction goes on from the savepoint: hand the new
+				 * stack to the entries queued after this one and to the xid
+				 * state, which still holds the stack as it was captured.
+				 */
+				get_cur_undo_locations(&newLocs, undoType);
+				dlist_foreach(iter, &deferred_checkpoint_undo)
+				{
+					DeferredCheckpointUndo *next = dlist_container(DeferredCheckpointUndo,
+																   node, iter.cur);
+
+					if (next != d && next->oxid == d->oxid && next->kind == d->kind)
+						next->undoStack = newLocs;
+				}
+				state = hash_search(recovery_xid_state_hash, &d->oxid,
+									HASH_FIND, NULL);
+				if (state != NULL)
+				{
+					dlist_foreach(iter, &state->checkpoint_undo_stacks)
+					{
+						CheckpointUndoStack *stack = dlist_container(CheckpointUndoStack,
+																	 node, iter.cur);
+
+						if (stack->kind == d->kind)
+							stack->undoStack = newLocs;
+					}
+				}
+			}
 		}
 		else
 		{
