@@ -11,6 +11,8 @@
  *
  *-------------------------------------------------------------------------
  */
+#include <unistd.h>
+
 #include "postgres.h"
 
 #include "orioledb.h"
@@ -33,6 +35,8 @@
 #include "access/transam.h"
 #include "miscadmin.h"
 #include "pgstat.h"
+#include "storage/ipc.h"
+#include "storage/latch.h"
 #include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/s_lock.h"
@@ -414,6 +418,39 @@ state_changed_or_queue(OInMemoryBlkno blkno, uint32 pgprocnum,
 	return state;
 }
 
+/*
+ * Ends this process when the postmaster is dead.  Inside proc_exit() a second
+ * proc_exit() would make ProcKill() assert in a build with asserts, because
+ * the abort did not release the locks of the lock manager yet.
+ */
+static void
+o_exit_on_postmaster_death(void)
+{
+	if (proc_exit_inprogress)
+		_exit(1);
+	proc_exit(1);
+}
+
+/*
+ * Sleeps until unlock_page_internal() wakes this process up.  PostgreSQL sets
+ * the same latch for other reasons too, for example for a cancel: then this
+ * loop waits again.
+ */
+static void
+page_wait_for_wakeup(OPageWaiterShmemState *lockerState)
+{
+	for (;;)
+	{
+		int			rc = WaitLatch(MyLatch, WL_LATCH_SET | WL_POSTMASTER_DEATH, 0,
+								   PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+
+		if (rc & WL_POSTMASTER_DEATH)
+			o_exit_on_postmaster_death();
+		ResetLatch(MyLatch);
+		if (lockerState->status == OPageWaitWakeUp)
+			break;
+	}
+}
 
 /*
  * Place exclusive lock on the page.  Doesn't block readers before
@@ -424,7 +461,6 @@ lock_page(OInMemoryBlkno blkno)
 {
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 	uint64		prevState;
-	int			extraWaits = 0;
 
 	/* Local pages do not need locking */
 	if (O_PAGE_IS_LOCAL(blkno))
@@ -441,26 +477,10 @@ lock_page(OInMemoryBlkno blkno)
 		if (!O_PAGE_STATE_IS_LOCKED(prevState))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
-
-		for (;;)
-		{
-			PGSemaphoreLock(MyProc->sem);
-			if (lockerState->status == OPageWaitWakeUp)
-				break;
-			extraWaits++;
-		}
-
-		pgstat_report_wait_end();
+		page_wait_for_wakeup(lockerState);
 	}
 
 	my_locked_page_add(blkno, prevState | PAGE_STATE_LOCKED_FLAG);
-
-	/*
-	 * Fix the process wait semaphore's count for any absorbed wakeups.
-	 */
-	while (extraWaits-- > 0)
-		PGSemaphoreUnlock(MyProc->sem);
 }
 
 /*
@@ -482,7 +502,6 @@ try_lock_page_and_check(OInMemoryBlkno blkno, uint16 level,
 {
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 	uint64		prevState;
-	int			extraWaits = 0;
 	Page		p;
 
 	/* Local pages do not need locking, but still validate the hint */
@@ -504,26 +523,10 @@ try_lock_page_and_check(OInMemoryBlkno blkno, uint16 level,
 		if (!O_PAGE_STATE_IS_LOCKED(prevState))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
-
-		for (;;)
-		{
-			PGSemaphoreLock(MyProc->sem);
-			if (lockerState->status == OPageWaitWakeUp)
-				break;
-			extraWaits++;
-		}
-
-		pgstat_report_wait_end();
+		page_wait_for_wakeup(lockerState);
 	}
 
 	my_locked_page_add(blkno, prevState | PAGE_STATE_LOCKED_FLAG);
-
-	/*
-	 * Fix the process wait semaphore's count for any absorbed wakeups.
-	 */
-	while (extraWaits-- > 0)
-		PGSemaphoreUnlock(MyProc->sem);
 
 	/*
 	 * Now that we hold the lock, verify the page is still the one the caller
@@ -551,7 +554,6 @@ lock_page_with_tuple(BTreeDescr *desc,
 					 OTupleXactInfo xactInfo, OTuple tuple)
 {
 	uint64		prevState;
-	int			extraWaits = 0;
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 	bool		keySerialized = false;
 	PageImg		img;
@@ -584,22 +586,7 @@ lock_page_with_tuple(BTreeDescr *desc,
 		}
 		Assert(lockResult == LockPageResultQueued);
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
-
-		for (;;)
-		{
-			PGSemaphoreLock(MyProc->sem);
-			if (lockerState->status == OPageWaitWakeUp)
-				break;
-			extraWaits++;
-		}
-		pgstat_report_wait_end();
-
-		/*
-		 * Fix the process wait semaphore's count for any absorbed wakeups.
-		 */
-		while (extraWaits-- > 0)
-			PGSemaphoreUnlock(MyProc->sem);
+		page_wait_for_wakeup(lockerState);
 
 		if (lockerState->inserted)
 		{
@@ -650,7 +637,6 @@ void
 page_wait_for_read_enable(OInMemoryBlkno blkno)
 {
 	uint32		prevState;
-	int			extraWaits = 0;
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 
 	/* Local pages do not need locking */
@@ -664,24 +650,8 @@ page_wait_for_read_enable(OInMemoryBlkno blkno)
 		if (!(prevState & PAGE_STATE_NO_READ_FLAG))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
-
-		for (;;)
-		{
-			PGSemaphoreLock(MyProc->sem);
-			if (lockerState->status == OPageWaitWakeUp)
-				break;
-			extraWaits++;
-		}
-
-		pgstat_report_wait_end();
+		page_wait_for_wakeup(lockerState);
 	}
-
-	/*
-	 * Fix the process wait semaphore's count for any absorbed wakeups.
-	 */
-	while (extraWaits-- > 0)
-		PGSemaphoreUnlock(MyProc->sem);
 
 	return;
 }
@@ -692,13 +662,10 @@ page_wait_for_changecount(OInMemoryBlkno blkno, uint32 state)
 	Page		p = O_GET_IN_MEMORY_PAGE(blkno);
 	OrioleDBPageHeader *header = (OrioleDBPageHeader *) p;
 	uint64		curState;
-	int			extraWaits = 0;
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 
 	while (true)
 	{
-		bool		exit_loop = false;
-
 		curState = state_changed_or_queue(blkno, MYPROCNUMBER, state);
 		if ((curState & PAGE_STATE_CHANGE_COUNT_MASK) !=
 			(state & PAGE_STATE_CHANGE_COUNT_MASK))
@@ -706,32 +673,13 @@ page_wait_for_changecount(OInMemoryBlkno blkno, uint32 state)
 			return curState;
 		}
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		page_wait_for_wakeup(lockerState);
 
-		for (;;)
-		{
-			PGSemaphoreLock(MyProc->sem);
-			if (lockerState->status == OPageWaitWakeUp)
-			{
-				curState = pg_atomic_read_u64(&header->state);
-				if ((curState & PAGE_STATE_CHANGE_COUNT_MASK) !=
-					(state & PAGE_STATE_CHANGE_COUNT_MASK))
-					exit_loop = true;
-				break;
-			}
-			extraWaits++;
-		}
-		if (exit_loop)
+		curState = pg_atomic_read_u64(&header->state);
+		if ((curState & PAGE_STATE_CHANGE_COUNT_MASK) !=
+			(state & PAGE_STATE_CHANGE_COUNT_MASK))
 			break;
-
-		pgstat_report_wait_end();
 	}
-
-	/*
-	 * Fix the process wait semaphore's count for any absorbed wakeups.
-	 */
-	while (extraWaits-- > 0)
-		PGSemaphoreUnlock(MyProc->sem);
 
 	return curState;
 }
@@ -1197,7 +1145,7 @@ unlock_page_internal(OInMemoryBlkno blkno, bool split)
 		 */
 		pg_memory_barrier();
 
-		PGSemaphoreUnlock(proc->sem);
+		SetLatch(&proc->procLatch);
 		actualWakeCount++;
 
 		procno = next;
