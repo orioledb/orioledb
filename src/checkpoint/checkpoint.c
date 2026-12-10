@@ -178,6 +178,13 @@ static void writeback_put_extent(CheckpointWriteBack *writeback, FileExtent *ext
 static void perform_writeback(BTreeDescr *desc, CheckpointWriteBack *writeback);
 static void free_writeback(CheckpointWriteBack *writeback);
 
+/*
+ * Batch size, in PG blocks, for the checkpoint write delay and writeback when
+ * checkpoint_flush_after is 0.  Zero turns writeback off, as it does in PG,
+ * but the checkpoint still has to be throttled in batches.
+ */
+#define CHECKPOINT_WRITEBACK_BATCH 32
+
 static uint64 append_file_contents(File target, char *source_filename, uint64 offset);
 static uint64 finalize_chkp_map(File chkp_file, uint64 len,
 								char *input_filename, uint64 input_offset,
@@ -481,6 +488,7 @@ perform_writeback(BTreeDescr *desc, CheckpointWriteBack *writeback)
 	double		progress = 0.0;
 	uint		blcksz = (writeback->isCompressed || use_mmap) ? ORIOLEDB_COMP_BLCKSZ : ORIOLEDB_BLCKSZ;
 	uint32		chkpNum = checkpoint_state->lastCheckpointNumber + 1;
+	bool		flush = checkpoint_flush_after > 0;
 
 	if (use_device && !use_mmap)
 	{
@@ -505,7 +513,7 @@ perform_writeback(BTreeDescr *desc, CheckpointWriteBack *writeback)
 		}
 		else
 		{
-			if (len > 0)
+			if (flush && len > 0)
 				btree_smgr_writeback(desc, chkpNum,
 									 (off_t) offset * (off_t) blcksz,
 									 (off_t) len * (off_t) blcksz);
@@ -525,7 +533,7 @@ perform_writeback(BTreeDescr *desc, CheckpointWriteBack *writeback)
 		}
 	}
 
-	if (len > 0)
+	if (flush && len > 0)
 		btree_smgr_writeback(desc, chkpNum,
 							 (off_t) offset * (off_t) blcksz,
 							 (off_t) len * (off_t) blcksz);
@@ -4365,7 +4373,9 @@ checkpoint_btree_loop(BTreeDescr **descrPtr,
 
 		if (message.action == WalkDownwards &&
 			level >= 4 &&
-			writeback->extentsNumber >= checkpoint_flush_after * (BLCKSZ / blcksz))
+			writeback->extentsNumber >= (checkpoint_flush_after > 0 ?
+										 checkpoint_flush_after :
+										 CHECKPOINT_WRITEBACK_BATCH) * (BLCKSZ / blcksz))
 		{
 			descr = perform_writeback_and_relock(descr, writeback, state,
 												 &message, level);
