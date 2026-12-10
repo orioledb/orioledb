@@ -75,6 +75,76 @@ class RecoveryTest(BaseTest):
 	def test_checkpoint_compress_simple(self):
 		self.checkpoint_simple_base(True)
 
+	def test_checkpoint_small_table_fsync(self):
+		"""
+		Verify that crash recovery works for tables smaller than one
+		segment (1 GB).  Exercises the btree_smgr_sync() path that
+		must fsync the partial last segment.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql(
+		    'postgres', """
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_small (
+				id int PRIMARY KEY,
+				val text
+			) USING orioledb;
+			INSERT INTO o_small VALUES (1, 'a');
+			""")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(
+		    node.execute('postgres',
+		                 "SELECT val FROM o_small WHERE id = 1;")[0][0], 'a')
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_small'::regclass);")[0]
+		    [0])
+		node.safe_psql(
+		    'postgres', "INSERT INTO o_small VALUES (1, 'b') "
+		    "ON CONFLICT (id) DO UPDATE SET val = 'b';")
+		self.assertEqual(
+		    node.execute('postgres',
+		                 "SELECT val FROM o_small WHERE id = 1;")[0][0], 'b')
+		node.stop()
+
+	def test_checkpoint_small_table_select_and_upsert(self):
+		"""
+		Reproduce issue #1717: after CHECKPOINT + crash with lost
+		un-fsynced writes, SELECT and INSERT ... ON CONFLICT on a
+		small orioledb table must not abort with Assert("o_table")
+		or Assert("descr").
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql(
+		    'postgres', """
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE t (
+				id int PRIMARY KEY,
+				val text
+			) USING orioledb;
+			INSERT INTO t VALUES (1, 'a');
+			""")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(
+		    node.execute('postgres', "SELECT val FROM t WHERE id = 1;")[0][0],
+		    'a')
+		node.safe_psql(
+		    'postgres', "INSERT INTO t VALUES (1, 'b') "
+		    "ON CONFLICT (id) DO UPDATE SET val = 'b';")
+		self.assertEqual(
+		    node.execute('postgres', "SELECT val FROM t WHERE id = 1;")[0][0],
+		    'b')
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('t'::regclass);")[0][0])
+		node.stop()
+
 	def checkpoint_multiple_base(self, compressed):
 		node = self.node
 		node.append_conf('postgresql.conf',
