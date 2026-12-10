@@ -137,6 +137,7 @@ extern void init_print_options(BTreePrintOptions *printOptions, VarChar *options
 extern void orioledb_free_rd_amcache(Relation rel);
 extern HTAB *oIndexDescrHash;
 extern OTableDescr *relation_get_descr(Relation rel);
+extern OTableDescr *relation_get_descr_checked(Relation rel);
 extern void table_descr_inc_refcnt(OTableDescr *descr);
 extern void table_descr_dec_refcnt(OTableDescr *descr);
 
