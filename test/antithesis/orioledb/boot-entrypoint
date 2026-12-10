@@ -10,6 +10,19 @@ pg_canary="$PGDATA/.antithesis-volume-canary"
 
 mkdir -p "$state_dir" "$PGDATA"
 
+# undofs: drop writes the previous boot never fsynced, as a power loss would
+undofs_journal="$PGDATA/.undofs"
+if [ "${UNDOFS:-0}" = 1 ] && [ -d "$undofs_journal" ]; then
+	# per-file detail goes to the container log (stderr) for triage
+	if ! out=$(UNDOFS_VERBOSE=1 undofs-rollback "$PGDATA" "$undofs_journal"); then
+		echo "undofs-rollback: FAILED" | tee -a "$state_dir/undofs-rollback.log"
+		sync "$state_dir"
+		exit 1
+	fi
+	printf '%s\n' "$out" | tee -a "$state_dir/undofs-rollback.log"
+	sync "$state_dir"
+fi
+
 previous=0
 if [ -s "$counter_file" ]; then
 	previous=$(cat "$counter_file")
@@ -38,6 +51,11 @@ sync "$state_dir" "$PGDATA"
 
 if [ "${1:-}" = postgres ]; then
 	set -- "$@" -c "cluster_name=orioledb-boot-$boot_id"
+fi
+
+if [ "${UNDOFS:-0}" = 1 ]; then
+	export UNDOFS_ROOT="$PGDATA" UNDOFS_JOURNAL="$undofs_journal"
+	export LD_PRELOAD="/usr/local/lib/libundofs.so${LD_PRELOAD:+:$LD_PRELOAD}"
 fi
 
 exec docker-entrypoint.sh "$@"

@@ -237,6 +237,11 @@ RUN set -eux; \
 # Keep an exact, source-only copy at the paths recorded in the binaries' DWARF
 # data.  This stage can be cleaned without affecting the installed artifacts
 # copied from builder below.
+FROM build-base AS undofs
+
+COPY undofs/ /usr/src/undofs/
+RUN make -C /usr/src/undofs
+
 FROM builder AS debug-source
 
 RUN set -eux; \
@@ -351,6 +356,8 @@ COPY --from=builder /usr/src/postgresql/contrib/orioledb/docker/init/docker-entr
 COPY --from=builder /usr/src/postgresql/contrib/orioledb/docker/init/default-orioledb.sh /docker-default-initdb.d/
 COPY --chmod=755 pgdata-canary.sh /docker-default-initdb.d/zz-pgdata-canary.sh
 COPY --chmod=755 boot-entrypoint /usr/local/bin/boot-entrypoint
+COPY --from=undofs /usr/src/undofs/libundofs.so /usr/local/lib/libundofs.so
+COPY --from=undofs /usr/src/undofs/undofs-rollback /usr/local/bin/undofs-rollback
 
 RUN set -eux; \
 	sed -i -e 's/su-exec/gosu/g' /usr/local/bin/docker-entrypoint.sh; \

@@ -5,6 +5,20 @@
 (def state-dir (or (System/getenv "RUNTIME_STATE_DIR") "/runtime-state"))
 (def output-dir (System/getenv "ANTITHESIS_OUTPUT_DIR"))
 (def final-file (io/file state-dir "final-summary.json"))
+(def undofs-log (io/file state-dir "undofs-rollback.log"))
+(def undofs? (= "1" (System/getenv "UNDOFS")))
+
+(def undofs-always ["undofs: rollback never failed"])
+(def undofs-sometimes ["undofs: rollback undid un-fsynced writes"])
+
+(defn undofs-checks []
+  (let [lines (if (.isFile undofs-log)
+                (clojure.string/split-lines (slurp undofs-log))
+                [])
+        undone (keep #(some-> (re-find #"(\d+) writes undone" %) second parse-long)
+                     lines)]
+    {"undofs: rollback never failed" (not-any? #(re-find #"FAILED" %) lines)
+     "undofs: rollback undid un-fsynced writes" (some pos? undone)}))
 
 (def always
   ["checkpoint recovery: final verification completed"
@@ -31,6 +45,10 @@
    "checkpoint recovery: post-recovery checkpoint completed"
    "checkpoint recovery: DDL continued across recovery generations"
    "checkpoint recovery: durable volume canary survived restart"])
+
+;; only when undofs drops un-fsynced writes on restart
+(def always (cond-> always undofs? (into undofs-always)))
+(def sometimes (cond-> sometimes undofs? (into undofs-sometimes)))
 
 (defn assertion [id type hit condition details]
   {:antithesis_assert
@@ -93,6 +111,7 @@
                                                                                 (pos? (:current_generation_checkpoints database 0)))
                 "checkpoint recovery: DDL continued across recovery generations" (> (:ddl_boots database 0) 1)
                 "checkpoint recovery: durable volume canary survived restart" (true? (:volume-canary-verified-after-restart summary))}
+        checks (cond-> checks undofs? (merge (undofs-checks)))
         always-ok? (every? true? (map checks always))]
     (with-open [out (writer)]
       (binding [*out* out]

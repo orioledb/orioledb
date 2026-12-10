@@ -1,0 +1,8 @@
+services:
+  test.orioledb:
+    environment:
+      UNDOFS: "1"
+
+  checkpoint-recovery-client:
+    environment:
+      UNDOFS: "1"
