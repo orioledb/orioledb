@@ -1024,6 +1024,33 @@ class RecoveryTest(BaseTest):
 
 		node.stop()  # stop PostgreSQL
 
+	def test_rollback_after_savepoint_rollback_and_checkpoint(self):
+		node = self.node
+		node.start()
+		node.safe_psql(
+		    'postgres', "CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		    "CREATE TABLE o_test (\n"
+		    "	id integer PRIMARY KEY,\n"
+		    "	val text\n"
+		    ") USING orioledb;\n")
+		con1 = node.connect()
+		con1.begin()
+		con1.execute("INSERT INTO o_test VALUES (1, 'initial');")
+		con1.execute("SAVEPOINT s1;")
+		con1.execute("UPDATE o_test SET val = 'after' WHERE id = 1;")
+		con1.execute("ROLLBACK TO SAVEPOINT s1;")
+
+		node.safe_psql('postgres', 'CHECKPOINT;')
+
+		con1.rollback()
+		con1.close()
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(
+		    node.execute('postgres', 'SELECT count(*) FROM o_test;')[0][0], 0)
+		node.stop()
+
 	def test_wal_compression_simple(self):
 		node = self.node
 		node.start()  # start PostgreSQL
