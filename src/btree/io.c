@@ -841,7 +841,7 @@ btree_smgr_sync(BTreeDescr *desc, uint32 chkpNum, off_t length)
 	if (use_mmap || use_device)
 		return;
 
-	for (num = 0; num < length / ORIOLEDB_SEGMENT_SIZE; num++)
+	for (num = 0; (off_t) num * ORIOLEDB_SEGMENT_SIZE < length; num++)
 	{
 		File		file;
 		uint32		loadId = 0;

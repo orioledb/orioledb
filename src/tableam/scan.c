@@ -368,7 +368,12 @@ orioledb_set_plain_rel_pathlist_hook(PlannerInfo *root, RelOptInfo *rel,
 			ORelOidsSetFromRel(oids, relation);
 			o_table = o_tables_get(oids);
 
-			Assert(o_table);
+			if (o_table == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("orioledb metadata not found for table \"%s\"",
+								RelationGetRelationName(relation))));
+
 
 			if (o_table->has_primary)
 			{
@@ -473,7 +478,11 @@ orioledb_set_rel_pathlist_hook(PlannerInfo *root, RelOptInfo *rel,
 			int			i;
 
 			descr = relation_get_descr(relation);
-			Assert(descr != NULL);
+			if (descr == NULL)
+				ereport(ERROR,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("orioledb table descriptor not found for \"%s\"",
+								RelationGetRelationName(relation))));
 
 			/*
 			 * transform all postgres scans to custom scans
@@ -718,7 +727,11 @@ o_plan_custom_path(PlannerInfo *root, RelOptInfo *rel,
 	relation = table_open(reloid, NoLock);
 	Assert(relation != NULL);
 	descr = relation_get_descr(relation);
-	Assert(descr != NULL);
+	if (descr == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("orioledb table descriptor not found for \"%s\"",
+						RelationGetRelationName(relation))));
 
 	plan->lefttree = NULL;
 	plan->righttree = NULL;
