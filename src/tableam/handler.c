@@ -250,12 +250,7 @@ orioledb_index_fetch_tuple(struct IndexFetchTableData *scan,
 	if (all_dead)
 		*all_dead = false;
 
-	descr = relation_get_descr(scan->rel);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(scan->rel))));
+	descr = relation_get_descr_checked(scan->rel);
 
 	if (o_scan->bridged_tuple)
 	{
@@ -429,12 +424,7 @@ orioledb_fetch_row_version(Relation relation,
 	uint32		version;
 	bool		deleted;
 
-	descr = relation_get_descr(relation);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(relation))));
+	descr = relation_get_descr_checked(relation);
 	descr->noInvalidation = true;
 
 	get_keys_from_rowid(GET_PRIMARY(descr), tupleid, &pkey, &hint,
@@ -507,12 +497,7 @@ orioledb_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 	if (snapshot != SnapshotSelf)
 		return true;
 
-	descr = relation_get_descr(rel);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(rel))));
+	descr = relation_get_descr_checked(rel);
 
 	tts_orioledb_fill_key_bound(slot, GET_PRIMARY(descr), &pkey);
 
@@ -591,12 +576,7 @@ orioledb_row_ref_equals(Relation rel, Datum tupleidDatum1, Datum tupleidDatum2)
 	OBTreeKeyBound rowid1;
 	OBTreeKeyBound rowid2;
 
-	descr = relation_get_descr(rel);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(rel))));
+	descr = relation_get_descr_checked(rel);
 
 	get_keys_from_rowid(GET_PRIMARY(descr), tupleidDatum1, &rowid1, NULL,
 						NULL, NULL, NULL);
@@ -659,12 +639,7 @@ orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 
 	o_serializable_lock_relation(RelationGetRelid(rel));
 
-	descr = relation_get_descr(rel);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(rel))));
+	descr = relation_get_descr_checked(rel);
 	id = GET_PRIMARY(descr);
 
 	if (slot->tts_ops != descr->newTuple->tts_ops)
@@ -729,12 +704,7 @@ orioledb_tuple_delete(Relation relation, Datum tupleid, CommandId cid,
 	else
 		oSnapshot = o_in_progress_snapshot;
 
-	descr = relation_get_descr(relation);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(relation))));
+	descr = relation_get_descr_checked(relation);
 
 	oxid = get_current_oxid();
 
@@ -830,12 +800,7 @@ orioledb_tuple_update(Relation relation, Datum tupleid, TupleTableSlot *slot,
 	else
 		oSnapshot = o_in_progress_snapshot;
 
-	descr = relation_get_descr(relation);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(relation))));
+	descr = relation_get_descr_checked(relation);
 
 	*update_indexes = TU_All;
 	oxid = get_current_oxid();
@@ -930,12 +895,7 @@ orioledb_tuple_lock(Relation rel, Datum tupleid, Snapshot snapshot,
 
 	o_serializable_lock_relation(RelationGetRelid(rel));
 
-	descr = relation_get_descr(rel);
-	if (descr == NULL)
-		ereport(ERROR,
-				(errcode(ERRCODE_DATA_CORRUPTED),
-				 errmsg("orioledb table descriptor not found for \"%s\"",
-						RelationGetRelationName(rel))));
+	descr = relation_get_descr_checked(rel);
 
 	oxid = get_current_oxid();
 
@@ -1168,13 +1128,8 @@ drop_indices_for_rel(Relation rel, bool primary)
 			((primary && ind->rd_index->indisprimary) || (!primary && !ind->rd_index->indisprimary)))
 		{
 			OIndexNumber ix_num;
-			OTableDescr *descr = relation_get_descr(rel);
+			OTableDescr *descr = relation_get_descr_checked(rel);
 
-			if (descr == NULL)
-				ereport(ERROR,
-						(errcode(ERRCODE_DATA_CORRUPTED),
-						 errmsg("orioledb table descriptor not found for \"%s\"",
-								RelationGetRelationName(rel))));
 			ix_num = o_find_ix_num_by_name(descr, ind->rd_rel->relname.data);
 			if (GET_PRIMARY(descr)->primaryIsCtid)
 				ix_num--;
@@ -1339,12 +1294,7 @@ orioledb_index_build_range_scan(Relation heapRelation,
 		/* Set up execution state for predicate, if any. */
 		predicate = ExecPrepareQual(indexInfo->ii_Predicate, estate);
 
-		descr = relation_get_descr(heapRelation);
-		if (descr == NULL)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("orioledb table descriptor not found for \"%s\"",
-							RelationGetRelationName(heapRelation))));
+		descr = relation_get_descr_checked(heapRelation);
 
 		/*
 		 * In a parallel index build PG hands us a TableScanDesc whose
@@ -2801,6 +2751,24 @@ relation_get_descr(Relation rel)
 	if (result)
 		table_descr_inc_refcnt(result);
 	return result;
+}
+
+/*
+ * relation_get_descr() for callers that cannot do without the descriptor.
+ * A missing one means the table's metadata is gone, e.g. after the files
+ * behind it were lost.
+ */
+OTableDescr *
+relation_get_descr_checked(Relation rel)
+{
+	OTableDescr *descr = relation_get_descr(rel);
+
+	if (descr == NULL)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("orioledb table descriptor not found for \"%s\"",
+						RelationGetRelationName(rel))));
+	return descr;
 }
 
 static void
