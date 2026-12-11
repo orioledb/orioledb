@@ -2,11 +2,13 @@
 # coding: utf-8
 
 import base64
+import glob
 import hashlib
 import inspect
 import os
 import random
 import re
+import resource
 import shutil
 import signal
 import socket
@@ -19,6 +21,7 @@ import time
 import typing
 import unittest
 
+from contextlib import contextmanager
 from threading import Thread
 from testgres.enums import NodeStatus
 from testgres.exceptions import NodeConnectionException, PortForException
@@ -472,6 +475,19 @@ class BaseTest(unittest.TestCase):
 
 		# 3. Replay the write log to the mark and remount.
 		self._dm_ctx.replay_to_mark(mark_name)
+
+	@contextmanager
+	def expected_postgres_panic(self):
+		"""Prevent an intentional PostgreSQL PANIC from failing CI cleanup."""
+		old_core_limit = resource.getrlimit(resource.RLIMIT_CORE)
+		old_valgrind_logs = set(glob.glob('pid-*.log'))
+		try:
+			resource.setrlimit(resource.RLIMIT_CORE, (0, old_core_limit[1]))
+			yield
+		finally:
+			resource.setrlimit(resource.RLIMIT_CORE, old_core_limit)
+			for path in set(glob.glob('pid-*.log')) - old_valgrind_logs:
+				os.remove(path)
 
 	def list2reason(self, exc_list):
 		if exc_list and exc_list[-1][0] is self:
