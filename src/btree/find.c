@@ -500,6 +500,20 @@ convert_fastpath_target_to_img(OBTreeFindPageContext *context,
  * memcpy() a leaf page to the context.image. It holds lokey
  * if BTREE_PAGE_FIND_KEEP_LOKEY is set.
  */
+/*
+ * Record the page where the lock holder inserted our tuple: the caller may
+ * keep it as the starting point for its next insert (see o_btree_modify()).
+ */
+static inline OFindPageResult
+inserted_by_waiter(OBTreeFindPageInternalContext *intCxt)
+{
+	OBTreeFindPageContext *context = intCxt->context;
+
+	context->items[context->index].blkno = intCxt->blkno;
+	context->items[context->index].pageChangeCount = intCxt->pageChangeCount;
+	return OFindPageResultInserted;
+}
+
 OFindPageResult
 find_page(OBTreeFindPageContext *context, void *key, BTreeKeyType keyType,
 		  uint16 targetLevel)
@@ -670,7 +684,7 @@ find_page(OBTreeFindPageContext *context, void *key, BTreeKeyType keyType,
 				}
 				else if (result == OLockPageWithTupleResultInserted)
 				{
-					return OFindPageResultInserted;
+					return inserted_by_waiter(&intCxt);
 				}
 				else
 				{
@@ -892,7 +906,7 @@ find_page(OBTreeFindPageContext *context, void *key, BTreeKeyType keyType,
 			else if (result == OBTreeFastPathFindRetry)
 			{
 				if (intCxt.inserted)
-					return OFindPageResultInserted;
+					return inserted_by_waiter(&intCxt);
 				continue;
 			}
 			p = O_GET_IN_MEMORY_PAGE(intCxt.blkno);
@@ -1419,7 +1433,7 @@ retry:
 										  context->insertTuple);
 
 			if (result == OLockPageWithTupleResultInserted)
-				return OFindPageResultInserted;
+				return inserted_by_waiter(&intCxt);
 			else if (result == OLockPageWithTupleResultRefindNeeded)
 				return find_page(context, key, keyType, level);
 			Assert(result == OLockPageWithTupleResultLocked);
@@ -1520,7 +1534,7 @@ retry:
 			if (intCxt.tryLockFailed)
 				return OFindPageResultFailure;
 			if (intCxt.inserted)
-				return OFindPageResultInserted;
+				return inserted_by_waiter(&intCxt);
 			Assert(!intCxt.haveLock);
 			return find_page(context, key, keyType, level);
 		}
@@ -1586,6 +1600,14 @@ retry:
 		context->index > 0 && !context->parentImgDeferred)
 		ASSERT_PARENT_LOCATOR_LOCAL(context,
 									context->items[context->index - 1].locator);
+
+	/*
+	 * As in find_page(): the tuple is for the leaf just found.  Left set, the
+	 * next search with this context -- for the parent, to insert a downlink
+	 * after a split -- would queue on the parent with it and compare it, not
+	 * the downlink, with the parent's hikey.
+	 */
+	O_TUPLE_SET_NULL(context->insertTuple);
 	return OFindPageResultSuccess;
 }
 
