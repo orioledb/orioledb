@@ -4,8 +4,10 @@
 import glob
 import os
 import struct
+import threading
 
 from .base_test import BaseTest
+from .base_test import wait_checkpointer_stopevent
 
 # uint32 count, then that many XidFileRec: OXid, XidRecKind (+pad),
 # UndoStackLocations (4 x UndoLocation), UndoLocation.
@@ -198,3 +200,100 @@ class RestartpointXidsTest(BaseTest):
 				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 100,
 				    "uncommitted rows came back after a restart of the"
 				    " promoted node")
+
+	def test_savepoint_rollback_in_stage0_with_worker_stacks(self):
+		"""A savepoint rollback replayed in stage 0 against per-worker stacks.
+
+		A standby's restartpoint writes one undo stack per recovery worker
+		for each open transaction, so the xid file can hold several stacks of
+		the same kind for one oxid.  A crash restart from it replays the
+		transaction's ROLLBACK TO SAVEPOINT inside the stage-0 window
+		[sysTreesStartPtr, replayStartPtr), where the data-log undo is
+		deferred.  Each stack has to be rolled back and then aborted on its
+		own.
+		"""
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = on\n")
+			master.start()
+			with self.getReplica() as replica:
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id integer PRIMARY KEY,
+						val text
+					) USING orioledb;""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				self.catchup_orioledb(replica)
+
+				# A standby only takes a restartpoint at a checkpoint record
+				# it has replayed.
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql("SELECT pg_stopevent_set("
+				                  "'checkpoint_before_replay_start', 'true');")
+				ckpt_err = []
+
+				def do_ckpt():
+					try:
+						replica.safe_psql("CHECKPOINT;")
+					except Exception as e:  # noqa: BLE001
+						ckpt_err.append(e)
+
+				t_ckpt = threading.Thread(target=do_ckpt)
+				t_ckpt.start()
+				wait_checkpointer_stopevent(replica)
+
+				# Lands in the restartpoint's [sysTreesStartPtr,
+				# replayStartPtr) window.  The trailing insert flushes the
+				# backend's WAL buffer, ROLLBACK TO SAVEPOINT included.
+				con1.execute("SAVEPOINT s1;")
+				con1.execute("UPDATE o_test SET val = 'sp' WHERE id <= 3000;")
+				con1.execute("ROLLBACK TO SAVEPOINT s1;")
+				con1.execute("INSERT INTO o_test SELECT id, id || 'tail'"
+				             " FROM generate_series(10001, 200000) id;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql("SELECT pg_stopevent_reset("
+				                  "'checkpoint_before_replay_start');")
+				t_ckpt.join()
+				if ckpt_err:
+					raise ckpt_err[0]
+
+				fname, count, oxids, size = self.xid_file(replica)
+				print("# standby %s: count=%d records per oxid=%s" %
+				      (fname, count, {
+				          o: oxids.count(o)
+				          for o in set(oxids)
+				      }))
+
+				con1.rollback()
+				con1.close()
+				self.catchup_orioledb(replica)
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				# Move the standby's xmin past the aborted transaction: rows
+				# whose undo was never applied then read as committed.
+				master.safe_psql("CREATE TABLE o_other (id int PRIMARY KEY)"
+				                 " USING orioledb;")
+				for i in range(2):
+					master.safe_psql("INSERT INTO o_other VALUES (%d);" % i)
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
+				    "rows of the rolled-back transaction reappeared on the"
+				    " standby after its crash restart")
