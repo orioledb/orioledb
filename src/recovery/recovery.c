@@ -201,9 +201,13 @@ typedef struct
 typedef struct
 {
 	XidRecKind	kind;
+	/* Unique per stack: one oxid can have several stacks of one kind */
+	uint32		id;
 	UndoStackLocations undoStack;
 	dlist_node	node;
 } CheckpointUndoStack;
+
+static uint32 checkpoint_undo_stack_next_id = 0;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
 
@@ -401,6 +405,7 @@ typedef struct DeferredCheckpointUndo
 	OXid		oxid;
 	bool		needs_wal_flush;
 	XidRecKind	kind;
+	uint32		stackId;		/* CheckpointUndoStack.id */
 	UndoStackLocations undoStack;
 	CommitSeqNo csn;
 	SubTransactionId parentSubid;
@@ -1153,6 +1158,7 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 			stack = (CheckpointUndoStack *) MemoryContextAlloc(TopMemoryContext,
 															   sizeof(CheckpointUndoStack));
 			stack->kind = kind;
+			stack->id = ++checkpoint_undo_stack_next_id;
 			stack->undoStack = xidRec.undoLocation;
 			dlist_push_tail(&state->checkpoint_undo_stacks, &stack->node);
 			set_oxid_csn(xidRec.oxid, COMMITSEQNO_INPROGRESS);
@@ -2000,6 +2006,7 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 				d->oxid = recovery_oxid;
 				d->needs_wal_flush = oxid_needs_wal_flush;
 				d->kind = stack->kind;
+				d->stackId = stack->id;
 				d->undoStack = stack->undoStack;
 				d->csn = csn;
 				d->parentSubid = parentSubid;
@@ -2091,6 +2098,9 @@ apply_deferred_checkpoint_undo(void)
 				 * The transaction goes on from the savepoint: hand the new
 				 * stack to the entries queued after this one and to the xid
 				 * state, which still holds the stack as it was captured.
+				 * Match by stack id, not by kind: a restartpoint writes one
+				 * stack per recovery worker, so an oxid can have several
+				 * stacks of one kind.
 				 */
 				get_cur_undo_locations(&newLocs, undoType);
 				dlist_foreach(iter, &deferred_checkpoint_undo)
@@ -2098,7 +2108,7 @@ apply_deferred_checkpoint_undo(void)
 					DeferredCheckpointUndo *next = dlist_container(DeferredCheckpointUndo,
 																   node, iter.cur);
 
-					if (next != d && next->oxid == d->oxid && next->kind == d->kind)
+					if (next != d && next->stackId == d->stackId)
 						next->undoStack = newLocs;
 				}
 				state = hash_search(recovery_xid_state_hash, &d->oxid,
@@ -2110,7 +2120,7 @@ apply_deferred_checkpoint_undo(void)
 						CheckpointUndoStack *stack = dlist_container(CheckpointUndoStack,
 																	 node, iter.cur);
 
-						if (stack->kind == d->kind)
+						if (stack->id == d->stackId)
 							stack->undoStack = newLocs;
 					}
 				}
