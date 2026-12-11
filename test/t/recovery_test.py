@@ -1870,7 +1870,6 @@ class RecoveryTest(BaseTest):
 		)
 
 		con2.begin()
-		con2.execute("SET orioledb.debug_slot_number = 1;")
 		t1 = ThreadQueryExecutor(
 		    con2, "INSERT INTO o_test VALUES (101, 1) ON CONFLICT DO NOTHING;")
 		t1.start()
