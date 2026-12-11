@@ -36,6 +36,9 @@ sk_modify_pending
 after_find_downlink
 before_abort_vxids_clear
 replay_on_record
+pg_rewind_keys_after_capture
+pg_rewind_keys_before_wal_flush
+pg_rewind_keys_after_wal_flush
 undo_flush
 before_o_tables_meta_unlock
 merge_before_free_extent
@@ -67,3 +70,4 @@ unique_page_unlocked
 evict_before_invalidation
 index_build_flush_root_split
 before_wal_after_commit
+joint_commit_written

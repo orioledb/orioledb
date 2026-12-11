@@ -257,7 +257,7 @@ oTablesGetTupleDataSize(OTuple tuple, void *arg)
 
 static TupleFetchCallbackResult
 oTablesFetchCallback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
-					 void *arg, bool oxidIsFinished)
+					 bool deleted, void *arg, bool oxidIsFinished)
 {
 	OTableChunkKey *tupleKey = (OTableChunkKey *) tuple.data;
 	OTableChunkBoundKey *boundKey = (OTableChunkBoundKey *) arg;
@@ -291,7 +291,27 @@ oTablesFetchCallback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 			boundKey->key.version = tupleKey->version;
 
 		if (tupleKey->version > boundKey->key.version)
+		{
+			/*
+			 * With an in-progress snapshot find_tuple_version() returns a
+			 * committed tuple as it is and does not step back to an older
+			 * version.  For the first chunk the caller gets that newer
+			 * version, so the rest of the entry must be of it too.  A later
+			 * chunk of a newer version is left over from a longer later
+			 * version: recovery meets it when it replays an earlier version
+			 * of an entry over chunks of a later one, e.g. after pg_rewind.
+			 */
+			if (oxidIsFinished && COMMITSEQNO_IS_INPROGRESS(oSnapshot->csn))
+			{
+				if (tupleKey->chunknum == 0)
+				{
+					boundKey->key.version = tupleKey->version;
+					return OTupleFetchMatch;
+				}
+				return OTupleFetchNotMatch;
+			}
 			return OTupleFetchNext;
+		}
 		else if (tupleKey->version == boundKey->key.version)
 			return OTupleFetchMatch;
 		else

@@ -78,7 +78,7 @@ for f in ` find ./orioledb/test ./postgresql/src/test -type f \( -name 'regressi
 done
 
 # show valgrind logs if needed
-if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ]; then
+if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ] || [ $CHECK_TYPE = "valgrind_3" ]; then
 	for f in ` find . -name pid-*.log ` ; do
 		if ! grep -q 'Command: [^ ]*/postgres' $f; then
 			continue
@@ -108,7 +108,7 @@ fi
 # base and produces a bogus, mis-symbolized backtrace.  The authoritative
 # backtrace there is the one valgrind itself prints in the pid-*.log files,
 # already surfaced above.
-if [ $CHECK_TYPE != "valgrind_1" ] && [ $CHECK_TYPE != "valgrind_2" ]; then
+if [ $CHECK_TYPE != "valgrind_1" ] && [ $CHECK_TYPE != "valgrind_2" ] && [ $CHECK_TYPE != "valgrind_3" ]; then
 	cores=$(find /tmp/cores-$GITHUB_SHA-$TIMESTAMP/ -name '*.core' 2>/dev/null)
 
 	if [ -n "$cores" ]; then

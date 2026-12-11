@@ -1791,6 +1791,7 @@ o_perform_checkpoint(XLogRecPtr redo_pos, int flags)
 	}
 	PG_END_TRY();
 
+
 	if (next_CheckPoint_hook)
 		next_CheckPoint_hook(redo_pos, flags);
 }
@@ -2265,6 +2266,8 @@ o_perform_checkpoint_guts(int flags)
 	if (remove_old_checkpoint_files)
 		unlink_xids_file(prev_chkp_num);
 
+	unlink(ORIOLEDB_DATA_DIR "/rewind");
+
 	CheckPointProgress = o_checkpoint_completion_ratio;
 
 	o_unset_syscache_hooks();
@@ -2500,6 +2503,9 @@ o_after_checkpoint_cleanup_hook(XLogRecPtr checkPointRedo, int flags)
 		 */
 		if (*was_in_recovery)
 			o_emit_recovery_finish_rollbacks();
+
+		/* checkPointRedo is the end of recovery: a new timeline starts here.  */
+		rewind_keys_save(checkPointRedo);
 
 		write_orioledb_version_file();
 	}

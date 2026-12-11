@@ -8,12 +8,16 @@ EXTENSION = orioledb
 PGFILEDESC = "orioledb - orioledb transactional storage engine via TableAm"
 SHLIB_LINK += -lzstd -lcurl -lssl -lcrypto
 
+PG_REWIND_EXTENSION = pg_rewind_orioledb$(DLSUFFIX)
+PG_REWIND_EXTENSION_SOURCES = src/pg_rewind_orioledb.c src/recovery/wal_reader.c
+
 DATA_built = $(patsubst %_prod.sql,%.sql,$(wildcard sql/*_prod.sql)) orioledb_version.txt
 DATA = $(filter-out $(wildcard sql/*_*.sql) $(DATA_built), $(wildcard sql/*sql))
 
 EXTRA_CLEAN = include/utils/stopevents_defs.h \
 			  include/utils/stopevents_data.h \
-			  orioledb_version.txt
+			  orioledb_version.txt \
+			  $(PG_REWIND_EXTENSION)
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
@@ -58,6 +62,7 @@ OBJS = src/btree/btree.o \
 	   src/orioledb.o \
 	   src/recovery/logical.o \
 	   src/recovery/recovery.o \
+	   src/recovery/pg_rewind.o \
 	   src/recovery/wal.o \
 	   src/recovery/wal_partial.o \
 	   src/recovery/wal_reader.o \
@@ -318,7 +323,11 @@ TESTGRESCHECKS_PART_2 = test/t/checkpoint_concurrent_test.py \
 						test/t/bitmap_partition_test.py \
 						test/t/undo_image_chain_test.py \
 						test/t/evict_seq_scan_race_test.py
-TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
+TESTGRESCHECKS_PART_3 = test/t/pg_rewind_test.py \
+						test/t/pg_rewind_in_progress_test.py \
+						test/t/pg_rewind_horizons_test.py \
+						test/t/pg_rewind_sys_trees_test.py
+TESTGRESCHECKS_PART_4 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
 						test/t/rewind_time_test.py \
@@ -333,10 +342,10 @@ PG_ISOLATION_REGRESS_ARGS=--no-locale --inputdir=test --outputdir=test/output_is
 ifdef IS_DEV
 override PG_CPPFLAGS += -DIS_DEV
 
-sql/%.sql:
+sql/%.sql: sql/%_prod.sql sql/%_dev.sql
 	@cat sql/$*_prod.sql sql/$*_dev.sql > $@
 else
-sql/%.sql:
+sql/%.sql: sql/%_prod.sql
 	@cat sql/$*_prod.sql > $@
 endif
 
@@ -370,7 +379,7 @@ isolationcheck: $(INSTALL_REQUIREMENT)
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): $(INSTALL_REQUIREMENT)
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4): $(INSTALL_REQUIREMENT)
 	$(TEMP_INSTALL_COMMAND) \
 	python3 -W ignore::DeprecationWarning -m unittest -v $@
 
@@ -386,9 +395,9 @@ installcheck: regresscheck isolationcheck testgrescheck
 else
 installcheck:
 	echo "Checks skipped! Build and run installcheck with IS_DEV=1"
-endif
+endif # IS_DEV
 
-else
+else # not USE_PGXS
 subdir = contrib/orioledb
 top_builddir = ../..
 override PG_CPPFLAGS += -I$(top_srcdir)/$(subdir)/include
@@ -407,7 +416,7 @@ isolationcheck: | submake-isolation submake-orioledb temp-install
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): | submake-orioledb temp-install
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4): | submake-orioledb temp-install
 	PG_CONFIG="$(abs_top_builddir)/tmp_install$(bindir)/pg_config" \
 		$(with_temp_install) \
 		python3 -m unittest -v $@
@@ -425,8 +434,8 @@ check: regresscheck isolationcheck testgrescheck
 else
 check:
 	echo "Checks skipped! Build and run check with IS_DEV=1"
-endif
-endif
+endif # IS_DEV
+endif # USE_PGXS
 
 # Retrieve the current commit hash from the Git repository.
 # If the .git environment does not exist (e.g., in a Docker environment or a non-Git setup),
@@ -444,9 +453,9 @@ override with_temp_install += USE_VALGRIND=1 \
 	--num-callers=20 --suppressions=$(CURDIR)/valgrind.supp --time-stamp=yes \
 	--log-file=$(CURDIR)/pid-%p.log --trace-children=yes \
 	--trace-children-skip=*/initdb
-else
+else # not VALGRIND
 override with_temp_install += PGCTLTIMEOUT=900
-endif
+endif # VALGRIND
 
 ifdef USE_DM_LOG_WRITES
 override with_temp_install += USE_DM_LOG_WRITES=1
@@ -470,6 +479,37 @@ check_patchset_version:
 
 $(OBJS): include/utils/stopevents_defs.h check_patchset_version
 
+all: $(PG_REWIND_EXTENSION)
+
+# Based on coresponding src/makefiles/Makefile.(darwin/linux) in pg srcs
+ifeq ($(PORTNAME), darwin)
+    ifdef PGXS
+        $(PG_REWIND_EXTENSION): LINK_FLAGS = -bundle -bundle_loader $(bindir)/pg_rewind
+    else
+        $(PG_REWIND_EXTENSION): LINK_FLAGS = -bundle -bundle_loader $(top_builddir)/src/bin/pg_rewind
+    endif
+    $(PG_REWIND_EXTENSION): PG_REWIND_SHLIB_LINK = $(libpq)
+else
+    $(PG_REWIND_EXTENSION): LINK_FLAGS = -shared $(rpath)
+    $(PG_REWIND_EXTENSION): PG_REWIND_LDFLAGS_SL = $(LDFLAGS_SL)
+    $(PG_REWIND_EXTENSION): PG_REWIND_SHLIB_LINK = $(SHLIB_LINK)
+endif
+
+$(PG_REWIND_EXTENSION): CPPFLAGS += -I$(includedir) -DFRONTEND=1
+# Keep LDFLAGS_SL after sources so --as-needed retains sanitizer runtimes.
+$(PG_REWIND_EXTENSION): $(PG_REWIND_EXTENSION_SOURCES) \
+	$(wildcard include/*.h include/*/*.h)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LINK_FLAGS) $(PG_REWIND_LDFLAGS_SL) $(PG_REWIND_SHLIB_LINK) -o $@
+
+install: install-pg-rewind-ext
+install-pg-rewind-ext: $(PG_REWIND_EXTENSION)
+	$(MKDIR_P) '$(DESTDIR)$(pkglibdir)'
+	$(INSTALL_SHLIB) $< '$(DESTDIR)$(pkglibdir)/$(PG_REWIND_EXTENSION)'
+
+uninstall-pg-rewind-ext:
+	rm -f '$(DESTDIR)$(pkglibdir)/$(PG_REWIND_EXTENSION)'
+uninstall: uninstall-pg-rewind-ext
+
 submake-regress:
 	$(MAKE) -C $(top_builddir)/src/test/regress all
 
@@ -479,13 +519,15 @@ submake-isolation:
 submake-orioledb:
 	$(MAKE) -C $(top_builddir)/contrib/orioledb
 
-testgrescheck: $(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3)
+testgrescheck: $(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) $(TESTGRESCHECKS_PART_4)
 
 testgrescheck_part_1: $(TESTGRESCHECKS_PART_1)
 
 testgrescheck_part_2: $(TESTGRESCHECKS_PART_2)
 
 testgrescheck_part_3: $(TESTGRESCHECKS_PART_3)
+
+testgrescheck_part_4: $(TESTGRESCHECKS_PART_4)
 
 temp-install: EXTRA_INSTALL=contrib/orioledb
 
@@ -511,4 +553,5 @@ yapf:
 .PHONY: submake-orioledb submake-regress check \
 	regresscheck isolationcheck testgrescheck perfcheck pgindent \
 	$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) \
+	$(TESTGRESCHECKS_PART_4) \
 	$(PERFCHECKS)

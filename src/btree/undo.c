@@ -1094,6 +1094,11 @@ modify_undo_callback(UndoLogType undoType, UndoLocation location,
 		keyType = item->action == BTreeOperationUpdate ? BTreeKeyLeafTuple : BTreeKeyNonLeafKey;
 	}
 
+	/* A promotion rolls this row back: keep old primary for pg_rewind.  */
+	if (rewind_keys_capturing)
+		rewind_keys_capture(desc, item->action, tuple,
+							keyType == BTreeKeyNonLeafKey);
+
 	if (STOPEVENTS_ENABLED())
 	{
 		Jsonb	   *params = undo_record_key_stopevent_params(item->action,

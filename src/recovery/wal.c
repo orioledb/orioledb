@@ -24,6 +24,7 @@
 #include "recovery/wal_record.h"
 #include "tableam/descr.h"
 #include "transam/oxid.h"
+#include "utils/stopevent.h"
 
 #include "replication/message.h"
 #include "replication/origin.h"
@@ -72,6 +73,10 @@ static inline void add_local_modify_header(uint8 record_type, OTuple record1,
 										   uint32 length2);
 
 #define XID_RESERVED_LENGTH ((local_wal.contains_xid) ? 0 : sizeof(WALRecXid))
+
+#ifdef IS_DEV
+PG_FUNCTION_INFO_V1(orioledb_flush_local_wal);
+#endif
 
 void
 add_modify_wal_record(uint8 rec_type, BTreeDescr *desc,
@@ -155,7 +160,6 @@ add_modify_wal_record_extended(uint8 rec_type, BTreeDescr *desc,
 
 	flush_local_wal_if_needed(required_length);
 	Assert(local_wal.buffer_offset + required_length + XID_RESERVED_LENGTH <= LOCAL_WAL_BUFFER_SIZE);
-
 	add_xid_wal_record_if_needed();
 
 	if (!ORelOidsIsEqual(local_wal.oids, oids) || type != local_wal.ix_type)
@@ -365,6 +369,10 @@ wal_joint_commit(OXid oxid, TransactionId logicalXid, TransactionId xid,
 								subTransaction);
 	walPos = flush_local_wal(!subTransaction, false);
 	local_wal.has_material_changes = false;
+
+	/* Between this record and the builtin commit record */
+	if (!subTransaction)
+		STOPEVENT(STOPEVENT_JOINT_COMMIT_WRITTEN, NULL);
 
 	/*
 	 * Don't need to flush local WAL, because we only commit if builtin
@@ -1298,3 +1306,19 @@ set_local_wal_has_material_changes(bool value)
 {
 	local_wal.has_material_changes = value;
 }
+
+#ifdef IS_DEV
+Datum
+orioledb_flush_local_wal(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	pos;
+
+	/* flush_local_wal() insists on something to flush */
+	if (local_wal_is_empty())
+		PG_RETURN_VOID();
+
+	pos = flush_local_wal(false, false);
+	XLogFlush(pos);
+	PG_RETURN_VOID();
+}
+#endif

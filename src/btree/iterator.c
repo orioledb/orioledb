@@ -677,7 +677,7 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 
 					cbResult = cb(curTuple,
 								  XACT_INFO_GET_OXID(tupHdr.xactInfo),
-								  oSnapshot, arg, false);
+								  oSnapshot, tupHdr.deleted, arg, false);
 					if (cbResult != OTupleFetchMatch)
 					{
 						*callbackStop = cbResult == OTupleFetchNotMatch;
@@ -855,7 +855,8 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			 */
 			OXid		tupOxid = XACT_INFO_GET_OXID(xactInfo);
 
-			cbResult = cb(curTuple, tupOxid, oSnapshot, arg, txIsFinished);
+			cbResult = cb(curTuple, tupOxid, oSnapshot,
+						  tupHdr.deleted, arg, txIsFinished);
 
 			if (cbResult == OTupleFetchMatch)
 				break;
