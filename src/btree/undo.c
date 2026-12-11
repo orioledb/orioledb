@@ -987,8 +987,8 @@ make_update_undo_record(BTreeDescr *desc, OTuple oldTuple, OTuple newTuple,
  * autonomousNestingLevel (captured when it queued) is used to select the
  * correct undo stack slot.
  *
- * The waiter process is blocked on a semaphore in lock_page_with_tuple()
- * throughout this operation, so its shared state is stable.
+ * The waiter process waits in lock_page_with_tuple() throughout this
+ * operation, so its shared state is stable.
  */
 void
 make_waiter_undo_record(BTreeDescr *desc, OInMemoryBlkno blkno, int pgprocno,
