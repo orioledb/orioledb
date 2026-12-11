@@ -817,6 +817,7 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 	UndoLocation result = InvalidUndoLocation;
 	UndoLocation closeBelow;
 	Size		lag;
+	uint8		nodeActive = 0;
 	int			n,
 				i;
 
@@ -844,7 +845,10 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 			 * reserved location, which our caller has read.
 			 */
 			if ((gen & 1) != 0)
+			{
+				nodeActive |= (1 << n);
 				continue;
+			}
 			pg_read_barrier();
 			end = pg_atomic_read_u64(&chunk->end);
 			cursor = pg_atomic_read_u64(&chunk->cursor);
@@ -855,6 +859,7 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 
 			if ((uint32) i == current && cursor >= closeBelow)
 			{
+				nodeActive |= (1 << n);
 				if (!UndoLocationIsValid(result) || cursor < result)
 					result = cursor;
 				continue;
@@ -862,6 +867,34 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 
 			/* The node has moved on, or the chunk is behind: close it. */
 			(void) pg_atomic_compare_exchange_u64(&chunk->end, &end, cursor);
+		}
+	}
+
+	/* Drain credit from nodes whose chunks are all inactive */
+	for (n = 0; n < undoNodes->numNodes; n++)
+	{
+		UndoNode   *node = &undoNodes->nodes[n];
+		int			ct;
+
+		if (nodeActive & (1 << n))
+			continue;
+		for (ct = 0; ct < UNDO_CREDIT_TYPES; ct++)
+		{
+			uint64		old = pg_atomic_read_u64(&node->credit[ct].s.credit);
+
+			while (old > 0)
+			{
+				if (pg_atomic_compare_exchange_u64(&node->credit[ct].s.credit,
+												   &old, 0))
+				{
+					UndoLogType creditType = (ct == 0) ? UndoLogRegular
+						: UndoLogRegularPageLevel;
+
+					pg_atomic_fetch_sub_u64(&get_undo_meta_by_type(creditType)->advanceReservedLocation,
+											old);
+					break;
+				}
+			}
 		}
 	}
 
@@ -893,7 +926,7 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	UndoLocation start,
 				end;
 	Size		chunkSize;
-	bool		result = true;
+	uint32		gen;
 
 	SpinLockAcquire(&node->state.s.lock);
 	if (pg_atomic_read_u32(&node->state.s.current) != oldIndex)
@@ -930,31 +963,30 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	if (start % circularBufferSize + chunkSize > circularBufferSize)
 		end = start + (circularBufferSize - start % circularBufferSize);
 
-	if (end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize)
-	{
-		uint32		gen = pg_atomic_read_u32(&chunk->gen);
+	/*
+	 * The advanceReservedLocation check above passed, lastUsedLocation <=
+	 * advanceReservedLocation, and writtenLocation only advances, so end <=
+	 * start + chunkSize <= writtenLocation + circularBufferSize always holds.
+	 */
+	Assert(end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize);
 
-		/* A writer still holding the old chunk retries, see undo_chunk_take() */
-		pg_atomic_write_u32(&chunk->gen, gen + 1);
-		pg_write_barrier();
-		pg_atomic_write_u64(&chunk->cursor, start);
-		pg_atomic_write_u64(&chunk->end, end);
-		pg_write_barrier();
-		pg_atomic_write_u32(&chunk->gen, gen + 2);
-		pg_write_barrier();
-		pg_atomic_write_u32(&node->state.s.current, newIndex);
-		pg_memory_barrier();
-	}
-	else
-	{
-		/* The ring has no room for the chunk yet; it stays unused. */
-		result = false;
-	}
+	gen = pg_atomic_read_u32(&chunk->gen);
+
+	/* A writer still holding the old chunk retries, see undo_chunk_take() */
+	pg_atomic_write_u32(&chunk->gen, gen + 1);
+	pg_write_barrier();
+	pg_atomic_write_u64(&chunk->cursor, start);
+	pg_atomic_write_u64(&chunk->end, end);
+	pg_write_barrier();
+	pg_atomic_write_u32(&chunk->gen, gen + 2);
+	pg_write_barrier();
+	pg_atomic_write_u32(&node->state.s.current, newIndex);
+	pg_memory_barrier();
 
 	pg_atomic_write_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation,
 						InvalidUndoLocation);
 	SpinLockRelease(&node->state.s.lock);
-	return result;
+	return true;
 }
 
 /*
@@ -2319,6 +2351,29 @@ free_retained_undo_location(UndoLogType undoType)
 	if (undoType == UndoLogRegular)
 	{
 		undo_chunk_writing_done();
+		if (undoTxNode >= 0 && undoNodes != NULL)
+		{
+			UndoNode   *txNode = &undoNodes->nodes[undoTxNode];
+			uint32		cur = pg_atomic_read_u32(&txNode->state.s.current);
+			uint32		prev = (cur + 1) % UNDO_CHUNKS_PER_NODE;
+			UndoChunk  *chunk = &txNode->chunks[prev].chunk;
+			uint32		gen = pg_atomic_read_u32(&chunk->gen);
+
+			if ((gen & 1) == 0)
+			{
+				UndoLocation end,
+							cursor;
+
+				pg_read_barrier();
+				end = pg_atomic_read_u64(&chunk->end);
+				cursor = pg_atomic_read_u64(&chunk->cursor);
+				pg_read_barrier();
+				if (end != 0 && cursor < end &&
+					pg_atomic_read_u32(&chunk->gen) == gen)
+					(void) pg_atomic_compare_exchange_u64(&chunk->end,
+														  &end, cursor);
+			}
+		}
 		undoTxNode = -1;
 		undoTxLastLocation = InvalidUndoLocation;
 	}
