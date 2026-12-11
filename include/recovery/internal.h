@@ -19,6 +19,37 @@
 #include "orioledb.h"
 
 #include "postmaster/bgworker.h"
+#include "recovery/wal_reader.h"
+
+/*
+ * Per-container replay state passed to the replay_on_* callbacks via
+ * WalReaderState.ctx.
+ */
+typedef struct
+{
+	/* Input params */
+	bool		single;
+	bool		fate_only;		/* see replay_container_fate_only() */
+	XLogRecPtr	xlogRecPtr;
+	XLogRecPtr	xlogRecEndPtr;
+
+	/* Replay state params */
+	int			sys_tree_num;
+	struct OTableDescr *descr;
+	struct OIndexDescr *indexDescr;
+} ReplayWalDescCtx;
+
+extern WalParseResult replay_check_version(const WalReaderState *r);
+extern WalParseResult replay_on_container(WalReaderState *r);
+extern WalParseResult replay_on_record(WalReaderState *r, WalRecord *rec);
+extern bool replay_container(Pointer startPtr, Pointer endPtr,
+							 bool single, XLogRecPtr xlogRecPtr,
+							 XLogRecPtr xlogRecEndPtr);
+extern bool replay_container_fate_only(Pointer startPtr, Pointer endPtr,
+									   XLogRecPtr xlogRecPtr,
+									   XLogRecPtr xlogRecEndPtr);
+extern bool recovery_oxid_is_checkpoint_xid(OXid oxid);
+extern void recovery_settle_with_heap_xid(OXid oxid, TransactionId xid);
 
 /*
  * Recovery transaction support functions.
@@ -172,6 +203,12 @@ extern pg_atomic_uint32 *worker_ptrs_changes;
 extern RecoveryWorkerPtrs *worker_ptrs;
 extern pg_atomic_uint64 *recovery_ptr;
 extern bool *recovery_single_process;
+extern bool *recovery_safe_process;
+extern pg_atomic_uint64 *recovery_held_ptr;
+
+/* recovery_held_ptr value that no restartpoint can satisfy */
+#define RECOVERY_HELD_PTR_ALL	((XLogRecPtr) 1)
+
 extern RecoveryUndoLocFlush *recovery_undo_loc_flush;
 
 extern bool *was_in_recovery;

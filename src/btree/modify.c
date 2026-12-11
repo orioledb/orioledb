@@ -1345,6 +1345,17 @@ o_btree_normal_modify(BTreeDescr *desc, BTreeOperationType action,
 		params = prepare_modify_start_params(desc);
 	STOPEVENT(STOPEVENT_MODIFY_START, params);
 
+#ifdef IS_DEV
+	/* Test hook: see orioledb.debug_modify_panic_reloid */
+	if (unlikely(debug_modify_panic_reloid_guc != 0 &&
+				 is_recovery_in_progress() &&
+				 (Oid) debug_modify_panic_reloid_guc == desc->oids.reloid))
+		elog(PANIC,
+			 "debug_modify_panic_reloid: recovery PANIC on modify of "
+			 "reloid %u (relnode %u)",
+			 desc->oids.reloid, desc->oids.relnode);
+#endif
+
 	/* If no key is separately given, use the tuple itself */
 	if (key == NULL)
 	{

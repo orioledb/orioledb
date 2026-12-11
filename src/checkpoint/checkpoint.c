@@ -1727,6 +1727,27 @@ get_checkpoint_xlog_ptr(void)
 {
 	if (is_recovery_in_progress())
 	{
+		if (recovery_is_safe_mode())
+		{
+			XLogRecPtr	ptr,
+						held;
+
+			/*
+			 * Safe recovery keeps the changes of unfinished transactions out
+			 * of the trees, so replay after this checkpoint has to start
+			 * before the oldest of them.  Take the end of the last completed
+			 * record first: the startup process publishes the held location
+			 * before it finishes a record, so it covers every container
+			 * buffered up to that end.
+			 */
+			ptr = GetXLogReplayRecPtr(NULL);
+			pg_read_barrier();
+			held = recovery_restart_held_ptr();
+			if (XLogRecPtrIsValid(held) && held < ptr)
+				ptr = held;
+			return ptr;
+		}
+
 		/* FIXME: synchronize recovery workers */
 		return GetCurrentReplayRecPtr(NULL);
 	}
@@ -1766,6 +1787,30 @@ get_checkpoint_xlog_ptr(void)
 void
 o_perform_checkpoint(XLogRecPtr redo_pos, int flags)
 {
+	if (RecoveryInProgress())
+	{
+		XLogRecPtr	held = recovery_restart_held_ptr();
+
+		/*
+		 * Recovery from this restartpoint starts at redo_pos, so OrioleDB WAL
+		 * it still needs from before that would never be replayed.  Fail the
+		 * restartpoint before it changes anything; the next one is tried
+		 * later.  A failed shutdown restartpoint is retried for ever, so that
+		 * one gives up the shutdown restartpoint instead: the next start
+		 * recovers from the previous restartpoint.  While recovery runs, the
+		 * held location only moves forward, so checking it once here is
+		 * enough.
+		 */
+		if (XLogRecPtrIsValid(held) && held < redo_pos)
+			ereport((flags & CHECKPOINT_IS_SHUTDOWN) ? FATAL : ERROR,
+					(errmsg("OrioleDB restartpoint postponed: recovery still "
+							"needs WAL from %X/%X, before the restartpoint "
+							"redo location %X/%X",
+							LSN_FORMAT_ARGS(held), LSN_FORMAT_ARGS(redo_pos)),
+					 errdetail("Recovery has a transaction in progress that "
+							   "started before that location.")));
+	}
+
 	PG_TRY();
 	{
 		o_perform_checkpoint_guts(flags);
