@@ -58,6 +58,8 @@ CREATE TABLE o_tb_tblspc (
     id int PRIMARY KEY,
     n int NOT NULL
 ) USING orioledb TABLESPACE db_template_tblspc;
+WARNING:  primary key of orioledb table "o_tb_tblspc" is not stored in tablespace "db_template_tblspc"
+HINT:  Use USING INDEX TABLESPACE db_template_tblspc for the primary key, or ALTER INDEX ... SET TABLESPACE db_template_tblspc.
 CREATE INDEX o_tb_tblspc_idx ON o_tb_tblspc (n) TABLESPACE db_template_tblspc;
 INSERT INTO o_tb_tblspc VALUES (1, 111), (2, 222);
 ------------------CHECK IN TEMPLATE -------------------------------------------------
