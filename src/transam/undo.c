@@ -2351,6 +2351,29 @@ free_retained_undo_location(UndoLogType undoType)
 	if (undoType == UndoLogRegular)
 	{
 		undo_chunk_writing_done();
+		if (undoTxNode >= 0 && undoNodes != NULL)
+		{
+			UndoNode   *txNode = &undoNodes->nodes[undoTxNode];
+			uint32		cur = pg_atomic_read_u32(&txNode->state.s.current);
+			uint32		prev = (cur + 1) % UNDO_CHUNKS_PER_NODE;
+			UndoChunk  *chunk = &txNode->chunks[prev].chunk;
+			uint32		gen = pg_atomic_read_u32(&chunk->gen);
+
+			if ((gen & 1) == 0)
+			{
+				UndoLocation end,
+							cursor;
+
+				pg_read_barrier();
+				end = pg_atomic_read_u64(&chunk->end);
+				cursor = pg_atomic_read_u64(&chunk->cursor);
+				pg_read_barrier();
+				if (end != 0 && cursor < end &&
+					pg_atomic_read_u32(&chunk->gen) == gen)
+					(void) pg_atomic_compare_exchange_u64(&chunk->end,
+														  &end, cursor);
+			}
+		}
 		undoTxNode = -1;
 		undoTxLastLocation = InvalidUndoLocation;
 	}
