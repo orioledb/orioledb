@@ -3834,6 +3834,8 @@ save_state_to_file(int worker_id)
 		entry.csn = state->csn;
 		entry.numCheckpointStacks = 0;
 
+		/* read_xids() gives checkpoint stacks to the startup process only */
+		Assert(dlist_is_empty(&state->checkpoint_undo_stacks));
 		dlist_foreach(iter, &state->checkpoint_undo_stacks)
 			entry.numCheckpointStacks++;
 
@@ -3927,7 +3929,7 @@ recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown)
 		if (!COMMITSEQNO_IS_INPROGRESS(entry.csn))
 		{
 			/* Still need to skip checkpoint stack entries */
-			offset += entry.numCheckpointStacks * sizeof(CheckpointUndoStack);
+			offset += entry.numCheckpointStacks * sizeof(WorkerUndoTempCheckpointStack);
 			continue;
 		}
 
