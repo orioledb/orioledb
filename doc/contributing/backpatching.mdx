@@ -45,6 +45,10 @@ Like a git trailer, the declaration starts at the beginning of its line,
 usually in the last paragraph of the message. An indented line only mentions
 the convention and is not a declaration.
 
+A commit that changes `.pgtags` needs no declaration. Stable changes must
+not need a change to the PostgreSQL fork, so such a commit counts as
+`Backpatch: no`. It must not say `Backpatch: stable`.
+
 A pull request labeled `bug` must declare the decision in every commit. A
 pull request that is not a fix declares nothing. The **Backpatch sanity
 check** workflow enforces this on every pull request outside the release
@@ -54,8 +58,12 @@ branches. It passes when either:
   `Backpatch: no` with a reason; or
 - no commit has a declaration, and the pull request is not labeled `bug`.
 
-All commits in a pull request must agree: mixing `Backpatch: stable` and
-`Backpatch: no` in the same pull request is an error.
+Commits that change `.pgtags` without a declaration are left out of both
+rules.
+
+All commits in a pull request must agree: mixing `Backpatch: stable` with
+`Backpatch: no`, or with a commit that changes `.pgtags`, in the same pull
+request is an error.
 
 When a commit says `Backpatch: stable`, the check also verifies that the
 release branch named in `.backpatch-target` exists.
