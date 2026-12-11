@@ -205,9 +205,13 @@ typedef struct
 typedef struct
 {
 	XidRecKind	kind;
+	/* Unique per stack: one oxid can have several stacks of one kind */
+	uint32		id;
 	UndoStackLocations undoStack;
 	dlist_node	node;
 } CheckpointUndoStack;
+
+static uint32 checkpoint_undo_stack_next_id = 0;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
 
@@ -405,6 +409,7 @@ typedef struct DeferredCheckpointUndo
 	OXid		oxid;
 	bool		needs_wal_flush;
 	XidRecKind	kind;
+	uint32		stackId;		/* CheckpointUndoStack.id */
 	UndoStackLocations undoStack;
 	CommitSeqNo csn;
 	SubTransactionId parentSubid;
@@ -1271,6 +1276,7 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 			stack = (CheckpointUndoStack *) MemoryContextAlloc(TopMemoryContext,
 															   sizeof(CheckpointUndoStack));
 			stack->kind = kind;
+			stack->id = ++checkpoint_undo_stack_next_id;
 			stack->undoStack = xidRec.undoLocation;
 			dlist_push_tail(&state->checkpoint_undo_stacks, &stack->node);
 			set_oxid_csn(xidRec.oxid, COMMITSEQNO_INPROGRESS);
@@ -2149,6 +2155,15 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 													 node,
 													 miter.cur);
 
+		/*
+		 * A rollback to savepoint leaves the part of the stack below the
+		 * savepoint alive: the transaction can still abort or commit, and
+		 * that part must be settled then.
+		 */
+		bool		keepStack = (COMMITSEQNO_IS_ABORTED(csn) &&
+								 parentSubid != InvalidSubTransactionId &&
+								 (int) stack->kind < (int) UndoLogsCount);
+
 		if ((int) stack->kind < (int) UndoLogsCount)
 		{
 			UndoLogType undoType = (UndoLogType) stack->kind;
@@ -2170,6 +2185,7 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 				d->oxid = recovery_oxid;
 				d->needs_wal_flush = oxid_needs_wal_flush;
 				d->kind = stack->kind;
+				d->stackId = stack->id;
 				d->undoStack = stack->undoStack;
 				d->csn = csn;
 				d->parentSubid = parentSubid;
@@ -2187,8 +2203,11 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 						apply_undo_stack(undoType, recovery_oxid,
 										 NULL, false);
 					else
+					{
 						rollback_to_savepoint(undoType, UndoStackHead,
 											  parentSubid, false);
+						get_cur_undo_locations(&stack->undoStack, undoType);
+					}
 				}
 				else
 				{
@@ -2197,6 +2216,8 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 				}
 			}
 		}
+		if (keepStack)
+			continue;
 		dlist_delete(miter.cur);
 		pfree(stack);
 	}
@@ -2244,8 +2265,45 @@ apply_deferred_checkpoint_undo(void)
 			if (d->parentSubid == InvalidSubTransactionId)
 				apply_undo_stack(undoType, recovery_oxid, NULL, false);
 			else
+			{
+				UndoStackLocations newLocs;
+				RecoveryXidState *state;
+				dlist_iter	iter;
+
 				rollback_to_savepoint(undoType, UndoStackHead,
 									  d->parentSubid, false);
+
+				/*
+				 * The transaction goes on from the savepoint: hand the new
+				 * stack to the entries queued after this one and to the xid
+				 * state, which still holds the stack as it was captured.
+				 * Match by stack id, not by kind: a restartpoint writes one
+				 * stack per recovery worker, so an oxid can have several
+				 * stacks of one kind.
+				 */
+				get_cur_undo_locations(&newLocs, undoType);
+				dlist_foreach(iter, &deferred_checkpoint_undo)
+				{
+					DeferredCheckpointUndo *next = dlist_container(DeferredCheckpointUndo,
+																   node, iter.cur);
+
+					if (next != d && next->stackId == d->stackId)
+						next->undoStack = newLocs;
+				}
+				state = hash_search(recovery_xid_state_hash, &d->oxid,
+									HASH_FIND, NULL);
+				if (state != NULL)
+				{
+					dlist_foreach(iter, &state->checkpoint_undo_stacks)
+					{
+						CheckpointUndoStack *stack = dlist_container(CheckpointUndoStack,
+																	 node, iter.cur);
+
+						if (stack->id == d->stackId)
+							stack->undoStack = newLocs;
+					}
+				}
+			}
 		}
 		else
 		{
@@ -3776,6 +3834,8 @@ save_state_to_file(int worker_id)
 		entry.csn = state->csn;
 		entry.numCheckpointStacks = 0;
 
+		/* read_xids() gives checkpoint stacks to the startup process only */
+		Assert(dlist_is_empty(&state->checkpoint_undo_stacks));
 		dlist_foreach(iter, &state->checkpoint_undo_stacks)
 			entry.numCheckpointStacks++;
 
@@ -3869,7 +3929,7 @@ recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown)
 		if (!COMMITSEQNO_IS_INPROGRESS(entry.csn))
 		{
 			/* Still need to skip checkpoint stack entries */
-			offset += entry.numCheckpointStacks * sizeof(CheckpointUndoStack);
+			offset += entry.numCheckpointStacks * sizeof(WorkerUndoTempCheckpointStack);
 			continue;
 		}
 
