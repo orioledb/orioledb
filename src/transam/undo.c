@@ -817,6 +817,7 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 	UndoLocation result = InvalidUndoLocation;
 	UndoLocation closeBelow;
 	Size		lag;
+	uint8		nodeActive = 0;
 	int			n,
 				i;
 
@@ -844,7 +845,10 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 			 * reserved location, which our caller has read.
 			 */
 			if ((gen & 1) != 0)
+			{
+				nodeActive |= (1 << n);
 				continue;
+			}
 			pg_read_barrier();
 			end = pg_atomic_read_u64(&chunk->end);
 			cursor = pg_atomic_read_u64(&chunk->cursor);
@@ -855,6 +859,7 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 
 			if ((uint32) i == current && cursor >= closeBelow)
 			{
+				nodeActive |= (1 << n);
 				if (!UndoLocationIsValid(result) || cursor < result)
 					result = cursor;
 				continue;
@@ -862,6 +867,34 @@ undo_chunks_min_location(UndoLogType undoType, UndoLocation lastUsedLocation)
 
 			/* The node has moved on, or the chunk is behind: close it. */
 			(void) pg_atomic_compare_exchange_u64(&chunk->end, &end, cursor);
+		}
+	}
+
+	/* Drain credit from nodes whose chunks are all inactive */
+	for (n = 0; n < undoNodes->numNodes; n++)
+	{
+		UndoNode   *node = &undoNodes->nodes[n];
+		int			ct;
+
+		if (nodeActive & (1 << n))
+			continue;
+		for (ct = 0; ct < UNDO_CREDIT_TYPES; ct++)
+		{
+			uint64		old = pg_atomic_read_u64(&node->credit[ct].s.credit);
+
+			while (old > 0)
+			{
+				if (pg_atomic_compare_exchange_u64(&node->credit[ct].s.credit,
+												   &old, 0))
+				{
+					UndoLogType creditType = (ct == 0) ? UndoLogRegular
+						: UndoLogRegularPageLevel;
+
+					pg_atomic_fetch_sub_u64(&get_undo_meta_by_type(creditType)->advanceReservedLocation,
+											old);
+					break;
+				}
+			}
 		}
 	}
 
