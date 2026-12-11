@@ -1430,8 +1430,6 @@ _PG_init(void)
 
 	page_descs_size = CACHELINEALIGN(mul_size(orioledb_buffers_count, sizeof(OrioleDBPageDesc)));
 
-	EmitWarningsOnPlaceholders("pg_stat_statements");
-
 	memset(page_pools, 0, OPagePoolTypesCount * sizeof(OPagePool));
 	page_pools_size[OPagePoolFreeTree] = o_ppool_estimate_space(&page_pools[OPagePoolFreeTree],
 																0,
