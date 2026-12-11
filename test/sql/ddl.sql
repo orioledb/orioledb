@@ -1135,6 +1135,15 @@ DROP TABLE o_test_domain_add4;
 DROP TABLE o_test_domain_add;
 DROP DOMAIN o_d_plain, o_d_def;
 
+-- Verify orioledb does not reserve GUC prefixes it shouldn't.
+-- A non-existing orioledb.* GUC must be accepted as a placeholder,
+-- not rejected, to preserve compatibility with older clusters.
+SET orioledb.nonexistent_setting = 123;
+SHOW orioledb.nonexistent_setting;
+-- pg_stat_statements.* must also work as a placeholder.
+SET pg_stat_statements.track = 'none';
+SHOW pg_stat_statements.track;
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA ddl CASCADE;
 RESET search_path;
