@@ -107,6 +107,8 @@ static void recovery_send_leader_oids(ORelOids oids, OIndexNumber ix_num,
 static void workers_send_finish(bool send_to_idx_pool);
 static XLogRecPtr recovery_get_current_ptr(void);
 static XLogRecPtr recovery_get_retain_ptr(void);
+static void track_applied_record(XLogRecPtr start);
+static void flush_requested_worker_queues(void);
 
 /*
  * Recovery worker state in pool.
@@ -117,6 +119,8 @@ typedef struct
 	shm_mq_handle *queue;
 	char		queue_buf[RECOVERY_QUEUE_BUF_SIZE];
 	int			queue_buf_len;
+	/* Number of queue messages sent, see RecoveryAppliedRing */
+	uint64		sentChunks;
 	/* Current oids */
 	ORelOids	oids;
 	/* Current oxid */
@@ -128,6 +132,60 @@ typedef struct
 } RecoveryWorkerState;
 
 static RecoveryWorkerState *workers_pool;
+
+/*
+ * WAL records whose changes the workers may not have applied yet, oldest
+ * first.  A checkpoint taken during recovery must not pin replay past such a
+ * record: a worker can still change a page after the checkpoint has written
+ * it, and a restart would not replay the change.
+ *
+ * The leader counts the queue messages it sends to each worker, and a worker
+ * counts the messages it has applied in full.  An entry holds the start of a
+ * record and, per worker, how many messages carry its changes.  The record is
+ * applied once every worker has applied that many.  Changes still in the
+ * leader's buffer count as the message the buffer will become.
+ */
+#define RECOVERY_APPLIED_RING_SIZE 1024
+
+typedef struct
+{
+	XLogRecPtr	start;
+	uint64		targets[FLEXIBLE_ARRAY_MEMBER];
+} RecoveryAppliedEntry;
+
+typedef struct
+{
+	slock_t		lock;
+	int			nworkers;
+	int			head;
+	int			count;
+	/* A checkpoint waits for the changes in the leader's buffers */
+	pg_atomic_uint32 flushRequested;
+	/* RecoveryAppliedEntry array, uint64 for its alignment */
+	uint64		entries[FLEXIBLE_ARRAY_MEMBER];
+} RecoveryAppliedRing;
+
+static RecoveryAppliedRing *applied_ring;
+static Size applied_entry_size;
+static uint64 *applied_last_targets;
+
+/* Inside code that fills or sends the workers' queue buffers */
+static int	queue_buf_busy = 0;
+
+static Size
+applied_ring_entry_size(void)
+{
+	return MAXALIGN(add_size(offsetof(RecoveryAppliedEntry, targets),
+							 mul_size(sizeof(uint64),
+									  recovery_pool_size_guc + recovery_idx_pool_size_guc)));
+}
+
+static inline RecoveryAppliedEntry *
+applied_ring_entry(int i)
+{
+	return (RecoveryAppliedEntry *) ((char *) applied_ring->entries +
+									 (Size) (i % RECOVERY_APPLIED_RING_SIZE) * applied_entry_size);
+}
 
 typedef struct
 {
@@ -1023,6 +1081,9 @@ recovery_shmem_needs(void)
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 	size = add_size(size, CACHELINEALIGN(sizeof(ConditionVariable)));
+	size = add_size(size, CACHELINEALIGN(add_size(offsetof(RecoveryAppliedRing, entries),
+												  mul_size(applied_ring_entry_size(),
+														   RECOVERY_APPLIED_RING_SIZE))));
 
 	return size;
 }
@@ -1081,6 +1142,12 @@ recovery_shmem_init(Pointer ptr, bool found)
 	recovery_index_cv = (ConditionVariable *) ptr;
 	ptr += CACHELINEALIGN(sizeof(ConditionVariable));
 
+	applied_entry_size = applied_ring_entry_size();
+	applied_ring = (RecoveryAppliedRing *) ptr;
+	ptr += CACHELINEALIGN(add_size(offsetof(RecoveryAppliedRing, entries),
+								   mul_size(applied_entry_size,
+											RECOVERY_APPLIED_RING_SIZE)));
+
 	if (!found)
 	{
 		int			i;
@@ -1100,6 +1167,7 @@ recovery_shmem_init(Pointer ptr, bool found)
 			shm_mq_create(GET_WORKER_QUEUE(i), recovery_queue_data_size);
 			pg_atomic_init_u64(&worker_ptrs[i].commitPtr, InvalidXLogRecPtr);
 			pg_atomic_init_u64(&worker_ptrs[i].retainPtr, InvalidXLogRecPtr);
+			pg_atomic_init_u64(&worker_ptrs[i].appliedChunks, 0);
 			worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber = 0;
 			pg_atomic_init_flag(&worker_ptrs[i].hasTempFile);
 		}
@@ -1113,6 +1181,12 @@ recovery_shmem_init(Pointer ptr, bool found)
 		pg_atomic_init_u64(recovery_index_next_pos, 0);
 		pg_atomic_init_u64(recovery_index_completed_pos, 0);
 		ConditionVariableInit(recovery_index_cv);
+
+		SpinLockInit(&applied_ring->lock);
+		applied_ring->nworkers = 0;
+		applied_ring->head = 0;
+		applied_ring->count = 0;
+		pg_atomic_init_u32(&applied_ring->flushRequested, 0);
 	}
 }
 
@@ -1467,6 +1541,16 @@ o_recovery_start_hook(void)
 				elog(ERROR, "unable to attach recovery workers to shm queue");
 			recovery_send_init(i);
 		}
+
+		if (!recovery_single)
+		{
+			applied_last_targets = palloc0(sizeof(uint64) * (finish + 1));
+			SpinLockAcquire(&applied_ring->lock);
+			applied_ring->nworkers = finish + 1;
+			applied_ring->head = 0;
+			applied_ring->count = 0;
+			SpinLockRelease(&applied_ring->lock);
+		}
 	}
 
 /*	if (enable_stopevents)
@@ -1610,12 +1694,20 @@ orioledb_redo(XLogReaderState *record)
 
 	if (record->ReadRecPtr >= checkpoint_state->controlSysTreesStartPtr)
 	{
-		if (!replay_container(msg_start, msg_start + msg_len, recovery_single,
-							  record->ReadRecPtr, record->EndRecPtr))
+		bool		replayed;
+
+		queue_buf_busy++;
+		replayed = replay_container(msg_start, msg_start + msg_len,
+									recovery_single,
+									record->ReadRecPtr, record->EndRecPtr);
+		queue_buf_busy--;
+		if (!replayed)
 		{
 			abort_recovery(workers_pool, false);
 			elog(ERROR, "orioledb recovery worker failed to replay WAL container.");
 		}
+		if (!recovery_single)
+			track_applied_record(record->ReadRecPtr);
 	}
 
 	if (unexpected_worker_detach)
@@ -1703,6 +1795,11 @@ o_recovery_finish_hook(bool cleanup)
 		workers_send_finish(false);
 		for (i = 0; i < num_workers; i++)
 			worker_wait_shutdown(&workers_pool[i]);
+
+		/* The workers have applied everything */
+		SpinLockAcquire(&applied_ring->lock);
+		applied_ring->count = 0;
+		SpinLockRelease(&applied_ring->lock);
 	}
 
 	update_proc_retain_undo_location(-1);
@@ -1814,6 +1911,166 @@ recovery_get_effective_replay_ptr(void)
 		return InvalidXLogRecPtr;
 	else
 		return finishedPtr;
+}
+
+static bool
+applied_entry_done(RecoveryAppliedEntry *entry)
+{
+	int			i;
+
+	for (i = 0; i < applied_ring->nworkers; i++)
+	{
+		if (pg_atomic_read_u64(&worker_ptrs[i].appliedChunks) < entry->targets[i])
+			return false;
+	}
+	return true;
+}
+
+/*
+ * Remember the record the leader has just replayed if it gave the workers
+ * anything to apply.  Called before the record's replay is over, so before
+ * GetXLogReplayRecPtr() can pass it.
+ */
+static void
+track_applied_record(XLogRecPtr start)
+{
+	int			nworkers = applied_ring->nworkers;
+	uint64	   *targets = palloc(sizeof(uint64) * nworkers);
+	RecoveryAppliedEntry *entry;
+	bool		changed = false;
+	int			i;
+
+	for (i = 0; i < nworkers; i++)
+	{
+		targets[i] = workers_pool[i].sentChunks +
+			(workers_pool[i].queue_buf_len > 0 ? 1 : 0);
+		if (targets[i] != applied_last_targets[i])
+			changed = true;
+	}
+
+	if (changed)
+	{
+		SpinLockAcquire(&applied_ring->lock);
+		while (applied_ring->count > 0 &&
+			   applied_entry_done(applied_ring_entry(applied_ring->head)))
+		{
+			applied_ring->head = (applied_ring->head + 1) % RECOVERY_APPLIED_RING_SIZE;
+			applied_ring->count--;
+		}
+
+		/* When full, the newest entry covers this record too */
+		if (applied_ring->count < RECOVERY_APPLIED_RING_SIZE)
+		{
+			entry = applied_ring_entry(applied_ring->head + applied_ring->count);
+			entry->start = start;
+			applied_ring->count++;
+		}
+		else
+			entry = applied_ring_entry(applied_ring->head + applied_ring->count - 1);
+		memcpy(entry->targets, targets, sizeof(uint64) * nworkers);
+		SpinLockRelease(&applied_ring->lock);
+
+		memcpy(applied_last_targets, targets, sizeof(uint64) * nworkers);
+	}
+	pfree(targets);
+}
+
+/*
+ * The position a checkpoint taken during recovery may pin replay to:
+ * replayPtr, or the start of the oldest record the workers haven't applied
+ * yet if that is earlier.  The caller reads replayPtr first, so a record
+ * replayed in between has already been remembered.
+ */
+XLogRecPtr
+recovery_checkpoint_pin(XLogRecPtr replayPtr)
+{
+	XLogRecPtr	result = replayPtr;
+	int			i;
+
+	if (*recovery_single_process)
+		return result;
+
+	SpinLockAcquire(&applied_ring->lock);
+	for (i = 0; i < applied_ring->count; i++)
+	{
+		RecoveryAppliedEntry *entry = applied_ring_entry(applied_ring->head + i);
+
+		if (!applied_entry_done(entry))
+		{
+			result = Min(result, entry->start);
+			break;
+		}
+	}
+	SpinLockRelease(&applied_ring->lock);
+
+	return result;
+}
+
+/*
+ * Wait until a checkpoint taken during recovery can pin replay at or after
+ * redoPtr.  Replay after a restart starts no earlier than redoPtr, so changes
+ * the workers still owe from before it would be lost.
+ *
+ * A worker gets ahead on its own unless its changes are still in the leader's
+ * buffer, so ask the leader to send them.  No locks may be held here: the
+ * startup process can wait for this one to absorb a ProcSignalBarrier.
+ */
+void
+recovery_wait_checkpoint_pin(XLogRecPtr redoPtr)
+{
+	bool		logged = false;
+
+	while (RecoveryInProgress())
+	{
+		XLogRecPtr	replayPtr = GetXLogReplayRecPtr(NULL);
+		bool		exited = false;
+		int			i;
+
+		/* No pin gets past what replay has reached */
+		if (recovery_checkpoint_pin(replayPtr) >= Min(redoPtr, replayPtr))
+			break;
+
+		for (i = 0; i < applied_ring->nworkers; i++)
+		{
+			if (!pg_atomic_unlocked_test_flag(&worker_ptrs[i].hasTempFile))
+				exited = true;
+		}
+		if (exited)
+			break;
+
+		if (!logged)
+		{
+			elog(LOG, "orioledb checkpoint waits for recovery workers to apply WAL before %X/%X",
+				 LSN_FORMAT_ARGS(redoPtr));
+			logged = true;
+		}
+
+		pg_atomic_write_u32(&applied_ring->flushRequested, 1);
+		WakeupRecovery();
+		CHECK_FOR_INTERRUPTS();
+		pg_usleep(10000L);
+	}
+}
+
+/*
+ * Send the workers what the leader has buffered if a checkpoint waits for
+ * it.  Not while a buffer is being filled or sent.
+ */
+static void
+flush_requested_worker_queues(void)
+{
+	int			i;
+
+	if (workers_pool == NULL || *recovery_single_process || queue_buf_busy > 0 ||
+		pg_atomic_read_u32(&applied_ring->flushRequested) == 0)
+		return;
+
+	pg_atomic_write_u32(&applied_ring->flushRequested, 0);
+	for (i = 0; i < applied_ring->nworkers; i++)
+	{
+		if (workers_pool[i].queue_buf_len > 0)
+			worker_queue_flush(i);
+	}
 }
 
 static WalParseResult
@@ -3963,6 +4220,7 @@ o_handle_startup_proc_interrupts_hook(void)
 		update_proc_retain_undo_location(-1);
 
 	update_recovery_undo_loc_flush(*recovery_single_process, -1);
+	flush_requested_worker_queues();
 
 	/* One-shot: this hook fires repeatedly, avoid re-writing each time. */
 	if (!version_file_written && reachedConsistency)
@@ -5733,6 +5991,10 @@ o_xact_redo_hook(TransactionId xid, XLogRecPtr lsn, bool commit)
 		 * are settled by this record.
 		 */
 	}
+
+	/* A rollback makes the workers apply undo */
+	if (!single && workers_pool != NULL)
+		track_applied_record(GetXLogReplayRecPtr(NULL));
 }
 
 /*
@@ -6237,6 +6499,7 @@ worker_queue_flush(int worker_id)
 	RecoveryWorkerState *state = &workers_pool[worker_id];
 	shm_mq_result result;
 
+	queue_buf_busy++;
 	for (;;)
 	{
 		int			rc;
@@ -6271,6 +6534,7 @@ worker_queue_flush(int worker_id)
 		}
 	}
 
+	queue_buf_busy--;
 	state->queue_buf_len = 0;
 	if (result == SHM_MQ_DETACHED)
 	{
@@ -6278,6 +6542,7 @@ worker_queue_flush(int worker_id)
 		return;
 	}
 	Assert(result == SHM_MQ_SUCCESS);
+	state->sentChunks++;
 }
 
 /*

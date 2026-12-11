@@ -135,6 +135,8 @@ typedef struct
 {
 	pg_atomic_uint64 commitPtr;
 	pg_atomic_uint64 retainPtr;
+	/* Number of queue messages the worker has applied in full */
+	pg_atomic_uint64 appliedChunks;
 	uint32		flushedUndoLocCompletedCheckpointNumber;
 	pg_atomic_flag hasTempFile;
 } RecoveryWorkerPtrs;
