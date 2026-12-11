@@ -69,7 +69,7 @@ class RecoveryWorkerTest(BaseTest):
 		node.append_conf(
 		    'postgresql.conf', "max_worker_processes = 8\n"
 		    "orioledb.recovery_pool_size = 12\n"
-		    "orioledb.restart_after_crash = off\n")
+		    "restart_after_crash = off\n")
 
 		node.start()
 		self.assertEqual(
@@ -96,7 +96,7 @@ class RecoveryWorkerTest(BaseTest):
 		    'postgresql.conf', "max_worker_processes = 8\n"
 		    "orioledb.recovery_pool_size = 3\n"
 		    "orioledb.recovery_idx_pool_size = 12\n"
-		    "orioledb.restart_after_crash = off\n")
+		    "restart_after_crash = off\n")
 
 		node.start()
 		self.assertEqual(
