@@ -893,7 +893,7 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	UndoLocation start,
 				end;
 	Size		chunkSize;
-	bool		result = true;
+	uint32		gen;
 
 	SpinLockAcquire(&node->state.s.lock);
 	if (pg_atomic_read_u32(&node->state.s.current) != oldIndex)
@@ -930,31 +930,30 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	if (start % circularBufferSize + chunkSize > circularBufferSize)
 		end = start + (circularBufferSize - start % circularBufferSize);
 
-	if (end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize)
-	{
-		uint32		gen = pg_atomic_read_u32(&chunk->gen);
+	/*
+	 * The advanceReservedLocation check above passed, lastUsedLocation <=
+	 * advanceReservedLocation, and writtenLocation only advances, so end <=
+	 * start + chunkSize <= writtenLocation + circularBufferSize always holds.
+	 */
+	Assert(end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize);
 
-		/* A writer still holding the old chunk retries, see undo_chunk_take() */
-		pg_atomic_write_u32(&chunk->gen, gen + 1);
-		pg_write_barrier();
-		pg_atomic_write_u64(&chunk->cursor, start);
-		pg_atomic_write_u64(&chunk->end, end);
-		pg_write_barrier();
-		pg_atomic_write_u32(&chunk->gen, gen + 2);
-		pg_write_barrier();
-		pg_atomic_write_u32(&node->state.s.current, newIndex);
-		pg_memory_barrier();
-	}
-	else
-	{
-		/* The ring has no room for the chunk yet; it stays unused. */
-		result = false;
-	}
+	gen = pg_atomic_read_u32(&chunk->gen);
+
+	/* A writer still holding the old chunk retries, see undo_chunk_take() */
+	pg_atomic_write_u32(&chunk->gen, gen + 1);
+	pg_write_barrier();
+	pg_atomic_write_u64(&chunk->cursor, start);
+	pg_atomic_write_u64(&chunk->end, end);
+	pg_write_barrier();
+	pg_atomic_write_u32(&chunk->gen, gen + 2);
+	pg_write_barrier();
+	pg_atomic_write_u32(&node->state.s.current, newIndex);
+	pg_memory_barrier();
 
 	pg_atomic_write_u64(&curProcData->undoRetainLocations[(int) undoType].reservedUndoLocation,
 						InvalidUndoLocation);
 	SpinLockRelease(&node->state.s.lock);
-	return result;
+	return true;
 }
 
 /*
