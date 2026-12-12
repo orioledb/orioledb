@@ -26,7 +26,7 @@ concurrency:
 env:
   PG_MAJOR: "17"
   SNOUTY_CONTAINER_ENGINE: docker
-  SNOUTY_SETTINGS_TRUST: all
+  SNOUTY_SETTINGS_PATH: ${{ github.workspace }}/test/antithesis/.snouty.toml
   SNOUTY_VERSION: "0.11.0"
 
 jobs:
