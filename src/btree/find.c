@@ -1245,6 +1245,13 @@ follow_rightlink(OBTreeFindPageInternalContext *intCxt)
 
 		intCxt->blkno = RIGHTLINK_GET_BLKNO(rightlink);
 
+		/*
+		 * lock_page_with_tuple() reads the page against this count.  Leaving
+		 * the left page's count here could match an unrelated page reusing
+		 * this block.
+		 */
+		intCxt->pageChangeCount = RIGHTLINK_GET_CHANGECOUNT(rightlink);
+
 		if (intCxt->haveLock)
 		{
 			if (BTREE_PAGE_FIND_IS(context, TRY_LOCK))
