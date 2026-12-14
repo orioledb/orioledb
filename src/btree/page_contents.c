@@ -457,6 +457,7 @@ init_meta_page(OInMemoryBlkno blkno, uint32 leafPagesNum)
 
 	memset(p + O_PAGE_HEADER_SIZE, 0, ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE);
 	pg_atomic_init_u32(&metaPage->leafPagesNum, leafPagesNum);
+	pg_atomic_init_u32(&metaPage->leafPagesMergedBehindChkp, 0);
 	pg_atomic_init_u64(&metaPage->numFreeBlocks, 0);
 	pg_atomic_init_u64(&metaPage->datafileLength[0], 0);
 	pg_atomic_init_u64(&metaPage->datafileLength[1], 0);
