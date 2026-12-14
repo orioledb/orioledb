@@ -210,6 +210,12 @@ typedef struct
 static uint32 checkpoint_undo_stack_next_id = 0;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
+#define MAIN_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_main.undotmp")
+
+/* worker_id < 0 stands for the startup process */
+#define UNDO_TEMP_FILE_NAME(worker_id) \
+	((worker_id) < 0 ? pstrdup(MAIN_UNDO_TEMP_FILE) : \
+	 psprintf(WORKER_UNDO_TEMP_FILE, (worker_id)))
 
 typedef struct WorkerUndoTempHeader
 {
@@ -988,6 +994,7 @@ recovery_shmem_init(Pointer ptr, bool found)
 		recovery_undo_loc_flush->completedCheckpointNumber = UINT32_MAX;
 		recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber = 0;
 		SpinLockInit(&recovery_undo_loc_flush->exitLock);
+		pg_atomic_init_flag(&recovery_undo_loc_flush->mainHasTempFile);
 
 		pg_atomic_init_u32(worker_finish_count, 0);
 		pg_atomic_init_u32(idx_worker_finish_count, 0);
@@ -3595,8 +3602,7 @@ save_state_to_file(int worker_id)
 	RecoveryXidState *state;
 	off_t		offset = sizeof(header);
 
-	/* Create worker-specific temp file */
-	filename = psprintf(WORKER_UNDO_TEMP_FILE, worker_id);
+	filename = UNDO_TEMP_FILE_NAME(worker_id);
 	tempFile = PathNameOpenFile(filename, O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
 	if (tempFile < 0)
 		ereport(FATAL,
@@ -3646,7 +3652,7 @@ save_state_to_file(int worker_id)
 		entry.numCheckpointStacks = 0;
 
 		/* read_xids() gives checkpoint stacks to the startup process only */
-		Assert(dlist_is_empty(&state->checkpoint_undo_stacks));
+		Assert(worker_id < 0 || dlist_is_empty(&state->checkpoint_undo_stacks));
 		dlist_foreach(iter, &state->checkpoint_undo_stacks)
 			entry.numCheckpointStacks++;
 
@@ -3698,7 +3704,7 @@ save_state_to_file(int worker_id)
 void
 recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown)
 {
-	char	   *filename = psprintf(WORKER_UNDO_TEMP_FILE, worker_id);
+	char	   *filename = UNDO_TEMP_FILE_NAME(worker_id);
 	File		tempFile = PathNameOpenFile(filename, O_RDONLY | PG_BINARY);
 	WorkerUndoTempHeader header;
 	off_t		offset;
@@ -3798,13 +3804,24 @@ recovery_on_proc_exit(int code, Datum arg)
 	int			worker_id = (int) arg;
 
 	/*
-	 * The startup process (worker_id < 0) is not a recovery worker and
-	 * doesn't use worker_ptrs[].  save_state_to_file() and hasTempFile are
-	 * only meaningful for actual recovery workers whose state needs to be
-	 * picked up by the checkpointer.
+	 * The checkpointer performs the shutdown restartpoint after the startup
+	 * process has exited, so the startup process can't answer that
+	 * restartpoint's request for its in-progress transactions.  Hand them to
+	 * the checkpointer in a file, as the workers do.  In single-process
+	 * recovery these are all the transactions; otherwise these are the
+	 * checkpoint undo stacks read_xids() gave to the startup process.
 	 */
 	if (worker_id < 0)
+	{
+		if (recovery_xid_state_hash && RecoveryInProgress())
+		{
+			save_state_to_file(worker_id);
+			/* wait_recovery_undo_loc_flushed() relies on this order */
+			pg_write_barrier();
+			pg_atomic_test_set_flag(&recovery_undo_loc_flush->mainHasTempFile);
+		}
 		return;
+	}
 
 	elog(LOG, "recovery on exit: %d", worker_id);
 
