@@ -2115,7 +2115,15 @@ btree_iterator_check_load_next_page(BTreeIterator *it, BtreeIterationEnd *end)
 			it->combinedPage = false;
 		}
 
-		if (can_fetch_from_undo(it))
+		/*
+		 * The historical page found for the new data page may hold nothing at
+		 * or past the key we stepped with (an empty page, say), while the
+		 * next ones still have tuples of this data page.  Move on to them
+		 * before merging in our own tuples, or those come out first.  This
+		 * switch is needed even when the new data page has tuples and the
+		 * loop ends anyway; the result only matters for an empty one.
+		 */
+		if (o_btree_iterator_can_fetch_from_undo(desc, it, end))
 			break;
 	}
 

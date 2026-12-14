@@ -840,6 +840,83 @@ class MergeTest(BaseTest):
 		    node.execute("SELECT orioledb_tbl_check('o_split_upd'::regclass)")
 		    [0][0])
 
+	def test_merge_empty_leaves_combined_scan(self):
+		"""
+		A combined scan stepping onto a leaf merged from empty leaves must not
+		return its own row before older rows from the same leaf (#1581).
+
+		A rolled-back insert leaves a run of empty leaves; a parked checkpoint
+		keeps them from being merged right away.  After the reader takes its
+		snapshot and inserts its own row past them, they merge with the leaf
+		holding that row.  Stepping onto the merged leaf, the scan finds the
+		reader's snapshot of the empty leaf first and must go on to the next
+		historical page before merging in its own tuples.
+		"""
+		node = self.node
+		node.safe_psql(
+		    'postgres', "CREATE TABLE o_merge_empty ("
+		    "    id int PRIMARY KEY, payload text"
+		    ") USING orioledb;"
+		    "INSERT INTO o_merge_empty SELECT i * 10, repeat('b', 200)"
+		    " FROM generate_series(1, 300) i;"
+		    "INSERT INTO o_merge_empty SELECT i * 10, repeat('b', 200)"
+		    " FROM generate_series(701, 1000) i;")
+		# The checkpoint only walks into a tree with dirty pages.
+		node.execute("UPDATE o_merge_empty SET payload = 'c' WHERE id = 10;")
+
+		# A checkpoint parked on the tree defers merges under the root.
+		ctl = node.connect(autocommit=True)
+		ctl.execute("SELECT pg_stopevent_set('checkpoint_step', "
+		            "'$.action == \"walkDownwards\" && "
+		            "$.treeName == \"o_merge_empty_pkey\"');")
+		chk_con = node.connect(autocommit=True)
+		chk = ThreadQueryExecutor(chk_con, "CHECKPOINT;")
+		chk.start()
+		wait_checkpointer_stopevent(node)
+
+		con = node.connect()
+		con.begin()
+		con.execute("INSERT INTO o_merge_empty SELECT i, repeat('a', 200)"
+		            " FROM generate_series(3001, 6999) i;")
+		con.rollback()
+		con.close()
+
+		reader = node.connect()
+		reader.begin()
+		reader.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ;")
+		view = [
+		    r[0] for r in reader.execute(
+		        "SELECT id FROM o_merge_empty WHERE id >= 2500 ORDER BY id;")
+		]
+		reader.execute("INSERT INTO o_merge_empty VALUES (7015, 'own');")
+
+		# A registered sequential scan makes the merges keep page images.
+		hold = node.connect()
+		hold.begin()
+		hold.execute("SET enable_indexscan = off;"
+		             "SET enable_bitmapscan = off;")
+		hold.execute("DECLARE ch NO SCROLL CURSOR FOR "
+		             "SELECT id FROM o_merge_empty;")
+		hold.execute("FETCH 1 FROM ch;")
+		ctl.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+		chk.join()
+		node.execute("CHECKPOINT;")
+		hold.execute("CLOSE ch;")
+		hold.rollback()
+		hold.close()
+
+		reader.execute("SET enable_seqscan = off;"
+		               "SET enable_bitmapscan = off;")
+		got = [
+		    r[0] for r in reader.execute(
+		        "SELECT id FROM o_merge_empty WHERE id >= 2500 ORDER BY id;")
+		]
+		self.assertEqual(got, sorted(view + [7015]))
+		reader.rollback()
+		reader.close()
+		chk_con.close()
+		ctl.close()
+
 	def test_non_concurrent_merge(self):
 		node = self.node
 		node.execute("INSERT INTO o_merge"
