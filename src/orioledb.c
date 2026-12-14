@@ -2364,6 +2364,10 @@ orioledb_get_relation_info_hook(PlannerInfo *root,
 					Relation	index;
 					OBTOptions *options;
 
+					/* Not in the catalog, so there is nothing to open */
+					if (info->hypothetical)
+						continue;
+
 					index = index_open(info->indexoid, AccessShareLock);
 
 					options = (OBTOptions *) index->rd_options;
