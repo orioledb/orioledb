@@ -271,7 +271,24 @@ btree_try_merge_pages(BTreeDescr *desc,
 
 	if (O_PAGE_IS(left, LEAF))
 	{
+		BTreeMetaPage *meta_page = BTREE_GET_META(desc);
 		uint32		prevLeafPagesNum PG_USED_FOR_ASSERTS_ONLY;
+
+		/*
+		 * The running checkpoint already wrote the right page (copy_blkno),
+		 * so its image keeps both leaves.  Count that for its map file
+		 * header, unless the header is already taken.  The lock keeps the
+		 * decrement and the count together against that header read.
+		 */
+		if (copy_blkno)
+		{
+			LWLockAcquire(&meta_page->copyBlknoLock, LW_SHARED);
+			if (checkpoint_state->treeType == desc->type &&
+				checkpoint_state->datoid == desc->oids.datoid &&
+				checkpoint_state->relnode == desc->oids.relnode &&
+				checkpoint_state->curKeyType != CurKeyFinished)
+				pg_atomic_fetch_add_u32(&meta_page->leafPagesMergedBehindChkp, 1);
+		}
 
 		/*
 		 * This is the only place leafPagesNum is decremented, and it is
@@ -283,8 +300,11 @@ btree_try_merge_pages(BTreeDescr *desc,
 		 * merge that caused it.  Catch the imbalance here instead.
 		 */
 		prevLeafPagesNum =
-			pg_atomic_fetch_sub_u32(&BTREE_GET_META(desc)->leafPagesNum, 1);
+			pg_atomic_fetch_sub_u32(&meta_page->leafPagesNum, 1);
 		Assert(prevLeafPagesNum > 0);
+
+		if (copy_blkno)
+			LWLockRelease(&meta_page->copyBlknoLock);
 	}
 
 	END_CRIT_SECTION();

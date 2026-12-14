@@ -883,3 +883,55 @@ class CheckpointConcurrentTest(BaseTest):
 		    INVALID_UNDO_LOCATION)
 		self.assertEqual(retain.get(UNDO_LOG_SYSTEM), INVALID_UNDO_LOCATION)
 		node.stop()
+
+	def test_leaf_merges_behind_checkpoint_walk(self):
+		"""Leaf merges behind the checkpoint walk must count in its header.
+
+		The checkpoint image keeps the leaves it wrote before they were
+		merged, so a header taking only the live leafPagesNum undercounts
+		the image.  Recovery then merges those leaves again and wraps the
+		counter: an assertion failure, or a table reported as terabytes.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY,
+				val text
+			) USING orioledb;""")
+
+		con1 = node.connect()
+		con2 = node.connect()
+		con3 = node.connect()
+		con1.begin()
+		con1.execute("INSERT INTO o_test SELECT id, repeat('x', 200)"
+		             " FROM generate_series(1, 20000) id;")
+
+		con3.execute("SELECT pg_stopevent_set('checkpoint_step',"
+		             " '$.action == \"walkDownwards\" &&"
+		             " $.treeName == \"o_test_pkey\" &&"
+		             " $.lokey.id > 19000');")
+		t1 = ThreadQueryExecutor(con2, "CHECKPOINT;")
+		t1.start()
+		wait_checkpointer_stopevent(node)
+
+		# Merges the leaves the checkpoint has already written.
+		con1.rollback()
+
+		con3.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+		t1.join()
+		con1.close()
+		con2.close()
+		con3.close()
+
+		node.stop(['-m', 'immediate'])
+		node.start()
+		node.safe_psql("CHECKPOINT;")
+		self.assertEqual(node.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+		self.assertLess(
+		    node.execute("SELECT pg_relation_size('o_test');")[0][0],
+		    1024 * 1024 * 1024)
+		node.stop()
