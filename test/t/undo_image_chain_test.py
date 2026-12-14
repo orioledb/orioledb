@@ -228,6 +228,26 @@ class UndoImageChainTest(BaseTest):
 		self.assertEqual(forward, ids)
 		self.assertEqual(backward, list(reversed(ids)))
 
+		# The same with an end bound inside the range: the iterator then checks
+		# whether the image it holds already covers the rest of the range.
+		lo = ids[len(ids) // 3]
+		hi = ids[2 * len(ids) // 3]
+		inner = [i for i in ids if lo <= i <= hi]
+		forward = [
+		    r[0] for r in con.execute(
+		        "SELECT id FROM %s WHERE id BETWEEN %d AND %d ORDER BY id;" %
+		        (table, lo, hi))
+		]
+		backward = [
+		    r[0] for r in con.execute(
+		        "SELECT id FROM %s WHERE id BETWEEN %d AND %d "
+		        "ORDER BY id DESC;" % (table, lo, hi))
+		]
+		self.assertEqual((label, 'bounded forward', forward),
+		                 (label, 'bounded forward', inner))
+		self.assertEqual((label, 'bounded backward', backward),
+		                 (label, 'bounded backward', list(reversed(inner))))
+
 		# Point lookups: the shape a key/value workload reads with.
 		stride = max(1, len(view) // SAMPLE_COUNT)
 		for key, payload in view[::stride][:SAMPLE_COUNT]:
