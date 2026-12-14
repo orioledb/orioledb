@@ -156,6 +156,107 @@ class UndoNumaChunksTest(BaseTest):
 		    node.execute("SELECT sum(v) FROM o_hot;")[0][0], expected + 10)
 		node.stop()
 
+	def test_retain_during_chunk_switch(self):
+		# During undo_chunk_switch(), lastUsedLocation is bumped before the
+		# new chunk is visible.  If update_min_undo_locations() scans in
+		# that window, minRetainLocation jumps to lastUsedLocation because
+		# nothing bounds it.  The fix caps it by minReservedLocation.
+		#
+		# The stopevent undo_chunk_switch_after_bump parks a backend inside
+		# the switch, after the bump but before the chunk setup.  A second
+		# connection then triggers update_min_undo_locations() via
+		# orioledb_get_undo_meta() and checks the invariant:
+		# minProcRetainLocation must not exceed minProcReservedLocation.
+		#
+		# The worker uses single-UPDATE autocommit transactions so that the
+		# chunk switch always happens on the first row-level allocation,
+		# when transactionUndoRetainLocation is genuinely Invalid and there
+		# is no old undo that clearing it would leave unprotected.
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "orioledb.debug_undo_numa_nodes = 1\n"
+		    "orioledb.undo_chunk_size = 8kB\n"
+		    "orioledb.enable_stopevents = true\n"
+		    "statement_timeout = '60s'\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		               "CREATE TABLE o_retain (id int PRIMARY KEY, v int,"
+		               " pad text) USING orioledb;\n"
+		               "INSERT INTO o_retain SELECT g, 0, repeat('x', 500)"
+		               " FROM generate_series(1, 50) g;")
+
+		# Advance undo past the first chunk.  With 8kB chunks and
+		# ~550-byte records, ~15 updates fill one chunk.
+		for i in range(1, 21):
+			node.safe_psql(f"UPDATE o_retain SET v = v + 1 WHERE id = {i};")
+
+		ctl = node.connect(autocommit=True)
+		errors = []
+
+		def trigger_switch():
+			try:
+				con = node.connect()
+				for i in range(1, 200):
+					con.begin()
+					con.execute(f"UPDATE o_retain SET v = v + 1,"
+					            f" pad = repeat('z', 500)"
+					            f" WHERE id = {(i % 50) + 1};")
+					con.commit()
+				con.close()
+			except Exception as e:
+				errors.append(e)
+
+		# Park the first backend that enters undo_chunk_switch after
+		# bumping lastUsedLocation.  Row-level undo only.
+		ctl.execute("SELECT pg_stopevent_set("
+		            "'undo_chunk_switch_after_bump',"
+		            " '$.undoType == 0');")
+
+		t = threading.Thread(target=trigger_switch)
+		t.start()
+
+		# Wait for a backend to park at the stopevent.
+		deadline = time.time() + 60
+		while time.time() < deadline:
+			pids = [
+			    p for row in ctl.execute(
+			        "SELECT waiter_pids FROM pg_stopevents();") if row[0]
+			    for p in row[0]
+			]
+			if pids:
+				break
+			time.sleep(0.05)
+		self.assertTrue(len(pids) > 0, "no backend parked at stopevent")
+
+		# While the parked backend holds the race window open,
+		# trigger update_min_undo_locations() via orioledb_get_undo_meta().
+		# Two calls: the first advances minProcTransactionRetainLocation
+		# to lastUsedLocation (no active transactionRetainUndoLocation),
+		# the second call's snapshot picks up that high value, exposing
+		# the gap between minRetainLocation and minReservedLocation.
+		ctl.execute("SELECT 1 FROM orioledb_get_undo_meta()"
+		            " WHERE undo_type = 'row';")
+		row = ctl.execute("SELECT minprocretainlocation,"
+		                  " minprocreservedlocation"
+		                  " FROM orioledb_get_undo_meta()"
+		                  " WHERE undo_type = 'row';")[0]
+		retain = row[0]
+		reserved = row[1]
+
+		# Release the parked backend.
+		ctl.execute("SELECT pg_stopevent_reset("
+		            "'undo_chunk_switch_after_bump');")
+		t.join(timeout=60)
+		self.assertEqual(errors, [])
+
+		# The invariant: retain must not jump past the reservation.
+		self.assertLessEqual(
+		    retain, reserved, f"minProcRetainLocation ({retain}) jumped past "
+		    f"minProcReservedLocation ({reserved})")
+
+		ctl.close()
+		node.stop()
+
 	def test_rollback_across_chunks(self):
 		node = self.node
 		node.start()

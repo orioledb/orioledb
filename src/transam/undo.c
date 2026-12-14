@@ -197,6 +197,7 @@ static bool undoRetainFromChunk = false;
 static UndoNodeCreditPadded *undoRefillingCredit = NULL;
 
 static void set_my_reserved_location(UndoLogType undoType, bool forRecord);
+static Jsonb *undo_write_stopevent_params(UndoLogType undoType);
 static Pointer get_undo_record_shared(UndoLogType undoType,
 									  UndoLocation *undoLocation, Size size);
 static bool reserve_undo_size_shared(UndoLogType undoType, Size size,
@@ -988,6 +989,38 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	 */
 	Assert(end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize);
 
+	if (STOPEVENTS_ENABLED())
+	{
+		/*
+		 * Simulate the window where a transaction's first chunk allocation
+		 * enters undo_chunk_switch before any retain or write location is
+		 * published.  The test must use single-UPDATE autocommit transactions
+		 * so that transactionUndoRetainLocation is genuinely Invalid here and
+		 * there is no old undo to corrupt.
+		 */
+		UndoRetainSharedLocations *locs = &curProcData->undoRetainLocations[(int) undoType];
+		UndoLocation savedTxRetain = pg_atomic_read_u64(&locs->transactionUndoRetainLocation);
+		UndoLocation savedSnapRetain = pg_atomic_read_u64(&locs->snapshotRetainUndoLocation);
+		UndoLocation savedChunkWrite = pg_atomic_read_u64(&locs->chunkWriteLocation);
+
+		pg_atomic_write_u64(&locs->transactionUndoRetainLocation,
+							InvalidUndoLocation);
+		pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
+							InvalidUndoLocation);
+		pg_atomic_write_u64(&locs->chunkWriteLocation,
+							InvalidUndoLocation);
+
+		STOPEVENT(STOPEVENT_UNDO_CHUNK_SWITCH_AFTER_BUMP,
+				  undo_write_stopevent_params(undoType));
+
+		pg_atomic_write_u64(&locs->transactionUndoRetainLocation,
+							savedTxRetain);
+		pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
+							savedSnapRetain);
+		pg_atomic_write_u64(&locs->chunkWriteLocation,
+							savedChunkWrite);
+	}
+
 	gen = pg_atomic_read_u32(&chunk->gen);
 
 	/* A writer still holding the old chunk retries, see undo_chunk_take() */
@@ -1470,6 +1503,16 @@ update_min_undo_locations(UndoLogType undoType,
 		if (UndoLocationIsValid(replicationCatalogUndoRetainLocation))
 			minRetainLocation = Min(minRetainLocation, replicationCatalogUndoRetainLocation);
 	}
+
+	/*
+	 * A reservation covers any new allocation not yet visible through the
+	 * node's chunks, e.g. during undo_chunk_switch() between the
+	 * lastUsedLocation bump and the chunk setup becoming visible.  Cap the
+	 * retain boundaries by the minimum reservation so that neither jumps past
+	 * the new chunk's base.
+	 */
+	minRetainLocation = Min(minRetainLocation, minReservedLocation);
+	minTransactionRetainLocation = Min(minTransactionRetainLocation, minReservedLocation);
 
 	/*
 	 * Make sure none of calculated variables goes backwards.
