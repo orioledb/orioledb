@@ -3,8 +3,10 @@
 
 import glob
 import os
+import signal
 import struct
 import threading
+import time
 
 from .base_test import BaseTest
 from .base_test import wait_checkpointer_stopevent
@@ -297,3 +299,88 @@ class RestartpointXidsTest(BaseTest):
 				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
 				    "rows of the rolled-back transaction reappeared on the"
 				    " standby after its crash restart")
+
+	def _clean_stop_with_transaction_from_xid_file(self, crash_restart):
+		"""Stop a standby cleanly while it knows an open transaction only
+		from the restartpoint xid file, then roll that transaction back.
+
+		After the restart the transaction's undo stacks are in the startup
+		process: read_xids() gives them to it, and with crash_restart the
+		recovery runs in the startup process alone.  The startup process
+		exits before the shutdown restartpoint, so it must leave its state
+		for that restartpoint, or the restartpoint either waits for it
+		forever (single-process recovery) or writes an xid file without the
+		transaction.
+		"""
+		with self.node as master:
+			master.start()
+			with self.getReplica() as replica:
+				if crash_restart:
+					replica.append_conf('postgresql.conf',
+					                    "restart_after_crash = on\n")
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id integer NOT NULL,
+						val text
+					) USING orioledb;
+					CREATE TABLE o_other (id int PRIMARY KEY) USING orioledb;""")
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				master.safe_psql("SELECT pg_switch_wal();")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.safe_psql("CHECKPOINT;")
+
+				if crash_restart:
+					pid = replica.execute("SELECT pg_backend_pid();")[0][0]
+					os.kill(pid, signal.SIGKILL)
+					for _ in range(300):
+						try:
+							replica.execute("SELECT 1;")
+							break
+						except Exception:
+							time.sleep(0.1)
+					with open(replica.pg_log_file) as f:
+						self.assertIn("Unable to make multiprocess recovery",
+						              f.read())
+				else:
+					replica.stop(['-m', 'immediate'])
+					replica.start()
+				self.catchup_orioledb(replica)
+
+				# A new checkpoint record, so that the shutdown restartpoint
+				# isn't skipped.
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.stop()
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con1.rollback()
+				con1.close()
+				self.catchup_orioledb(replica)
+
+				# Move the standby's xmin past the aborted transaction: rows
+				# whose undo was never applied then read as committed.
+				for i in range(2):
+					master.safe_psql(f"INSERT INTO o_other VALUES ({i});")
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
+				    "rolled-back rows are visible on the standby")
+
+	def test_clean_stop_keeps_startup_checkpoint_stacks(self):
+		self._clean_stop_with_transaction_from_xid_file(crash_restart=False)
+
+	def test_clean_stop_after_crash_restart(self):
+		self._clean_stop_with_transaction_from_xid_file(crash_restart=True)
