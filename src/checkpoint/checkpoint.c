@@ -1245,8 +1245,8 @@ finish_write_xids(uint32 chkpnum, bool shutdown)
 }
 
 /*
- * Wait till the recovery undo position is flushed for `chkpnum`.  But don't
- * wait for exited workers.
+ * Wait till the recovery undo position is flushed for `chkpnum`.  Instead of
+ * waiting for exited processes, load the state they left in files.
  *
  * Split out of finish_write_xids() and called by o_perform_checkpoint() AFTER
  * oXidQueueLock is released, and it must stay that way.  On a standby this
@@ -1266,14 +1266,47 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 	int			i;
 	int			total_recovery_workers = recovery_pool_size_guc + recovery_idx_pool_size_guc;
 	bool	   *temp_file_loaded;
+	bool		main_temp_file_loaded = false;
 
 	temp_file_loaded = (bool *) palloc0(sizeof(bool) * total_recovery_workers);
 	while (recovery_undo_loc_flush->completedCheckpointNumber <
 		   recovery_undo_loc_flush->immediateRequestCheckpointNumber)
 	{
-		bool		all_workers_done = true;
+		bool		all_done = true;
 
-		for (i = 0; i < total_recovery_workers; i++)
+		/*
+		 * The startup process answers by itself while it runs, and leaves a
+		 * file when it exits.  Check the flag before the number: the startup
+		 * process sets the flag after its last answer, so a set flag with an
+		 * old number means it exited without answering this request.
+		 *
+		 * Only single-process recovery waits for a running startup process.
+		 * Otherwise the startup process may itself wait for this restartpoint
+		 * (o_checkpoint_before_database_copy()), so the workers' answers are
+		 * enough.
+		 */
+		if (!main_temp_file_loaded)
+		{
+			bool		exited;
+
+			exited = !pg_atomic_unlocked_test_flag(&recovery_undo_loc_flush->mainHasTempFile);
+			pg_read_barrier();
+			if (recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber <
+				recovery_undo_loc_flush->immediateRequestCheckpointNumber)
+			{
+				if (exited)
+				{
+					recovery_load_state_from_file(-1, chkpnum, shutdown);
+					main_temp_file_loaded = true;
+				}
+				else if (*recovery_single_process)
+					all_done = false;
+			}
+		}
+
+		/* Single-process recovery has no workers */
+		for (i = 0; all_done && !*recovery_single_process &&
+			 i < total_recovery_workers; i++)
 		{
 			/* Check for exited recovery workers with temp files */
 			if (!pg_atomic_unlocked_test_flag(&worker_ptrs[i].hasTempFile))
@@ -1289,12 +1322,12 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 			if (worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber <
 				recovery_undo_loc_flush->immediateRequestCheckpointNumber)
 			{
-				all_workers_done = false;
+				all_done = false;
 				break;
 			}
 		}
 
-		if (all_workers_done)
+		if (all_done)
 			break;
 
 		/*
