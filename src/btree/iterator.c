@@ -170,6 +170,7 @@ static OTuple fetch_tuple_from_page(BTreeDescr *desc, Page p,
 static bool page_contains_key(BTreeIterator *it, void *key,
 							  BTreeKeyType kind, Page p, OTuple lokey);
 static OTuple get_lokey_if_exists(BTreeIterator *it);
+static OTuple undo_image_lokey(BTreeIterator *it);
 static void get_next_combined_location(BTreeIterator *it);
 static void load_page_from_undo(BTreeIterator *it, void *key, BTreeKeyType kind);
 static bool btree_iterator_check_load_next_page(BTreeIterator *it,
@@ -590,7 +591,7 @@ o_btree_find_tuples_continue(BTreeIterator *it,
 		if (it->combinedPage)
 		{
 			if (page_contains_key(it, key, kind,
-								  it->undoIt.image, it->undoIt.lokey.tuple))
+								  it->undoIt.image, undo_image_lokey(it)))
 			{
 				btree_page_search(it->context.desc,
 								  it->undoIt.image,
@@ -1226,6 +1227,10 @@ page_contains_key(BTreeIterator *it, void *key, BTreeKeyType kind,
 		if (O_PAGE_IS(p, LEFTMOST))
 			return true;
 
+		/* Unknown low boundary: let the caller re-find instead */
+		if (O_TUPLE_IS_NULL(lokey))
+			return false;
+
 		cmp = o_btree_cmp(it->context.desc,
 						  key, kind,
 						  &lokey, BTreeKeyNonLeafKey);
@@ -1247,6 +1252,27 @@ get_lokey_if_exists(BTreeIterator *it)
 	else
 		O_TUPLE_SET_NULL(result);
 
+
+	return result;
+}
+
+/*
+ * Low bound of the current undo image, or NULL tuple if it's unknown.
+ * get_page_from_undo() reports one only for the right side of a merge or a
+ * differential split, which is also what clears undoIt.leftmost.  A full
+ * split or compaction image carries none.  The bound may come from a newer
+ * record than the one that produced the image, so it can be above the
+ * image's own low key.
+ */
+static OTuple
+undo_image_lokey(BTreeIterator *it)
+{
+	OTuple		result;
+
+	if (it->undoIt.leftmost)
+		O_TUPLE_SET_NULL(result);
+	else
+		result = it->undoIt.lokey.tuple;
 
 	return result;
 }
@@ -1350,7 +1376,7 @@ o_btree_iterator_advance(BTreeIterator *it, void *key, BTreeKeyType kind)
 		if (it->combinedPage)
 		{
 			if (page_contains_key(it, key, kind,
-								  it->undoIt.image, it->undoIt.lokey.tuple))
+								  it->undoIt.image, undo_image_lokey(it)))
 			{
 				btree_page_search(it->context.desc,
 								  it->undoIt.image,
@@ -1983,6 +2009,10 @@ page_contains_end(BTreeIterator *it, Page p,
 		if (O_PAGE_IS(p, LEFTMOST))
 			return true;
 
+		/* Unknown low boundary: we can't tell, so don't stop here */
+		if (O_TUPLE_IS_NULL(lokey))
+			return false;
+
 		cmp = o_btree_cmp(it->context.desc,
 						  end->key, end->keyKind,
 						  &lokey, BTreeKeyNonLeafKey);
@@ -2145,7 +2175,7 @@ o_btree_iterator_can_fetch_from_undo(BTreeDescr *desc, BTreeIterator *it,
 	 * range.
 	 */
 	if (end && page_contains_end(it, it->undoIt.image,
-								 it->undoIt.lokey.tuple, end))
+								 undo_image_lokey(it), end))
 		return can_fetch_from_undo(it);
 
 	Assert(it->combinedResult && header->csn >= it->oSnapshot.csn);
