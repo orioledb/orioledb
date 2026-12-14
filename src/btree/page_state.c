@@ -686,8 +686,8 @@ page_wait_for_read_enable(OInMemoryBlkno blkno)
 	return;
 }
 
-static uint32
-page_wait_for_changecount(OInMemoryBlkno blkno, uint32 state)
+static uint64
+page_wait_for_changecount(OInMemoryBlkno blkno, uint64 state)
 {
 	Page		p = O_GET_IN_MEMORY_PAGE(blkno);
 	OrioleDBPageHeader *header = (OrioleDBPageHeader *) p;
