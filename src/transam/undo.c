@@ -884,30 +884,6 @@ logical_retain_now(void)
 	UndoLocation result;
 	int			i;
 
-<<<<<<< HEAD
-	if (wal_level < WAL_LEVEL_LOGICAL || oProcData == NULL)
-		return 0;
-
-#if PG_VERSION_NUM >= 170000
-	if (slot != NULL && slot->data.synced)
-	{
-		/*
-		 * A slot synchronised from a primary has decoded nothing here, and
-		 * its restart_lsn points into WAL this server replayed rather than
-		 * wrote.  Whatever it will ask for after a failover is somewhere
-		 * behind that, so hold everything we still have and let it move on
-		 * once it starts decoding for real.
-		 *
-		 * Defensive as things stand: a standby's floor does not move while it
-		 * is replaying, so the answer below would be just as low.  It is the
-		 * assumption that would be silently wrong if that ever changed.
-		 */
-		return Max(pg_atomic_read_u64(&meta->minProcRetainLocation), 1);
-	}
-#endif
-
-=======
->>>>>>> e8cbe355 (Split the slot retain hook from its body)
 	result = pg_atomic_read_u64(&meta->minProcTransactionRetainLocation);
 
 	for (i = 0; i < max_procs; i++)
@@ -936,7 +912,7 @@ logical_retain_now(void)
 static uint64
 o_slot_retain_location(ReplicationSlot *slot)
 {
-	if (!XLogLogicalInfoActive() || oProcData == NULL)
+	if (wal_level < WAL_LEVEL_LOGICAL || oProcData == NULL)
 		return 0;
 
 #if PG_VERSION_NUM >= 170000
