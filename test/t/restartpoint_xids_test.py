@@ -210,9 +210,9 @@ class RestartpointXidsTest(BaseTest):
 		for each open transaction, so the xid file can hold several stacks of
 		the same kind for one oxid.  A crash restart from it replays the
 		transaction's ROLLBACK TO SAVEPOINT inside the stage-0 window
-		[sysTreesStartPtr, replayStartPtr), where the data-log undo is
-		deferred.  Each stack has to be rolled back and then aborted on its
-		own.
+		[sysTreesStartPtr, replayStartPtr).  The captured stacks already
+		reflect it, and once the transaction rolls back, each of them has to
+		be aborted on its own.
 		"""
 		with self.node as master:
 			master.append_conf("orioledb.enable_stopevents = on\n")
@@ -402,3 +402,138 @@ class RestartpointXidsTest(BaseTest):
 
 	def test_clean_stop_after_crash_restart(self):
 		self._clean_stop_with_transaction_from_xid_file(crash_restart=True)
+
+	def check_stage0_window_then_commit(self, window_sql, checks):
+		"""Run window_sql in a transaction open across a standby restartpoint.
+
+		The statements land in the restartpoint's stage-0 window
+		[sysTreesStartPtr, replayStartPtr): the restartpoint captures the
+		undo stacks at its end, after them.  Then the standby crashes and
+		restarts from that restartpoint, which replays the window in stage 0,
+		and the primary commits.  Each query of checks has to return the
+		same on both nodes.
+		"""
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = on\n")
+			master.start()
+			with self.getReplica() as replica:
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id integer PRIMARY KEY,
+						val text
+					) USING orioledb;""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				self.catchup_orioledb(replica)
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql("SELECT pg_stopevent_set("
+				                  "'checkpoint_before_replay_start', 'true');")
+				ckpt_err = []
+
+				def do_ckpt():
+					try:
+						replica.safe_psql("CHECKPOINT;")
+					except Exception as e:  # noqa: BLE001
+						ckpt_err.append(e)
+
+				t_ckpt = threading.Thread(target=do_ckpt)
+				t_ckpt.start()
+				wait_checkpointer_stopevent(replica)
+
+				# A statement's WAL stays in the backend's buffer until a
+				# large write flushes it, so window_sql ends with one.
+				for sql in window_sql:
+					con1.execute(sql)
+				# DDL replay makes the recovery workers apply everything the
+				# startup process has queued for them, so the restartpoint
+				# images hold every row below replayStartPtr.  Without it,
+				# #1754 loses more rows; drop it once that is fixed.
+				master.safe_psql("CREATE TABLE o_sync (id int PRIMARY KEY)"
+				                 " USING orioledb;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql("SELECT pg_stopevent_reset("
+				                  "'checkpoint_before_replay_start');")
+				t_ckpt.join()
+				if ckpt_err:
+					raise ckpt_err[0]
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con1.execute("COMMIT;")
+				con1.close()
+				self.catchup_orioledb(replica)
+
+				for query, expected in checks:
+					self.assertEqual(master.execute(query)[0], expected)
+					self.assertEqual(
+					    replica.execute(query)[0], expected,
+					    f"the standby lost committed rows: {query}")
+
+	def test_savepoint_in_stage0_then_commit(self):
+		"""Savepoint records replayed in stage 0 keep later rows.
+
+		Rolling the captured stacks back to the savepoint again would reach
+		the subtransaction created by the ROLLBACK TO SAVEPOINT, and undo the
+		rows it inserted.  They are below replayStartPtr, come from the page
+		images and are never replayed.
+		"""
+		self.check_stage0_window_then_commit([
+		    "SAVEPOINT s1;",
+		    "UPDATE o_test SET val = 'sp' WHERE id <= 3000;",
+		    "ROLLBACK TO SAVEPOINT s1;",
+		    "INSERT INTO o_test SELECT id, id || 'tail'"
+		    " FROM generate_series(10001, 30000) id;",
+		], [("SELECT count(*), count(*) FILTER (WHERE val = 'sp')"
+		     " FROM o_test;", (23000, 0))])
+
+	def test_released_savepoint_in_stage0_then_commit(self):
+		"""A released savepoint replayed in stage 0 keeps its rows.
+
+		No rollback at all: replaying the SAVEPOINT record alone rolled the
+		captured stacks back to it, and undid the whole subtransaction.
+		"""
+		self.check_stage0_window_then_commit([
+		    "SAVEPOINT s1;",
+		    "INSERT INTO o_test SELECT id, id || 'sub'"
+		    " FROM generate_series(10001, 30000) id;",
+		    "RELEASE SAVEPOINT s1;",
+		], [("SELECT count(*) FROM o_test;", (23000, ))])
+
+	def test_create_table_in_stage0_subxact_then_commit(self):
+		"""A table created in a subtransaction in stage 0 keeps its data.
+
+		The System stack must not be rolled back to the savepoint either:
+		the abort callback of the CREATE TABLE deletes the table's files of
+		the restartpoint, and its rows below replayStartPtr are never
+		replayed.
+		"""
+		self.check_stage0_window_then_commit([
+		    "SAVEPOINT s1;",
+		    "CREATE TABLE o_b (id int PRIMARY KEY) USING orioledb;",
+		    "INSERT INTO o_b SELECT generate_series(1, 20000);",
+		    "RELEASE SAVEPOINT s1;",
+		], [("SELECT count(*) FROM o_test;", (3000, )),
+		    ("SELECT count(*) FROM o_b;", (20000, ))])
+
+	def test_recreate_table_after_rollback_to_savepoint_in_stage0(self):
+		"""Like above, with the table re-created after ROLLBACK TO SAVEPOINT."""
+		self.check_stage0_window_then_commit([
+		    "SAVEPOINT s1;",
+		    "CREATE TABLE o_b (id int PRIMARY KEY) USING orioledb;",
+		    "INSERT INTO o_b SELECT generate_series(1, 20000);",
+		    "ROLLBACK TO SAVEPOINT s1;",
+		    "CREATE TABLE o_b (id int PRIMARY KEY) USING orioledb;",
+		    "INSERT INTO o_b SELECT generate_series(1, 20000);",
+		], [("SELECT count(*) FROM o_test;", (3000, )),
+		    ("SELECT count(*) FROM o_b;", (20000, ))])

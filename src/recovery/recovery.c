@@ -264,13 +264,9 @@ typedef struct
 typedef struct
 {
 	XidRecKind	kind;
-	/* Unique per stack: one oxid can have several stacks of one kind */
-	uint32		id;
 	UndoStackLocations undoStack;
 	dlist_node	node;
 } CheckpointUndoStack;
-
-static uint32 checkpoint_undo_stack_next_id = 0;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
 #define MAIN_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_main.undotmp")
@@ -455,17 +451,18 @@ bool		toast_consistent = false;
  * stage-0 window [sysTreesStartPtr, replayStartPtr).
  *
  * A checkpoint xid (one read out of the xids file into checkpoint_undo_stacks)
- * can finish -- commit, abort, or roll back to a savepoint -- while recovery
- * is still inside stage 0.  Applying its captured data-log
- * (UndoLogRegular/UndoLogRegularPageLevel) undo right there would fetch a data
- * tree descriptor (O_TABLES/O_INDICES) before the sys trees are consistent,
- * which is not allowed.  walk_checkpoint_stacks() therefore parks such an
- * entry on this list instead of applying it; the list is drained -- in FIFO
- * order, so each xid's Regular/RegularPageLevel pair and the cross-xid finish
- * order are preserved -- the moment recovery crosses controlReplayStartPtr,
- * before any forward data record is replayed (see the crossing block in
- * orioledb_redo()).  UndoLogSystem entries are always applied in place:
- * sys-tree undo is exactly what stage 0 is bringing to consistency.
+ * can commit or abort while recovery is still inside stage 0.  Applying its
+ * captured data-log (UndoLogRegular/UndoLogRegularPageLevel) undo right there
+ * would fetch a data tree descriptor (O_TABLES/O_INDICES) before the sys trees
+ * are consistent, which is not allowed.  walk_checkpoint_stacks() therefore
+ * parks such an entry on this list instead of applying it; the list is
+ * drained -- in FIFO order, so each xid's Regular/RegularPageLevel pair and
+ * the cross-xid finish order are preserved -- the moment recovery crosses
+ * controlReplayStartPtr, before any forward data record is replayed (see the
+ * crossing block in orioledb_redo()).  UndoLogSystem entries are always
+ * applied in place: sys-tree undo is exactly what stage 0 is bringing to
+ * consistency.  A savepoint record in stage 0 is already reflected in the
+ * captured stacks, so walk_checkpoint_stacks() skips it.
  *
  * Leader only: checkpoint_undo_stacks are populated only for worker_id < 0.
  */
@@ -474,10 +471,8 @@ typedef struct DeferredCheckpointUndo
 	OXid		oxid;
 	bool		needs_wal_flush;
 	XidRecKind	kind;
-	uint32		stackId;		/* CheckpointUndoStack.id */
 	UndoStackLocations undoStack;
 	CommitSeqNo csn;
-	SubTransactionId parentSubid;
 	bool		flush_undo_pos;
 	dlist_node	node;
 } DeferredCheckpointUndo;
@@ -1367,7 +1362,6 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 			stack = (CheckpointUndoStack *) MemoryContextAlloc(TopMemoryContext,
 															   sizeof(CheckpointUndoStack));
 			stack->kind = kind;
-			stack->id = ++checkpoint_undo_stack_next_id;
 			stack->undoStack = xidRec.undoLocation;
 			dlist_push_tail(&state->checkpoint_undo_stacks, &stack->node);
 			set_oxid_csn(xidRec.oxid, COMMITSEQNO_INPROGRESS);
@@ -2452,6 +2446,18 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 								 parentSubid != InvalidSubTransactionId &&
 								 (int) stack->kind < (int) UndoLogsCount);
 
+		/*
+		 * A savepoint record below replayStartPtr was applied before the
+		 * checkpoint captured this stack, at its very end.  Rolling the stack
+		 * back to the savepoint again would reach a later subtransaction with
+		 * the same parent, whose changes below replayStartPtr come from the
+		 * checkpoint images and are never replayed.  That holds for the
+		 * System log too: its abort callbacks delete relation files, which
+		 * replay doesn't restore.
+		 */
+		if (keepStack && !replay_start_reached)
+			continue;
+
 		if ((int) stack->kind < (int) UndoLogsCount)
 		{
 			UndoLogType undoType = (UndoLogType) stack->kind;
@@ -2473,10 +2479,8 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 				d->oxid = recovery_oxid;
 				d->needs_wal_flush = oxid_needs_wal_flush;
 				d->kind = stack->kind;
-				d->stackId = stack->id;
 				d->undoStack = stack->undoStack;
 				d->csn = csn;
-				d->parentSubid = parentSubid;
 				d->flush_undo_pos = flushUndoPos;
 				dlist_push_tail(&deferred_checkpoint_undo, &d->node);
 			}
@@ -2549,50 +2553,7 @@ apply_deferred_checkpoint_undo(void)
 		if (d->flush_undo_pos)
 			flush_current_undo_stack();
 		if (COMMITSEQNO_IS_ABORTED(d->csn))
-		{
-			if (d->parentSubid == InvalidSubTransactionId)
-				apply_undo_stack(undoType, recovery_oxid, NULL, false);
-			else
-			{
-				UndoStackLocations newLocs;
-				RecoveryXidState *state;
-				dlist_iter	iter;
-
-				rollback_to_savepoint(undoType, UndoStackHead,
-									  d->parentSubid, false);
-
-				/*
-				 * The transaction goes on from the savepoint: hand the new
-				 * stack to the entries queued after this one and to the xid
-				 * state, which still holds the stack as it was captured.
-				 * Match by stack id, not by kind: a restartpoint writes one
-				 * stack per recovery worker, so an oxid can have several
-				 * stacks of one kind.
-				 */
-				get_cur_undo_locations(&newLocs, undoType);
-				dlist_foreach(iter, &deferred_checkpoint_undo)
-				{
-					DeferredCheckpointUndo *next = dlist_container(DeferredCheckpointUndo,
-																   node, iter.cur);
-
-					if (next != d && next->stackId == d->stackId)
-						next->undoStack = newLocs;
-				}
-				state = hash_search(recovery_xid_state_hash, &d->oxid,
-									HASH_FIND, NULL);
-				if (state != NULL)
-				{
-					dlist_foreach(iter, &state->checkpoint_undo_stacks)
-					{
-						CheckpointUndoStack *stack = dlist_container(CheckpointUndoStack,
-																	 node, iter.cur);
-
-						if (stack->id == d->stackId)
-							stack->undoStack = newLocs;
-					}
-				}
-			}
-		}
+			apply_undo_stack(undoType, recovery_oxid, NULL, false);
 		else
 		{
 			precommit_undo_stack(undoType, recovery_oxid, false);
