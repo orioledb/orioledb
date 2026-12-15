@@ -649,7 +649,7 @@ lock_page_with_tuple(BTreeDescr *desc,
 void
 page_wait_for_read_enable(OInMemoryBlkno blkno)
 {
-	uint32		prevState;
+	uint64		prevState;
 	int			extraWaits = 0;
 	OPageWaiterShmemState *lockerState = &lockerStates[MYPROCNUMBER];
 
