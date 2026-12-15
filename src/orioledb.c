@@ -2364,14 +2364,6 @@ orioledb_get_relation_info_hook(PlannerInfo *root,
 					Relation	index;
 					OBTOptions *options;
 
-					/* Not in the catalog, so there is nothing to open */
-					if (info->hypothetical)
-						continue;
-
-					index = index_open(info->indexoid, AccessShareLock);
-
-					options = (OBTOptions *) index->rd_options;
-
 					/*
 					 * Only the single-field uint64 encoding is enabled in the
 					 * planner for now.  The composite (fixed-key) path is
@@ -2391,6 +2383,14 @@ orioledb_get_relation_info_hook(PlannerInfo *root,
 					 */
 					hasbitmap = o_keybitmap_pk_mode(primary, NULL) != O_KEYBITMAP_NONE;
 					info->amhasgetbitmap = hasbitmap;
+
+					/* Not in the catalog, so there is nothing to open */
+					if (info->hypothetical)
+						continue;
+
+					index = index_open(info->indexoid, AccessShareLock);
+
+					options = (OBTOptions *) index->rd_options;
 
 					if (index->rd_rel->relam != BTREE_AM_OID || (options && !options->orioledb_index))
 					{
