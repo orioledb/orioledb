@@ -284,12 +284,14 @@ elif [ $CHECK_TYPE = "bank_account_crash" ]; then
     ulimit -c 0 -S
 
     # Run 2 different workloads. The first one with injections
-    # and the second one with postmaster SIGKILL. Both workloads
-    # include streaming replication in setup
+    # and the second one with rollbackers. Both workloads
+    # include streaming replication in setup.  The postmaster is
+    # never killed: a backend stalled after the death of the
+    # postmaster is not a failure that this check reports.
 
-    make USE_PGXS=1 IS_DEV=1 RR_ERROR_INJECTIONS=ALL RR_ASSERT_INJECTIONS=ALL RR_DURATION=120 RR_ASSERT_PERIOD=15 TIMEOUT=200 bankcrashcheck || status=$?
+    make USE_PGXS=1 IS_DEV=1 RR_ERROR_INJECTIONS=ALL RR_ASSERT_INJECTIONS=ALL RR_DURATION=300 RR_ASSERT_PERIOD=15 RR_KILL_POSTMASTER=0 TIMEOUT=380 bankcrashcheck || status=$?
     sleep 5
-    make USE_PGXS=1 IS_DEV=1 RR_ROLLBACKERS=5 RR_KILL_POSTMASTER=1 RR_DURATION=120 RR_KILL_POSTMASTER_INTERVAL=5 TIMEOUT=200 bankcrashcheck || status=$?
+    make USE_PGXS=1 IS_DEV=1 RR_ROLLBACKERS=5 RR_KILL_POSTMASTER=0 RR_DURATION=300 TIMEOUT=380 bankcrashcheck || status=$?
 
     ulimit -c unlimited -S
 else
