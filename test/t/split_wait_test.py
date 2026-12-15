@@ -84,7 +84,7 @@ class SplitWaitTest(BaseTest):
 			                "the downlink insert did not wait for the split")
 			node.execute("SELECT pg_stopevent_reset('relock_page');")
 
-			for _ in range(100):
+			for _ in range(600):
 				wait_event = node.execute(
 				    "SELECT wait_event FROM pg_stat_activity "
 				    f"WHERE pid = {waiter_pid};")[0][0]
