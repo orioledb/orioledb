@@ -721,10 +721,10 @@ page_wait_for_changecount(OInMemoryBlkno blkno, uint64 state)
 			}
 			extraWaits++;
 		}
+		pgstat_report_wait_end();
+
 		if (exit_loop)
 			break;
-
-		pgstat_report_wait_end();
 	}
 
 	/*
