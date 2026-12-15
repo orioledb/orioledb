@@ -15,7 +15,7 @@ CREATE TABLE o_hypo (
 ) USING orioledb;
 INSERT INTO o_hypo SELECT i, i FROM generate_series(1, 100) i;
 -- A hypothetical index has no catalog entry; before the fix,
--- orioledb_get_relation_info_hook() crashed on index_open() for it.
+-- orioledb_get_relation_info_hook() raised an ERROR on index_open() for it.
 -- hypopg injects hypothetical entries only during EXPLAIN.
 SELECT count(*) FROM hypopg_create_index('CREATE INDEX ON o_hypo (val)');
  count 

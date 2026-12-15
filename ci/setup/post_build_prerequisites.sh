@@ -44,10 +44,10 @@ if [ $GITHUB_JOB != "run-benchmark" ] && [ $GITHUB_JOB != "pgindent" ] && [ $GIT
 
     # hypopg lets test/sql/hypothetical.sql verify that the planner hook
     # skips hypothetical indexes (no catalog entry to open).
-    wget https://codeload.github.com/HypoPG/hypopg/tar.gz/refs/tags/1.4.1
-    tar -zxf 1.4.1
-    rm 1.4.1
-    (cd hypopg-1.4.1 && make && make install)
+    wget https://codeload.github.com/HypoPG/hypopg/tar.gz/refs/tags/1.4.2
+    tar -zxf 1.4.2
+    rm 1.4.2
+    (cd hypopg-1.4.2 && make && make install)
 
     wget https://codeload.github.com/eulerto/wal2json/tar.gz/refs/tags/wal2json_2_6
     tar -zxf wal2json_2_6
