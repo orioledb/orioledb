@@ -101,6 +101,18 @@ class RestartpointXidsTest(BaseTest):
 				      (mname, mcount, sorted(set(moxids)), msize))
 				print("# standby %s: count=%d oxids=%s size=%d" %
 				      (rname, rcount, sorted(set(roxids)), rsize))
+				if rcount != 13:
+					import shutil
+					dst = os.path.join(dbg_save_dir(),
+					                   'dbg-inprogress-%d' % os.getpid())
+					shutil.copytree(os.path.join(replica.base_dir, 'logs'),
+					                dst + '-standby/logs')
+					shutil.copytree(os.path.join(master.base_dir, 'logs'),
+					                dst + '-primary/logs')
+					print("# DBG MISMATCH count=%d saved to %s" %
+					      (rcount, dst))
+					self.fail("DBG: standby xid file has %d records, not 13" %
+					          rcount)
 
 				# The primary writes the open transaction down; the standby
 				# has to as well, or a restart from this file has no record
