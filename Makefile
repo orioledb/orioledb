@@ -117,6 +117,7 @@ REGRESSCHECKS = btree_sys_check \
 				foreign_keys \
 				generated \
 				getsomeattrs \
+				hypothetical \
 				index_bridging \
 				include_pk \
 				indices \
