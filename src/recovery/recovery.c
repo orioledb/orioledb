@@ -3678,7 +3678,6 @@ update_proc_retain_undo_location(int worker_id)
 		pg_atomic_write_u64(recovery_main_retain_ptr, recoveryPtr);
 }
 
-static bool dbg_xids_parked = false;
 
 static void
 recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
@@ -3687,8 +3686,6 @@ recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
 	RecoveryXidState *state;
 	int			i;
 
-	if (dbg_xids_parked)
-		return;
 
 	if (cur_recovery_xid_state)
 	{
@@ -3753,12 +3750,6 @@ recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
 			rec.undoLocation = state->undo_stacks[i];
 			rec.retainLocation = state->retain_locs[i];
 			write_to_xids_queue(&rec);
-			if (i == 0 && worker_id < 0 && !dbg_xids_parked)
-			{
-				dbg_xids_parked = true;
-				STOPEVENT(STOPEVENT_XIDS_WRITE_AFTER_FIRST, NULL);
-				dbg_xids_parked = false;
-			}
 		}
 		write_xid_binding_to_xids_queue(state->oxid, state->xid,
 										state->logicalXid);
@@ -3797,6 +3788,22 @@ update_undo_loc_flush_completed_number(bool single)
 		for (i = 0; i < recovery_pool_size_guc; i++)
 			completedNumber = Min(completedNumber, worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber);
 	}
+	if (recovery_undo_loc_flush->completedCheckpointNumber != completedNumber)
+	{
+		StringInfoData buf;
+		int			j;
+
+		initStringInfo(&buf);
+		for (j = 0; j < recovery_pool_size_guc; j++)
+			appendStringInfo(&buf, " w%d=%u", j,
+							 worker_ptrs[j].flushedUndoLocCompletedCheckpointNumber);
+		elog(LOG, "DBG completed %u -> %u single=%d req=%u main=%u%s",
+			 recovery_undo_loc_flush->completedCheckpointNumber, completedNumber,
+			 single, recovery_undo_loc_flush->immediateRequestCheckpointNumber,
+			 recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber,
+			 buf.data);
+		pfree(buf.data);
+	}
 	recovery_undo_loc_flush->completedCheckpointNumber = completedNumber;
 }
 
@@ -3811,7 +3818,20 @@ update_recovery_undo_loc_flush(bool single, int worker_id)
 
 	requestNumber = recovery_undo_loc_flush->immediateRequestCheckpointNumber;
 	if (recovery_undo_loc_flush->completedCheckpointNumber >= requestNumber)
+	{
+		static uint32 dbg_last_skip_req = 0;
+
+		if (requestNumber != dbg_last_skip_req && requestNumber != 0)
+		{
+			dbg_last_skip_req = requestNumber;
+			elog(LOG, "DBG flush skip worker=%d req=%u completed=%u mine=%u",
+				 worker_id, requestNumber,
+				 recovery_undo_loc_flush->completedCheckpointNumber,
+				 worker_id < 0 ? recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber :
+				 worker_ptrs[worker_id].flushedUndoLocCompletedCheckpointNumber);
+		}
 		return;
+	}
 
 	if (worker_id < 0)
 		myCompletedNumber = recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber;

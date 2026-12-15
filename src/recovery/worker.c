@@ -836,6 +836,8 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 			}
 			data_pos = MAXALIGN(data_pos);
 		}
+		if (STOPEVENTS_ENABLED())
+			elog(LOG, "DBG worker=%d batch done applied=" INT64_FORMAT, id, dbg_worker_applied);
 		update_recovery_undo_loc_flush(false, id);
 	}
 	if (descr)

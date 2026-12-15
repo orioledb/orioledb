@@ -1261,6 +1261,25 @@ finish_write_xids(uint32 chkpnum, bool shutdown)
  * replay stopped forever (observed as "Replica failed to synchronize").
  */
 static void
+dbg_log_wait_state(uint32 chkpnum, const char *what)
+{
+	StringInfoData buf;
+	int			j;
+
+	initStringInfo(&buf);
+	for (j = 0; j < recovery_pool_size_guc + recovery_idx_pool_size_guc; j++)
+		appendStringInfo(&buf, " w%d=%u%s", j,
+						 worker_ptrs[j].flushedUndoLocCompletedCheckpointNumber,
+						 pg_atomic_unlocked_test_flag(&worker_ptrs[j].hasTempFile) ? "" : "(tmp)");
+	elog(LOG, "DBG wait chkp=%u %s: completed=%u req=%u main=%u%s", chkpnum, what,
+		 recovery_undo_loc_flush->completedCheckpointNumber,
+		 recovery_undo_loc_flush->immediateRequestCheckpointNumber,
+		 recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber,
+		 buf.data);
+	pfree(buf.data);
+}
+
+static void
 wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 {
 	int			i;
@@ -1268,6 +1287,7 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 	bool	   *temp_file_loaded;
 
 	temp_file_loaded = (bool *) palloc0(sizeof(bool) * total_recovery_workers);
+	dbg_log_wait_state(chkpnum, "start");
 	while (recovery_undo_loc_flush->completedCheckpointNumber <
 		   recovery_undo_loc_flush->immediateRequestCheckpointNumber)
 	{
@@ -1280,6 +1300,8 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 			{
 				if (!temp_file_loaded[i])
 				{
+					elog(LOG, "DBG wait chkp=%u loads temp file of worker %d",
+						 chkpnum, i);
 					recovery_load_state_from_file(i, chkpnum, shutdown);
 					temp_file_loaded[i] = true;
 				}
@@ -1295,7 +1317,10 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 		}
 
 		if (all_workers_done)
+		{
+			dbg_log_wait_state(chkpnum, "end: all workers done");
 			break;
+		}
 
 		/*
 		 * Absorb interrupts -- notably the ProcSignalBarrier the startup
@@ -1307,6 +1332,7 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 		WakeupRecovery();
 		pg_usleep(10000L);
 	}
+	dbg_log_wait_state(chkpnum, "end");
 	pfree(temp_file_loaded);
 }
 
