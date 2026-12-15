@@ -248,6 +248,24 @@ class UndoImageChainTest(BaseTest):
 		self.assertEqual((label, 'bounded backward', backward),
 		                 (label, 'bounded backward', list(reversed(inner))))
 
+		# Array keys: each element is a lookup of its own that reuses the
+		# iterator, and the undo image it holds, from the previous element.
+		keys = ids[::max(1, len(ids) // SAMPLE_COUNT)]
+		array = f"ARRAY[{','.join(str(k) for k in keys)}]"
+		forward = [
+		    r[0] for r in con.execute(
+		        f"SELECT id FROM {table} WHERE id = ANY({array}) ORDER BY id;")
+		]
+		backward = [
+		    r[0]
+		    for r in con.execute(f"SELECT id FROM {table} "
+		                         f"WHERE id = ANY({array}) ORDER BY id DESC;")
+		]
+		self.assertEqual((label, 'array forward', forward),
+		                 (label, 'array forward', keys))
+		self.assertEqual((label, 'array backward', backward),
+		                 (label, 'array backward', list(reversed(keys))))
+
 		# Point lookups: the shape a key/value workload reads with.
 		stride = max(1, len(view) // SAMPLE_COUNT)
 		for key, payload in view[::stride][:SAMPLE_COUNT]:

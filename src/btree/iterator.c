@@ -377,7 +377,7 @@ o_btree_find_tuples_start(BTreeDescr *desc, void *key,
 	 * Without it the parent locator keeps pointing into the shared page and
 	 * the first sibling step reads a downlink from foreign memory.
 	 */
-	uint16		findFlags = BTREE_PAGE_FIND_FETCH | BTREE_PAGE_FIND_KEEP_PARENT;
+	uint16		findFlags = BTREE_PAGE_FIND_KEEP_PARENT;
 	OFindPageResult findResult PG_USED_FOR_ASSERTS_ONLY;
 
 	it = (BTreeIterator *) palloc(sizeof(BTreeIterator));
@@ -441,6 +441,13 @@ o_btree_find_tuples_start(BTreeDescr *desc, void *key,
 	 * relevant page item from undo log for us by passing our snapshot csn.
 	 */
 	context = &it->context;
+
+	/*
+	 * The undo image is built on top of a copy of the data page (see
+	 * undo_it_find_internal()), so a combined scan needs whole pages, like
+	 * o_btree_iterator_create() reads them.
+	 */
+	findFlags |= it->combinedResult ? BTREE_PAGE_FIND_IMAGE : BTREE_PAGE_FIND_FETCH;
 	if (IT_IS_BACKWARD(it))
 		findFlags |= BTREE_PAGE_FIND_KEEP_LOKEY;
 	init_page_find_context(context, desc,
@@ -588,21 +595,23 @@ o_btree_find_tuples_continue(BTreeIterator *it,
 		if (!O_TUPLE_IS_NULL(result) || callbackStop)
 			return result;
 
-		if (it->combinedPage)
+		/*
+		 * No undo image is loaded if the previous key was found among our own
+		 * tuples, which returns before loading one.
+		 */
+		if (it->combinedPage &&
+			page_contains_key(it, key, kind,
+							  it->undoIt.image, undo_image_lokey(it)))
 		{
-			if (page_contains_key(it, key, kind,
-								  it->undoIt.image, undo_image_lokey(it)))
-			{
-				btree_page_search(it->context.desc,
-								  it->undoIt.image,
-								  key, kind, NULL,
-								  &it->undoLoc);
-			}
-			else
-			{
-				load_page_from_undo(it, key,
-									kind != BTreeKeyRightmost ? kind : BTreeKeyNone);
-			}
+			btree_page_search(it->context.desc,
+							  it->undoIt.image,
+							  key, kind, NULL,
+							  &it->undoLoc);
+		}
+		else
+		{
+			load_page_from_undo(it, key,
+								kind != BTreeKeyRightmost ? kind : BTreeKeyNone);
 		}
 
 		Assert(it->combinedPage);
