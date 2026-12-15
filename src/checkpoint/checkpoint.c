@@ -1928,6 +1928,10 @@ o_perform_checkpoint_guts(int flags)
 	 * checkpointed trees.
 	 */
 	checkpoint_state->sysTreesStartPtr = get_checkpoint_xlog_ptr();
+	elog(LOG, "DBG ckpt %u sysTreesStartPtr=%X/%X immediateReq=%u completed=%u",
+		 cur_chkp_num, LSN_FORMAT_ARGS(checkpoint_state->sysTreesStartPtr),
+		 recovery_undo_loc_flush->immediateRequestCheckpointNumber,
+		 recovery_undo_loc_flush->completedCheckpointNumber);
 	wait_finish_active_commits(checkpoint_state->sysTreesStartPtr);
 
 	/*
@@ -1976,6 +1980,10 @@ o_perform_checkpoint_guts(int flags)
 	 * replayStartPtr and is replayed forward from here (idempotent).
 	 */
 	checkpoint_state->replayStartPtr = get_checkpoint_xlog_ptr();
+	elog(LOG, "DBG ckpt %u replayStartPtr=%X/%X immediateReq=%u completed=%u",
+		 cur_chkp_num, LSN_FORMAT_ARGS(checkpoint_state->replayStartPtr),
+		 recovery_undo_loc_flush->immediateRequestCheckpointNumber,
+		 recovery_undo_loc_flush->completedCheckpointNumber);
 
 	/*
 	 * And wait for every commit stamped at or before it, exactly as
@@ -2038,8 +2046,12 @@ o_perform_checkpoint_guts(int flags)
 	 * happen while this one is running.
 	 */
 	LWLockRelease(&checkpoint_state->oXidQueueLock);
+	elog(LOG, "DBG ckpt %u before wait_recovery_undo_loc_flushed", cur_chkp_num);
+	STOPEVENT(STOPEVENT_CHECKPOINT_BEFORE_WAIT_RECOVERY, NULL);
 	wait_recovery_undo_loc_flushed(cur_chkp_num,
 								   (flags & CHECKPOINT_IS_SHUTDOWN) ? true : false);
+	elog(LOG, "DBG ckpt %u after wait_recovery_undo_loc_flushed mainCompleted=%u",
+		 cur_chkp_num, recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber);
 	LWLockAcquire(&checkpoint_state->oXidQueueLock, LW_EXCLUSIVE);
 	close_xids_file();
 	LWLockRelease(&checkpoint_state->oXidQueueLock);

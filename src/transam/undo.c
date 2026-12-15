@@ -1436,6 +1436,8 @@ o_add_branch_undo_item(UndoLogType undoType, UndoLocation newLocation)
 	return location;
 }
 
+static int64 dbg_undo_items_walked = 0;
+
 /*
  * Walk through the undo stack calling the callbacks for each item.
  */
@@ -1452,6 +1454,7 @@ walk_undo_range(UndoLogType undoType,
 	while (UndoLocationIsValid(location) && (location > toLoc || !UndoLocationIsValid(toLoc)))
 	{
 		item = undo_item_buf_read_item(buf, undoType, location);
+		dbg_undo_items_walked++;
 		descr = item_type_get_descr(item->type);
 		descr->callback(undoType, location, item, oxid,
 						stage, changeCountsValid);
@@ -1564,6 +1567,8 @@ walk_undo_stack(UndoLogType undoType, OXid oxid,
 				newOnCommitLocation;
 	ODBProcData *curProcData = GET_CUR_PROCDATA();
 	UndoStackSharedLocations *sharedLocations = GET_CUR_UNDO_STACK_LOCATIONS(undoType);
+	int64		dbg_before;
+	UndoLocation dbg_from;
 
 	if (STOPEVENTS_ENABLED())
 	{
@@ -1576,6 +1581,9 @@ walk_undo_stack(UndoLogType undoType, OXid oxid,
 
 		STOPEVENT(STOPEVENT_BEFORE_APPLY_UNDO, params);
 	}
+
+	dbg_before = dbg_undo_items_walked;
+	dbg_from = pg_atomic_read_u64(&sharedLocations->location);
 
 	if (!abortTrx)
 	{
@@ -1605,6 +1613,11 @@ walk_undo_stack(UndoLogType undoType, OXid oxid,
 											oxid, OUndoCallbackStageAbort, &newOnCommitLocation,
 											changeCountsValid);
 	}
+
+	elog(LOG, "DBG walk_undo type=%d oxid=" UINT64_FORMAT " abort=%d from=%llx to=%llx items=" INT64_FORMAT,
+		 (int) undoType, oxid, abortTrx, (unsigned long long) dbg_from,
+		 (unsigned long long) (toLocation ? toLocation->location : InvalidUndoLocation),
+		 dbg_undo_items_walked - dbg_before);
 
 	/*
 	 * Create special branch item, which allows finding aborted items.

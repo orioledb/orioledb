@@ -5,6 +5,7 @@ import glob
 import os
 import struct
 import threading
+import time
 
 from .base_test import BaseTest
 from .base_test import wait_checkpointer_stopevent
@@ -13,6 +14,14 @@ from .base_test import wait_checkpointer_stopevent
 # UndoStackLocations (4 x UndoLocation), UndoLocation.
 XID_REC_SIZE = 8 + 8 + 4 * 8 + 8
 XID_HEADER_SIZE = 4
+
+
+def dbg_save_dir():
+	# CI uploads test/tmp_check_t/*/logs/*log when a job fails.
+	return os.environ.get(
+	    'DBG_SAVE',
+	    os.path.join(os.path.dirname(os.path.abspath(__file__)), '..',
+	                 'tmp_check_t'))
 
 
 class RestartpointXidsTest(BaseTest):
@@ -33,6 +42,20 @@ class RestartpointXidsTest(BaseTest):
 				break
 			oxids.append(struct.unpack('<Q', blob[off:off + 8])[0])
 		return os.path.basename(newest), count, oxids, len(blob)
+
+	def dump_xid_recs(self, node):
+		files = glob.glob(os.path.join(node.data_dir, 'orioledb_data',
+		                               '*.xid'))
+		newest = max(files, key=lambda f: int(os.path.basename(f)[:-4]))
+		blob = open(newest, 'rb').read()
+		count = struct.unpack('<I', blob[:4])[0]
+		for i in range(count):
+			off = 4 + i * XID_REC_SIZE
+			oxid, kind, _pad, loc, br, sub, onc, ret = struct.unpack(
+			    '<QIIQQQQQ', blob[off:off + XID_REC_SIZE])
+			print(
+			    "# DBG rec %d oxid=%d kind=%d loc=%x branch=%x subxact=%x oncommit=%x retain=%x"
+			    % (i, oxid, kind, loc, br, sub, onc, ret))
 
 	def test_restartpoint_records_in_progress_oxids(self):
 		"""A standby's restartpoint must write down the oxids still open.
@@ -267,6 +290,16 @@ class RestartpointXidsTest(BaseTest):
 					raise ckpt_err[0]
 
 				fname, count, oxids, size = self.xid_file(replica)
+				self.dump_xid_recs(replica)
+				if count != 13:
+					import shutil
+					dst = os.path.join(dbg_save_dir(),
+					                   'dbg-mismatch-%d' % os.getpid())
+					shutil.copytree(os.path.join(replica.base_dir, 'logs'),
+					                dst + '-standby/logs')
+					shutil.copytree(os.path.join(master.base_dir, 'logs'),
+					                dst + '-primary/logs')
+					print("# DBG MISMATCH count=%d saved to %s" % (count, dst))
 				print("# standby %s: count=%d records per oxid=%s" %
 				      (fname, count, {
 				          o: oxids.count(o)
@@ -291,6 +324,20 @@ class RestartpointXidsTest(BaseTest):
 					self.catchup_orioledb(replica)
 					replica.safe_psql("CHECKPOINT;")
 
+				left = replica.execute(
+				    "SELECT count(*), count(*) FILTER (WHERE id <= 3000),"
+				    " count(*) FILTER (WHERE val = 'sp') FROM o_test;")[0]
+				print("# DBG leftover total=%d first3000=%d sp=%d" % left)
+				if left[0] != 0:
+					import shutil
+					dst = os.path.join(
+					    dbg_save_dir(),
+					    'dbg-leftover-%d-%d' % (os.getpid(), int(time.time())))
+					shutil.copytree(os.path.join(replica.base_dir, 'logs'),
+					                dst + '-standby/logs')
+					shutil.copytree(os.path.join(master.base_dir, 'logs'),
+					                dst + '-primary/logs')
+					print("# DBG leftover logs saved to %s" % dst)
 				self.assertEqual(
 				    master.execute("SELECT count(*) FROM o_test;")[0][0], 0)
 				self.assertEqual(

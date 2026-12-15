@@ -211,6 +211,12 @@ typedef struct
 	dlist_node	node;
 } CheckpointUndoStack;
 
+extern int64 dbg_worker_applied;
+
+#define DBG_LOCS_FMT "loc=%llx br=%llx sub=%llx onc=%llx"
+#define DBG_LOCS(l) (unsigned long long) (l).location, (unsigned long long) (l).branchLocation, \
+	(unsigned long long) (l).subxactLocation, (unsigned long long) (l).onCommitLocation
+
 static uint32 checkpoint_undo_stack_next_id = 0;
 
 #define WORKER_UNDO_TEMP_FILE (ORIOLEDB_DATA_DIR"/recovery_worker_%d.undotmp")
@@ -1238,6 +1244,8 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 
 		if (xidRec.kind == XidRecXids)
 		{
+			elog(LOG, "DBG read_xids chkp=%d rec=%u oxid=" UINT64_FORMAT " xids-binding worker_id=%d",
+				 checkpointnum, i, xidRec.oxid, worker_id);
 			if (!TransactionIdIsValid(state->xid))
 				state->xid = xidRec.heapXid;
 			if (!TransactionIdIsValid(state->logicalXid))
@@ -1279,6 +1287,9 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 			stack->id = ++checkpoint_undo_stack_next_id;
 			stack->undoStack = xidRec.undoLocation;
 			dlist_push_tail(&state->checkpoint_undo_stacks, &stack->node);
+			elog(LOG, "DBG read_xids chkp=%d rec=%u oxid=" UINT64_FORMAT " stack id=%u kind=%d " DBG_LOCS_FMT " retain=%llx",
+				 checkpointnum, i, xidRec.oxid, stack->id, (int) kind,
+				 DBG_LOCS(xidRec.undoLocation), (unsigned long long) xidRec.retainLocation);
 			set_oxid_csn(xidRec.oxid, COMMITSEQNO_INPROGRESS);
 
 			/*
@@ -2168,6 +2179,9 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 		{
 			UndoLogType undoType = (UndoLogType) stack->kind;
 
+			elog(LOG, "DBG walk_ckpt oxid=" UINT64_FORMAT " stack id=%u kind=%d csn=" UINT64_FORMAT " parentSubid=%u replay_start_reached=%d keep=%d " DBG_LOCS_FMT,
+				 recovery_xid_state->oxid, stack->id, (int) undoType, csn, parentSubid,
+				 replay_start_reached, keepStack, DBG_LOCS(stack->undoStack));
 			if (!replay_start_reached && undoType != UndoLogSystem)
 			{
 				/*
@@ -2207,6 +2221,8 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 						rollback_to_savepoint(undoType, UndoStackHead,
 											  parentSubid, false);
 						get_cur_undo_locations(&stack->undoStack, undoType);
+						elog(LOG, "DBG walk_ckpt rtsp done stack id=%u kind=%d -> " DBG_LOCS_FMT,
+							 stack->id, (int) undoType, DBG_LOCS(stack->undoStack));
 					}
 				}
 				else
@@ -2258,6 +2274,8 @@ apply_deferred_checkpoint_undo(void)
 		recovery_oxid = d->oxid;
 		oxid_needs_wal_flush = d->needs_wal_flush;
 		set_cur_undo_locations(undoType, d->undoStack);
+		elog(LOG, "DBG deferred oxid=" UINT64_FORMAT " stack id=%u kind=%d csn=" UINT64_FORMAT " parentSubid=%u " DBG_LOCS_FMT,
+			 d->oxid, d->stackId, (int) undoType, d->csn, d->parentSubid, DBG_LOCS(d->undoStack));
 		if (d->flush_undo_pos)
 			flush_current_undo_stack();
 		if (COMMITSEQNO_IS_ABORTED(d->csn))
@@ -2282,6 +2300,8 @@ apply_deferred_checkpoint_undo(void)
 				 * stacks of one kind.
 				 */
 				get_cur_undo_locations(&newLocs, undoType);
+				elog(LOG, "DBG deferred rtsp done stack id=%u kind=%d -> " DBG_LOCS_FMT,
+					 d->stackId, (int) undoType, DBG_LOCS(newLocs));
 				dlist_foreach(iter, &deferred_checkpoint_undo)
 				{
 					DeferredCheckpointUndo *next = dlist_container(DeferredCheckpointUndo,
@@ -3658,12 +3678,17 @@ update_proc_retain_undo_location(int worker_id)
 		pg_atomic_write_u64(recovery_main_retain_ptr, recoveryPtr);
 }
 
+static bool dbg_xids_parked = false;
+
 static void
 recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
 {
 	HASH_SEQ_STATUS hash_seq;
 	RecoveryXidState *state;
 	int			i;
+
+	if (dbg_xids_parked)
+		return;
 
 	if (cur_recovery_xid_state)
 	{
@@ -3684,6 +3709,34 @@ recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
 		}
 	}
 
+	{
+		HASH_SEQ_STATUS dbg_seq;
+		RecoveryXidState *dbg_state;
+
+		hash_seq_init(&dbg_seq, recovery_xid_state_hash);
+		while ((dbg_state = (RecoveryXidState *) hash_seq_search(&dbg_seq)) != NULL)
+		{
+			dlist_iter	dit;
+			int			k;
+
+			elog(LOG, "DBG xids write worker=%d req=%u applied=" INT64_FORMAT " oxid=" UINT64_FORMAT " csn=" UINT64_FORMAT " cur=%d",
+				 worker_id, requestNumber, dbg_worker_applied, dbg_state->oxid, dbg_state->csn,
+				 dbg_state == cur_recovery_xid_state);
+			for (k = 0; k < (int) UndoLogsCount; k++)
+				elog(LOG, "DBG xids write worker=%d oxid=" UINT64_FORMAT " kind=%d " DBG_LOCS_FMT " retain=%llx",
+					 worker_id, dbg_state->oxid, k, DBG_LOCS(dbg_state->undo_stacks[k]),
+					 (unsigned long long) dbg_state->retain_locs[k]);
+			dlist_foreach(dit, &dbg_state->checkpoint_undo_stacks)
+			{
+				CheckpointUndoStack *st = dlist_container(CheckpointUndoStack, node, dit.cur);
+
+				elog(LOG, "DBG xids write worker=%d oxid=" UINT64_FORMAT " ckptstack id=%u kind=%d " DBG_LOCS_FMT,
+					 worker_id, dbg_state->oxid, st->id, (int) st->kind, DBG_LOCS(st->undoStack));
+			}
+		}
+		elog(LOG, "DBG xids write worker=%d req=%u done-scan", worker_id, requestNumber);
+	}
+
 	hash_seq_init(&hash_seq, recovery_xid_state_hash);
 	while ((state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)
 	{
@@ -3700,6 +3753,12 @@ recovery_write_to_xids_queue(int worker_id, uint32 requestNumber)
 			rec.undoLocation = state->undo_stacks[i];
 			rec.retainLocation = state->retain_locs[i];
 			write_to_xids_queue(&rec);
+			if (i == 0 && worker_id < 0 && !dbg_xids_parked)
+			{
+				dbg_xids_parked = true;
+				STOPEVENT(STOPEVENT_XIDS_WRITE_AFTER_FIRST, NULL);
+				dbg_xids_parked = false;
+			}
 		}
 		write_xid_binding_to_xids_queue(state->oxid, state->xid,
 										state->logicalXid);

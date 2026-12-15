@@ -67,3 +67,6 @@ unique_page_unlocked
 evict_before_invalidation
 index_build_flush_root_split
 before_wal_after_commit
+xids_write_after_first
+recovery_worker_batch
+checkpoint_before_wait_recovery

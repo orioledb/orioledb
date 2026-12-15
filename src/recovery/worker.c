@@ -30,6 +30,7 @@
 #include "transam/oxid.h"
 #include "tuple/slot.h"
 #include "workers/interrupt.h"
+#include "utils/stopevent.h"
 
 #include "miscadmin.h"
 #include "postmaster/bgworker.h"
@@ -93,6 +94,9 @@ set_pending_sk_marker_from_descr(UndoLocation pkUndoLoc, void *arg)
 {
 	set_pending_sk_marker((OTableDescr *) arg, pkUndoLoc);
 }
+
+extern int64 dbg_worker_applied;
+int64		dbg_worker_applied = 0;
 
 /*
  * Callback examples which stores modified tuple as arg.
@@ -396,6 +400,20 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 		data = recovery_queue_read(queue, &data_size, id);
 		if (detached || ShutdownRequestPending)
 			break;
+		if (STOPEVENTS_ENABLED())
+		{
+			JsonbParseState *jstate = NULL;
+			Jsonb	   *params;
+			MemoryContext mctx = MemoryContextSwitchTo(stopevents_cxt);
+
+			pushJsonbValue(&jstate, WJB_BEGIN_OBJECT, NULL);
+			jsonb_push_int8_key(&jstate, "workerId", id);
+			params = JsonbValueToJsonb(pushJsonbValue(&jstate, WJB_END_OBJECT, NULL));
+			MemoryContextSwitchTo(mctx);
+			elog(LOG, "DBG worker=%d batch size=%zu applied=" INT64_FORMAT, id, data_size, dbg_worker_applied);
+			STOPEVENT(STOPEVENT_RECOVERY_WORKER_BATCH, params);
+			elog(LOG, "DBG worker=%d batch released applied=" INT64_FORMAT, id, dbg_worker_applied);
+		}
 
 		Assert(data != NULL);
 		data_pos = 0;
@@ -920,6 +938,7 @@ apply_modify_record(OTableDescr *descr, OIndexDescr *id, uint16 type,
 	}
 
 	oxid = get_current_oxid();
+	dbg_worker_applied++;
 
 	if (id->bridging && id->desc.type == oIndexPrimary &&
 		(type == RecoveryMsgTypeInsert || type == RecoveryMsgTypeUpdate))
