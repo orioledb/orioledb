@@ -1057,6 +1057,14 @@ class PgRewindInProgressTest(PgRewindBase):
 						    "SELECT pg_last_wal_replay_lsn() >= "
 						    f"'{lsn}'::pg_lsn",
 						    expected=True)
+					# The master keeps logging (the bgwriter's running xacts
+					# every 15 s), and whichever standby is promoted later
+					# would replay more and get a later switchpoint.  Cut
+					# both off the master at this point.
+					for node in (replica, twin):
+						node.safe_psql(
+						    "ALTER SYSTEM SET primary_conninfo = ''")
+						node.reload()
 
 					# The same switchpoint for both, different timeline ids:
 					# the shared archive hands out the next free one.
