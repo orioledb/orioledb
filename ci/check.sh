@@ -31,10 +31,42 @@ if [ $CHECK_TYPE = "valgrind_1" ]; then
 	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 regresscheck isolationcheck testgrescheck_part_1 -j $(nproc) || status=$?
 	done
 elif [ $CHECK_TYPE = "valgrind_2" ]; then
-	for pass in $(seq 1 "$REPEATS"); do
-		pass_banner valgrind_2 "$pass"
-	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 testgrescheck_part_2 -j $(nproc) || status=$?
+	# DEBUG branch only: loop two restartpoint_xids_test tests in parallel
+	# copies until a deadline, instead of the whole part 2.
+	make USE_PGXS=1 IS_DEV=1 install
+	tests=(test_restartpoint_records_in_progress_oxids
+	       test_savepoint_rollback_in_stage0_with_worker_stacks)
+	deadline=$((SECONDS + 100 * 60))
+	pids=()
+	for c in $(seq 1 "$(nproc)"); do
+		t=${tests[$(( (c - 1) % 2 ))]}
+		d=$PWD/../dbgcopy$c
+		rm -rf "$d"; mkdir -p "$d"; cp -a test "$d/"; rm -rf "$d/test/tmp_check_t"
+		(
+			cd "$d"
+			r=0
+			while [ $SECONDS -lt $deadline ]; do
+				r=$((r + 1))
+				rm -rf test/tmp_check_t
+				if ! TESTGRES_BASE_PORT=$((30000 + c * 200)) \
+					DBG_SAVE=$GITHUB_WORKSPACE/orioledb/test/tmp_check_t \
+					USE_VALGRIND=1 PGCTLTIMEOUT=3000 PG_TEST_TIMEOUT_DEFAULT=500 \
+					valgrind --vgdb=yes --leak-check=no --num-callers=20 \
+					--suppressions=$GITHUB_WORKSPACE/orioledb/valgrind.supp --time-stamp=yes \
+					--log-file=$GITHUB_WORKSPACE/orioledb/pid-%p.log --trace-children=yes \
+					--trace-children-skip=*/initdb \
+					python3 -W ignore::DeprecationWarning -m unittest -v \
+					"test.t.restartpoint_xids_test.RestartpointXidsTest.$t" > out.log 2>&1; then
+					echo "=== copy $c round $r $t FAILED"
+					cat out.log
+					exit 1
+				fi
+				echo "copy $c round $r $t: $(grep -h 'standby .*count=\|DBG leftover' out.log | tr '\n' ' ')"
+			done
+		) &
+		pids+=($!)
 	done
+	for p in "${pids[@]}"; do wait "$p" || status=1; done
 elif [ $CHECK_TYPE = "sanitize" ]; then
 	if [ $COMPILER = "clang" ]; then
 		FAKE_STACK=1
