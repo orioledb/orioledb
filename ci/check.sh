@@ -3,6 +3,9 @@
 set -eu
 export PATH="$GITHUB_WORKSPACE/pgsql/bin:$GITHUB_WORKSPACE/python3-venv/bin:$PATH"
 
+# DEBUG: record the runner CPU, to see whether the failure depends on hardware
+lscpu | grep -E "Model name|Flags|^CPU\(s\)|Hypervisor|Vendor" | sed "s/^/DBG lscpu: /"
+
 # unsets limit for coredumps size
 ulimit -c unlimited -S
 # sets a coredump file pattern
