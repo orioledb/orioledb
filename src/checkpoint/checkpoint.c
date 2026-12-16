@@ -1305,7 +1305,7 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 		}
 
 		/* Single-process recovery has no workers */
-		for (i = 0; all_done && !*recovery_single_process &&
+		for (i = 0; !*recovery_single_process &&
 			 i < total_recovery_workers; i++)
 		{
 			/* Check for exited recovery workers with temp files */
