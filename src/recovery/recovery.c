@@ -3779,15 +3779,55 @@ static void
 update_undo_loc_flush_completed_number(bool single)
 {
 	uint32		completedNumber;
+	uint32		dbg_main,
+				dbg_pre[8] = {0},
+				dbg_run[8] = {0},
+				dbg_post[8] = {0},
+				dbg_min;
+	int			dbg_pool = recovery_pool_size_guc,
+				dbg_iters = -1;
+	bool		dbg_single = single;
+
+	for (int k = 0; k < dbg_pool && k < 8; k++)
+		dbg_pre[k] = ((volatile RecoveryWorkerPtrs *) worker_ptrs)[k].flushedUndoLocCompletedCheckpointNumber;
 
 	completedNumber = recovery_undo_loc_flush->recoveryMainCompletedCheckpointNumber;
+	dbg_main = completedNumber;
 	if (!single)
 	{
 		int			i;
 
+		dbg_iters = 0;
 		for (i = 0; i < recovery_pool_size_guc; i++)
+		{
 			completedNumber = Min(completedNumber, worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber);
+			if (i < 8)
+				((volatile uint32 *) dbg_run)[i] = completedNumber;
+			dbg_iters++;
+		}
 	}
+
+	/*
+	 * DEBUG: the CI logs show this minimum come out higher than a worker's
+	 * number read right before and after.  Record every read and flag it.
+	 */
+	for (int k = 0; k < dbg_pool && k < 8; k++)
+		dbg_post[k] = ((volatile RecoveryWorkerPtrs *) worker_ptrs)[k].flushedUndoLocCompletedCheckpointNumber;
+	dbg_min = dbg_main;
+	if (!dbg_single)
+		for (int k = 0; k < dbg_pool && k < 8; k++)
+			dbg_min = Min(dbg_min, Min(dbg_pre[k], dbg_post[k]));
+	if (completedNumber > dbg_min ||
+		recovery_undo_loc_flush->completedCheckpointNumber != completedNumber)
+		elog(LOG, "DBG minloop%s result=%u main=%u single=%d/%d pool=%d/%d iters=%d "
+			 "pre=%u,%u,%u run=%u,%u,%u post=%u,%u,%u",
+			 completedNumber > dbg_min ? " MINBUG" : "",
+			 completedNumber, dbg_main, (int) single, (int) dbg_single,
+			 dbg_pool, recovery_pool_size_guc, dbg_iters,
+			 dbg_pre[0], dbg_pre[1], dbg_pre[2],
+			 dbg_run[0], dbg_run[1], dbg_run[2],
+			 dbg_post[0], dbg_post[1], dbg_post[2]);
+
 	if (recovery_undo_loc_flush->completedCheckpointNumber != completedNumber)
 	{
 		StringInfoData buf;
