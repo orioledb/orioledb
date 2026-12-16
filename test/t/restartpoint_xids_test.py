@@ -337,17 +337,30 @@ class RestartpointXidsTest(BaseTest):
 				replica.safe_psql("CHECKPOINT;")
 
 				if crash_restart:
+					since = os.path.getsize(replica.pg_log_file)
 					pid = replica.execute("SELECT pg_backend_pid();")[0][0]
 					os.kill(pid, signal.SIGKILL)
+					# Poll the log, not SELECT 1: a connection can succeed
+					# before the postmaster has reaped the dead child (see
+					# recovery_collation_test._crash_a_backend).
+					for _ in range(300):
+						with open(replica.pg_log_file) as f:
+							f.seek(since)
+							if "Unable to make multiprocess recovery" in f.read(
+							):
+								break
+						time.sleep(0.1)
+					else:
+						with open(replica.pg_log_file) as f:
+							f.seek(since)
+							self.fail("single-process recovery never appeared"
+							          " in the log:\n" + f.read())
 					for _ in range(300):
 						try:
 							replica.execute("SELECT 1;")
 							break
 						except Exception:
 							time.sleep(0.1)
-					with open(replica.pg_log_file) as f:
-						self.assertIn("Unable to make multiprocess recovery",
-						              f.read())
 				else:
 					replica.stop(['-m', 'immediate'])
 					replica.start()
