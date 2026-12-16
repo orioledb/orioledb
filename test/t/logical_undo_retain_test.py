@@ -420,6 +420,120 @@ class LogicalUndoRetainTest(BaseTest):
 		dec.close()
 		ddl.close()
 
+	def floor_moves_on(self, node, consume):
+		"""
+		Churn system undo and let the slot move with consume() until the
+		retain floor passes where the log was at the start.
+		"""
+		with node.connect(autocommit=True) as con:
+			target = self.system_undo(con)[0]
+			for round in range(6):
+				self.churn(con, f'm{round}', 40)
+				# Logs the running xacts that let restart_lsn move.
+				node.safe_psql('postgres', "CHECKPOINT;")
+				consume()
+				consume()
+				if self.system_undo(con)[1] > target:
+					return True
+		return False
+
+	def settle_slot(self, node):
+		self.create_slot(node)
+		for _ in range(5):
+			node.safe_psql('postgres', "CHECKPOINT;")
+			self.decoded(node)
+			if self.slot_retain(node) != 0:
+				break
+		self.assertGreater(self.slot_retain(node), 0, "the slot never settled")
+
+	def test_decoded_slot_releases_undo(self):
+		"""
+		The control for the tests below: a slot that is decoded lets the
+		floor move on.
+		"""
+		node = self.start_node()
+		self.settle_slot(node)
+		self.assertTrue(self.floor_moves_on(node, lambda: self.decoded(node)),
+		                "a decoded slot never let the floor move on")
+
+	@unittest.skip("pg_replication_slot_advance() does not ask "
+	               "slot_ext_retain_hook for a new location")
+	def test_advanced_slot_releases_undo(self):
+		"""
+		pg_replication_slot_advance() moves restart_lsn just like decoding
+		does, so the slot no longer needs what is behind it.
+		"""
+		node = self.start_node()
+		self.settle_slot(node)
+
+		def advance():
+			node.safe_psql(
+			    'postgres', f"SELECT pg_replication_slot_advance("
+			    f"'{SLOT}', pg_current_wal_lsn());")
+
+		def restart_lsn():
+			return node.execute(
+			    f"SELECT restart_lsn - '0/0'::pg_lsn FROM pg_replication_slots "
+			    f"WHERE slot_name = '{SLOT}';")[0][0]
+
+		before = restart_lsn()
+		moved = self.floor_moves_on(node, advance)
+		self.assertGreater(restart_lsn(), before, "restart_lsn never moved")
+		self.assertTrue(moved, "an advanced slot never let the floor move on")
+
+	@unittest.skip("ReplicationSlotsComputeMinExtRetainLocation() counts "
+	               "invalidated slots")
+	def test_invalidated_slot_releases_undo(self):
+		"""
+		A slot invalidated for the WAL it lost can never decode again, so it
+		must not hold system undo for the whole server.
+		"""
+		self.node.append_conf(
+		    'postgresql.conf', "wal_keep_size = 0\n"
+		    "max_slot_wal_keep_size = 1MB\n")
+		node = self.start_node()
+		self.settle_slot(node)
+
+		for i in range(4):
+			node.safe_psql(
+			    'postgres', f"INSERT INTO o_decoded VALUES ({i}, 'x'); "
+			    "SELECT pg_switch_wal();")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		self.assertEqual(
+		    node.execute(f"SELECT wal_status FROM pg_replication_slots "
+		                 f"WHERE slot_name = '{SLOT}';")[0][0], 'lost',
+		    "the slot was not invalidated")
+
+		self.assertTrue(self.floor_moves_on(node, lambda: None),
+		                "an invalidated slot holds the floor forever")
+
+	@unittest.skip("ReplicationSlotsComputeMinExtRetainLocation() counts "
+	               "invalidated slots")
+	def test_invalidated_slot_releases_undo_after_restart(self):
+		"""
+		The same once the invalidated slot is restored at startup: it gets
+		no retain location, and its zero must not pin the floor either.
+		"""
+		self.node.append_conf(
+		    'postgresql.conf', "wal_keep_size = 0\n"
+		    "max_slot_wal_keep_size = 1MB\n")
+		node = self.start_node()
+		self.settle_slot(node)
+
+		for i in range(4):
+			node.safe_psql(
+			    'postgres', f"INSERT INTO o_decoded VALUES ({i}, 'x'); "
+			    "SELECT pg_switch_wal();")
+		node.safe_psql('postgres', "CHECKPOINT;")
+		node.restart()
+		self.assertEqual(
+		    node.execute(f"SELECT wal_status FROM pg_replication_slots "
+		                 f"WHERE slot_name = '{SLOT}';")[0][0], 'lost',
+		    "the slot was not invalidated")
+
+		self.assertTrue(self.floor_moves_on(node, lambda: None),
+		                "an invalidated slot holds the floor forever")
+
 	def test_standby_decodes_with_its_own_slot(self):
 		"""
 		Logical decoding on a standby reads the undo the standby built while
