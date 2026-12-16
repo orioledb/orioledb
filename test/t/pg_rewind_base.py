@@ -167,7 +167,7 @@ class PgRewindBase(BaseTest):
 		               check=True)
 		standby.append_conf(port=port, primary_slot_name='')
 		standby._assign_master(node)
-		return standby
+		return self.trackNode(standby)
 
 	@classmethod
 	def divergence_keys(cls, node, promoted=None):
