@@ -758,7 +758,39 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 	return has_next;
 }
 
-static void
+/*
+ * Attach to the current segment of the shared on-disk downlink array, unless
+ * we already are.  Returns false if the segment is gone.
+ *
+ * A segment is destroyed once every process attached to it has detached, and
+ * a participant only detaches when it has run out of work or stopped early
+ * (a LIMIT, an error).  So a missing segment means the scan is over for us:
+ * no one is left to produce the downlinks, nor to need them.
+ */
+static bool
+attach_downlinks_dsm(BTreeSeqScan *scan)
+{
+	ParallelOScanDesc poscan = scan->poscan;
+
+	if (scan->dsmSeg != NULL &&
+		dsm_segment_handle(scan->dsmSeg) == poscan->dsmHandle)
+		return true;
+
+	if (scan->dsmSeg)
+	{
+		dsm_detach(scan->dsmSeg);
+		scan->dsmSeg = NULL;
+	}
+	if (poscan->dsmHandle != DSM_HANDLE_INVALID)
+		scan->dsmSeg = dsm_attach(poscan->dsmHandle);
+
+	return scan->dsmSeg != NULL;
+}
+
+/*
+ * Returns false if the shared array is gone, see attach_downlinks_dsm().
+ */
+static bool
 add_on_disk_downlink(BTreeSeqScan *scan, uint64 downlink, CommitSeqNo csn,
 					 bool fullyInRange)
 {
@@ -777,6 +809,7 @@ add_on_disk_downlink(BTreeSeqScan *scan, uint64 downlink, CommitSeqNo csn,
 		scan->diskDownlinks[scan->downlinksCount].csn = csn;
 		scan->diskDownlinks[scan->downlinksCount].fullyInRange = fullyInRange;
 		scan->downlinksCount++;
+		return true;
 	}
 	else
 	{
@@ -789,12 +822,10 @@ add_on_disk_downlink(BTreeSeqScan *scan, uint64 downlink, CommitSeqNo csn,
 			LWLockAcquire(&poscan->downlinksPublish, LW_SHARED);
 
 			/* Re-attach to DSM if it was reallocated */
-			if (scan->dsmSeg == NULL ||
-				dsm_segment_handle(scan->dsmSeg) != poscan->dsmHandle)
+			if (!attach_downlinks_dsm(scan))
 			{
-				if (scan->dsmSeg)
-					dsm_detach(scan->dsmSeg);
-				scan->dsmSeg = dsm_attach(poscan->dsmHandle);
+				LWLockRelease(&poscan->downlinksPublish);
+				return false;
 			}
 
 			index = pg_atomic_fetch_add_u64(&poscan->downlinksCount, 1);
@@ -806,7 +837,7 @@ add_on_disk_downlink(BTreeSeqScan *scan, uint64 downlink, CommitSeqNo csn,
 				shared[index].csn = csn;
 				shared[index].fullyInRange = fullyInRange;
 				LWLockRelease(&poscan->downlinksPublish);
-				return;
+				return true;
 			}
 
 			/* Over capacity: undo increment, grow under exclusive lock */
@@ -908,36 +939,28 @@ switch_to_disk_scan(BTreeSeqScan *scan)
 			uint64		count = pg_atomic_read_u64(&poscan->downlinksCount);
 
 			/* Re-attach to DSM if it was reallocated */
-			if (scan->dsmSeg == NULL ||
-				dsm_segment_handle(scan->dsmSeg) != poscan->dsmHandle)
+			if (attach_downlinks_dsm(scan))
 			{
-				if (scan->dsmSeg)
-					dsm_detach(scan->dsmSeg);
-				scan->dsmSeg = dsm_attach(poscan->dsmHandle);
-			}
+				if (count > 0)
+				{
+					qsort(dsm_segment_address(scan->dsmSeg), count,
+						  sizeof(BTreeSeqScanDiskDownlink), cmp_downlinks);
+				}
 
-			if (count > 0)
-			{
-				qsort(dsm_segment_address(scan->dsmSeg), count,
-					  sizeof(BTreeSeqScanDiskDownlink), cmp_downlinks);
+				pg_atomic_write_u64(&poscan->downlinkIndex, 0);
+				pg_write_barrier();
+				poscan->flags |= O_PARALLEL_DOWNLINKS_SORTED;
 			}
-
-			pg_atomic_write_u64(&poscan->downlinkIndex, 0);
-			pg_write_barrier();
-			poscan->flags |= O_PARALLEL_DOWNLINKS_SORTED;
 		}
 
 		LWLockRelease(&poscan->downlinksPublish);
 
-		/* Ensure attached to current DSM for disk scan phase */
-		if (poscan->dsmHandle &&
-			(scan->dsmSeg == NULL ||
-			 dsm_segment_handle(scan->dsmSeg) != poscan->dsmHandle))
-		{
-			if (scan->dsmSeg)
-				dsm_detach(scan->dsmSeg);
-			scan->dsmSeg = dsm_attach(poscan->dsmHandle);
-		}
+		/*
+		 * Ensure attached to current DSM for disk scan phase.  If it is gone,
+		 * dsmSeg stays NULL and load_next_disk_leaf_page() ends the scan.
+		 */
+		if (poscan->dsmHandle != DSM_HANDLE_INVALID)
+			(void) attach_downlinks_dsm(scan);
 	}
 }
 
@@ -2178,6 +2201,7 @@ iterate_internal_page(BTreeSeqScan *scan)
 	while (get_next_downlink(scan, &downlink, &scan->keyRangeLow, &scan->keyRangeHigh))
 	{
 		bool		valid_downlink = true;
+		bool		published;
 
 		/*
 		 * Check if this downlink's key range overlaps the scan's
@@ -2293,8 +2317,9 @@ iterate_internal_page(BTreeSeqScan *scan)
 					return true;
 				}
 
-				add_on_disk_downlink(scan, downlink, scan->context.imgReadCsn,
-									 scan->pageFullyInRange);
+				published = add_on_disk_downlink(scan, downlink,
+												 scan->context.imgReadCsn,
+												 scan->pageFullyInRange);
 
 				/*
 				 * Stay a writer until the downlink is in the shared array:
@@ -2303,6 +2328,10 @@ iterate_internal_page(BTreeSeqScan *scan)
 				 */
 				if (scan->poscan)
 					pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
+
+				/* The shared array is gone: the scan is over for us. */
+				if (!published)
+					break;
 			}
 			else if (DOWNLINK_IS_IN_MEMORY(downlink))
 			{
@@ -2440,7 +2469,13 @@ load_next_disk_leaf_page(BTreeSeqScan *scan)
 		}
 		else
 		{
-			uint64		index = pg_atomic_fetch_add_u64(&poscan->downlinkIndex, 1);
+			uint64		index;
+
+			/* The shared array is gone: nothing is left to read. */
+			if (scan->dsmSeg == NULL)
+				return false;
+
+			index = pg_atomic_fetch_add_u64(&poscan->downlinkIndex, 1);
 
 			if (index >= pg_atomic_read_u64(&poscan->downlinksCount))
 			{
@@ -2678,6 +2713,18 @@ init_btree_seq_scan(BTreeSeqScan *scan)
 			pg_read_barrier();
 			if (poscan->dsmHandle)
 				scan->dsmSeg = dsm_attach(poscan->dsmHandle);
+
+			/*
+			 * The leader, and everyone else who attached, are done and the
+			 * segment is destroyed, see attach_downlinks_dsm().  Joining now
+			 * would only find an empty scan.
+			 */
+			if (scan->dsmSeg == NULL)
+			{
+				scan->status = BTreeSeqScanFinished;
+				scan->initialized = true;
+				return;
+			}
 		}
 
 		elog(DEBUG3, "init_btree_seq_scan. %s %d started", poscan ? "Parallel worker" : "Worker", scan->workerNumber);
