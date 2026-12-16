@@ -80,6 +80,8 @@ base_ref=$(jq -r '.base.ref' <<< "$pr_json")
 merge_sha=$(jq -r '.merge_commit_sha' <<< "$pr_json")
 title=$(jq -r '.title' <<< "$pr_json")
 pr_url=$(jq -r '.html_url' <<< "$pr_json")
+# Who merged it reviews its backpatch, unless that is a bot or unknown.
+reviewer=$(jq -r 'select(.merged_by.type == "User") | .merged_by.login' <<< "$pr_json")
 
 if [ "$merged" != "true" ]; then
 	echo "Pull request #$PR_NUMBER is not merged: nothing to backpatch."
@@ -264,6 +266,11 @@ for release in $(stable_branch); do
 	fi
 	gh_retry gh pr edit "$url" --repo "$GH_REPO" --add-label "$labels" > /dev/null ||
 		echo "::warning::could not label $url"
+	# Only for a new pull request: a request would dismiss a review done.
+	if [ -n "$reviewer" ] && [ -z "$existing" ]; then
+		gh_retry gh pr edit "$url" --repo "$GH_REPO" --add-reviewer "$reviewer" > /dev/null ||
+			echo "::warning::could not request a review of $url from $reviewer"
+	fi
 	if [ -n "$draft" ] && [ -n "$existing" ]; then
 		gh_retry gh pr ready "$url" --repo "$GH_REPO" --undo > /dev/null 2>&1 || true
 	fi

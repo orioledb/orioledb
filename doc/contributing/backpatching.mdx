@@ -73,7 +73,8 @@ The **Backpatch** workflow runs on the push that merges a pull request into
   order. Their authors are kept, and the message gets the line
   `This commit was automatically created by backpatch workflow.`;
 - opens a pull request `[<release>] <title>` into the release branch, labeled
-  `backpatch`.
+  `backpatch`, and requests a review from whoever merged the original pull
+  request.
 
 The workflow also comments on the original pull request with the backpatch
 pull request.
