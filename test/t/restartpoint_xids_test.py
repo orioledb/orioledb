@@ -3,6 +3,7 @@
 
 import glob
 import os
+import re
 import struct
 import threading
 import time
@@ -25,6 +26,24 @@ def dbg_save_dir():
 
 
 class RestartpointXidsTest(BaseTest):
+
+	def xid_count_known(self, node, fname, count):
+		"""13 records, or the known cut: the restartpoint stopped waiting
+		before the startup process finished its (up to 4) records."""
+		if count == 13:
+			return True
+		if count < 9:
+			return False
+		chkp = os.path.basename(fname)[:-4]
+		main = req = None
+		with open(os.path.join(node.base_dir, 'logs', 'postgresql.log'),
+		          errors='replace') as f:
+			for line in f:
+				m = re.search(r'DBG wait chkp=%s end: completed=\d+ '
+				              r'req=(\d+) main=(\d+)' % chkp, line)
+				if m:
+					req, main = int(m.group(1)), int(m.group(2))
+		return main is not None and main < req
 
 	def xid_file(self, node):
 		"""The newest xid file of a node, as (count, [oxid, ...], size)."""
@@ -101,8 +120,7 @@ class RestartpointXidsTest(BaseTest):
 				      (mname, mcount, sorted(set(moxids)), msize))
 				print("# standby %s: count=%d oxids=%s size=%d" %
 				      (rname, rcount, sorted(set(roxids)), rsize))
-				# 9 = the startup process's records missing: known, harmless.
-				if rcount not in (9, 13):
+				if not self.xid_count_known(replica, rname, rcount):
 					import shutil
 					dst = os.path.join(dbg_save_dir(),
 					                   'dbg-inprogress-%d' % os.getpid())
@@ -304,7 +322,7 @@ class RestartpointXidsTest(BaseTest):
 
 				fname, count, oxids, size = self.xid_file(replica)
 				self.dump_xid_recs(replica)
-				if count not in (9, 13):
+				if not self.xid_count_known(replica, fname, count):
 					import shutil
 					dst = os.path.join(dbg_save_dir(),
 					                   'dbg-mismatch-%d' % os.getpid())
