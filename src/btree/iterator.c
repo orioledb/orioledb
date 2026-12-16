@@ -622,7 +622,8 @@ o_btree_find_tuples_finish(BTreeIterator *it)
 /*
  * Check if there is a matching tuple modified by us on the given location on
  * the page.  A callback may accept it, reject it and continue into page undo,
- * or reject it and set callbackStop to end the lookup.
+ * or reject it and set callbackStop to end the lookup.  callbackStop is also
+ * set when our deletion or the tuple's undo chain gives the final result.
  */
 static OTuple
 fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
@@ -659,6 +660,22 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			if (!XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo) &&
 				XACT_INFO_OXID_IS_CURRENT(tupHdr.xactInfo))
 			{
+				/*
+				 * A change made by the snapshot's own command is invisible to
+				 * it.  The page image from undo may predate our earlier
+				 * commands, so take the version from this tuple's undo chain.
+				 */
+				if (!cb && !IS_SYS_TREE_OIDS(desc->oids) &&
+					oSnapshot->csn != COMMITSEQNO_MAX_NORMAL &&
+					undo_location_get_command(UndoLocationGetValue(tupHdr.undoLocation)) >= oSnapshot->cid)
+				{
+					*callbackStop = true;
+					if (deleted)
+						*deleted = (tupHdrPtr->deleted != BTreeLeafTupleNonDeleted);
+					return o_find_tuple_version(desc, p, loc, oSnapshot,
+												out_csn, mcxt, NULL, NULL);
+				}
+
 				if (out_csn)
 					*out_csn = COMMITSEQNO_INPROGRESS;
 				if (deleted)
@@ -694,6 +711,8 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 				}
 				else
 				{
+					/* Our deletion overrides the page image too */
+					*callbackStop = true;
 					O_TUPLE_SET_NULL(result);
 					/* cppcheck-suppress uninitvar */
 					return result;

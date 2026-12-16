@@ -313,10 +313,146 @@ SELECT array_agg(i3), array_agg(i2)
  {1001,1001} | {1,2}
 (1 row)
 
+-- A subquery in RETURNING must not see the current command's own write,
+-- even when the write compacts the leaf page.  The deleted rows leave room to
+-- compact the page instead of splitting it.
+CREATE TABLE o_own_write (id int PRIMARY KEY, version text, pad text)
+	USING orioledb;
+ALTER TABLE o_own_write ALTER COLUMN pad SET STORAGE PLAIN;
+CREATE FUNCTION o_own_write_reset() RETURNS void AS $$
+BEGIN
+	TRUNCATE o_own_write;
+	INSERT INTO o_own_write
+		SELECT i, 'v1', repeat(md5(i::text), 7) FROM generate_series(1, 200) i;
+	DELETE FROM o_own_write WHERE id BETWEEN 2 AND 10;
+END
+$$ LANGUAGE plpgsql;
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+UPDATE o_own_write SET version = 'v2', pad = repeat(md5('new'), 45)
+	WHERE id = 1
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | version | old 
+----+---------+-----
+  1 | v2      | v1
+(1 row)
+
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+UPDATE o_own_write SET version = 'v2', pad = repeat(md5('new'), 45)
+	WHERE id = 1
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o
+		 WHERE o.id = ANY(ARRAY[o_own_write.id])) old;
+ id | version | old 
+----+---------+-----
+  1 | v2      | v1
+(1 row)
+
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+SET enable_seqscan = off;
+SET enable_indexscan = off;
+UPDATE o_own_write SET version = 'v2', pad = repeat(md5('new'), 45)
+	WHERE id = 1
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | version | old 
+----+---------+-----
+  1 | v2      | v1
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_indexscan;
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+INSERT INTO o_own_write VALUES (1, 'v2', repeat(md5('new'), 45))
+	ON CONFLICT (id) DO UPDATE SET version = 'v2', pad = excluded.pad
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | version | old 
+----+---------+-----
+  1 | v2      | v1
+(1 row)
+
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+INSERT INTO o_own_write VALUES (5, 'v2', repeat(md5('new'), 75))
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | version | old 
+----+---------+-----
+  5 | v2      | 
+(1 row)
+
+-- The page image may predate the transaction's earlier commands, which stay
+-- visible, deletions included.
+SELECT o_own_write_reset();
+ o_own_write_reset 
+-------------------
+ 
+(1 row)
+
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM o_own_write;
+ count 
+-------
+   191
+(1 row)
+
+UPDATE o_own_write SET version = 'v2', pad = repeat(md5('new'), 45)
+	WHERE id = 1;
+UPDATE o_own_write SET version = 'v3', pad = repeat(md5('new'), 60)
+	WHERE id = 1
+	RETURNING id, version,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | version | old 
+----+---------+-----
+  1 | v3      | v2
+(1 row)
+
+DELETE FROM o_own_write WHERE id = 1
+	RETURNING id,
+		(SELECT o.version FROM o_own_write o WHERE o.id = o_own_write.id) old;
+ id | old 
+----+-----
+  1 | v3
+(1 row)
+
+SELECT id, version FROM o_own_write WHERE id = 1;
+ id | version 
+----+---------
+(0 rows)
+
+COMMIT;
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to 2 other objects
+NOTICE:  drop cascades to 3 other objects
 DETAIL:  drop cascades to table o_test_subquery
 drop cascades to table t
+drop cascades to table o_own_write
 DROP SCHEMA subquery CASCADE;
-NOTICE:  drop cascades to function smart_explain(text)
+NOTICE:  drop cascades to 2 other objects
+DETAIL:  drop cascades to function smart_explain(text)
+drop cascades to function o_own_write_reset()
 RESET search_path;
