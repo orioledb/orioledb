@@ -207,6 +207,7 @@ pg_stopevents(PG_FUNCTION_ARGS)
 		Datum	   *elems;
 		ListCell   *lc;
 		int			j;
+		char		local_condition[QUERY_BUFFER_SIZE];
 
 		SpinLockAcquire(&event->lock);
 		if (!event->enabled)
@@ -214,8 +215,13 @@ pg_stopevents(PG_FUNCTION_ARGS)
 			SpinLockRelease(&event->lock);
 			continue;
 		}
+		ASAN_UNPOISON_MEMORY_REGION(local_condition, QUERY_BUFFER_SIZE);
+		memcpy(local_condition, event->condition,
+			   VARSIZE_ANY(&event->condition));
+		SpinLockRelease(&event->lock);
+
 		values[0] = PointerGetDatum(cstring_to_text(stopeventnames[i]));
-		values[1] = PointerGetDatum(&event->condition);
+		values[1] = PointerGetDatum(local_condition);
 
 		SpinLockAcquire(&event->cv.mutex);
 		proclist_foreach_modify(iter, &event->cv.wakeup, cvWaitLink)
@@ -236,7 +242,6 @@ pg_stopevents(PG_FUNCTION_ARGS)
 		values[2] = PointerGetDatum(construct_array(elems, list_length(waiters), INT4OID, 4, true, 'i'));
 
 		tuplestore_putvalues(tupstore, tupdesc, values, nulls);
-		SpinLockRelease(&event->lock);
 	}
 	PG_RETURN_VOID();
 }
@@ -318,6 +323,7 @@ static bool
 check_stopevent_condition(StopEvent *event, Jsonb *params)
 {
 	Datum		res;
+	char		local_condition[QUERY_BUFFER_SIZE];
 
 	SpinLockAcquire(&event->lock);
 	if (!event->enabled)
@@ -325,14 +331,15 @@ check_stopevent_condition(StopEvent *event, Jsonb *params)
 		SpinLockRelease(&event->lock);
 		return false;
 	}
+	ASAN_UNPOISON_MEMORY_REGION(local_condition, QUERY_BUFFER_SIZE);
+	memcpy(local_condition, event->condition, VARSIZE_ANY(&event->condition));
+	SpinLockRelease(&event->lock);
 
 	res = DirectFunctionCall4(jsonb_path_match,
 							  PointerGetDatum(params),
-							  PointerGetDatum(&event->condition),
+							  PointerGetDatum(local_condition),
 							  PointerGetDatum(make_process_params()),
 							  BoolGetDatum(false));
-
-	SpinLockRelease(&event->lock);
 
 	return DatumGetBool(res);
 }
