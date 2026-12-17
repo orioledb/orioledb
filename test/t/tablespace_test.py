@@ -306,3 +306,84 @@ class TablespaceTest(BaseTest):
 		node.safe_psql('postgres', "DROP TABLE o_trunc_target;")
 		node.safe_psql('postgres', "DROP TABLESPACE ots;")
 		node.stop()
+
+	def _pk_warning(self, err, table):
+		return (f'primary key of orioledb table "{table}" is not stored '
+		        'in tablespace "ots"').encode() in err
+
+	def test_pk_tablespace_warning_temp_table_same_name(self):
+		"""
+		A temp table of the same name must not hide the new table from the
+		primary key tablespace check.  A search over search_path finds
+		pg_temp first.  The search got a qualified name only when PostgreSQL
+		filled it in on the statement itself: a cached plan (PL/pgSQL,
+		extended protocol) runs a copy, and IF NOT EXISTS was checked before
+		the table was created.
+		"""
+		tbsp_dir = tempfile.mkdtemp(prefix='oriole_pk_ts_temp_')
+		self.addCleanup(shutil.rmtree, tbsp_dir, ignore_errors=True)
+
+		node = self.node
+		node.start()
+		node.safe_psql('postgres', "CREATE EXTENSION orioledb;")
+		node.safe_psql('postgres',
+		               f"CREATE TABLESPACE ots LOCATION '{tbsp_dir}';")
+
+		rc, _, err = node.psql(
+		    'postgres', """
+			CREATE TEMP TABLE o_plpgsql (id int);
+			DO $$
+			BEGIN
+				CREATE TABLE o_plpgsql (id int PRIMARY KEY)
+					USING orioledb TABLESPACE ots;
+			END
+			$$;
+		""")
+		self.assertEqual(rc, 0, err)
+		self.assertTrue(self._pk_warning(err, 'o_plpgsql'), err)
+
+		rc, _, err = node.psql(
+		    'postgres', """
+			CREATE TEMP TABLE o_if_not_exists (id int);
+			CREATE TABLE IF NOT EXISTS o_if_not_exists (id int PRIMARY KEY)
+				USING orioledb TABLESPACE ots;
+		""")
+		self.assertEqual(rc, 0, err)
+		self.assertTrue(self._pk_warning(err, 'o_if_not_exists'), err)
+		node.stop()
+
+	def test_pk_tablespace_warning_only_parent(self):
+		"""
+		ALTER TABLE ONLY on a partitioned table does not touch its
+		partitions, so it must not warn about them.
+		"""
+		tbsp_dir = tempfile.mkdtemp(prefix='oriole_pk_ts_only_')
+		self.addCleanup(shutil.rmtree, tbsp_dir, ignore_errors=True)
+
+		node = self.node
+		node.start()
+		node.safe_psql('postgres', "CREATE EXTENSION orioledb;")
+		node.safe_psql('postgres',
+		               f"CREATE TABLESPACE ots LOCATION '{tbsp_dir}';")
+		node.safe_psql(
+		    'postgres', """
+			CREATE TABLE o_parent (id int NOT NULL) PARTITION BY RANGE (id);
+			CREATE TABLE o_part PARTITION OF o_parent FOR VALUES FROM (0) TO (10)
+				USING orioledb TABLESPACE ots;
+			ALTER TABLE o_part ADD PRIMARY KEY (id);
+		""")
+
+		rc, _, err = node.psql(
+		    'postgres', "ALTER TABLE ONLY o_parent ADD PRIMARY KEY (id);")
+		self.assertEqual(rc, 0, err)
+		self.assertFalse(self._pk_warning(err, 'o_part'), err)
+
+		# Without ONLY the partition gets the primary key: warn
+		rc, _, err = node.psql(
+		    'postgres', """
+			ALTER TABLE o_parent DROP CONSTRAINT o_parent_pkey;
+			ALTER TABLE o_parent ADD PRIMARY KEY (id);
+		""")
+		self.assertEqual(rc, 0, err)
+		self.assertTrue(self._pk_warning(err, 'o_part'), err)
+		node.stop()

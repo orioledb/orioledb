@@ -131,6 +131,14 @@ typedef struct
 	Oid			dst_datoid;
 } createdb_params;
 
+/* Which tables o_check_pk_tablespace() checks for the names it gets */
+typedef enum
+{
+	O_PK_CHECK_TABLES,			/* the named tables */
+	O_PK_CHECK_PARTITIONS,		/* the named tables and their partitions */
+	O_PK_CHECK_CREATED,			/* the table CREATE TABLE made */
+} OPkCheckScope;
+
 static ProcessUtility_hook_type next_ProcessUtility_hook = NULL;
 static object_access_hook_type old_objectaccess_hook = NULL;
 
@@ -186,6 +194,8 @@ static void o_copy_orioledb_template(Oid src_dboid, Oid dst_dboid);
 static void o_validate_replica_identity(Relation rel, ReplicaIdentityStmt *stmt);
 static void o_process_added_column(AlterTableCmd *cmd);
 static void o_check_movedb(const AlterDatabaseStmt *stmt, movedb_params *movedb);
+static List *o_pk_tablespace_targets(Node *utilityStmt, OPkCheckScope *scope);
+static void o_check_pk_tablespace(List *targets, OPkCheckScope scope);
 static void o_movedb_failure_callback(int code, Datum arg);
 static void o_createdb_failure_callback(int code, Datum arg);
 
@@ -995,6 +1005,193 @@ o_cic_is_native_index(Relation rel, IndexStmt *stmt)
 	return native;
 }
 
+/*
+ * The table data lives in the primary key tree, which is placed by its own
+ * tablespace (USING INDEX TABLESPACE), not by the table's TABLESPACE clause.
+ * Changing that would break existing instances, so only warn when the table
+ * has an explicit tablespace and its primary key has none: an explicit
+ * primary key tablespace means the user chose the placement.
+ *
+ * The check runs after the statement, because the primary key can come from
+ * LIKE or a partitioned parent.  Decide beforehand which tables are relevant,
+ * if any: statements that may leave a primary key away from the table.
+ */
+static void
+o_scan_pk_constraint(Node *elt, bool *has_pk, bool *pk_placed)
+{
+	List	   *constraints = NIL;
+	ListCell   *lc;
+
+	if (IsA(elt, ColumnDef))
+		constraints = ((ColumnDef *) elt)->constraints;
+	else if (IsA(elt, Constraint))
+		constraints = list_make1(elt);
+
+	foreach(lc, constraints)
+	{
+		Constraint *con = (Constraint *) lfirst(lc);
+
+		if (con->contype != CONSTR_PRIMARY)
+			continue;
+		*has_pk = true;
+		if (con->indexspace != NULL)
+			*pk_placed = true;
+	}
+}
+
+/*
+ * Look up the table of CREATE TABLE in the namespace it is created in.  A
+ * search over search_path finds a temp table of the same name first: the
+ * name is unqualified when the table does not exist yet (IF NOT EXISTS) or
+ * when a cached plan ran a copy of the statement.
+ */
+static Oid
+o_created_relid(const RangeVar *relation)
+{
+	return get_relname_relid(relation->relname,
+							 RangeVarGetCreationNamespace(relation));
+}
+
+static List *
+o_pk_tablespace_targets(Node *utilityStmt, OPkCheckScope *scope)
+{
+	List	   *targets = NIL;
+	ListCell   *lc;
+
+	*scope = O_PK_CHECK_TABLES;
+
+	if (IsA(utilityStmt, CreateStmt))
+	{
+		CreateStmt *stmt = (CreateStmt *) utilityStmt;
+		bool		has_pk = false;
+		bool		pk_placed = false;
+
+		if (stmt->if_not_exists &&
+			OidIsValid(o_created_relid(stmt->relation)))
+			return NIL;
+
+		*scope = O_PK_CHECK_CREATED;
+
+		foreach(lc, stmt->tableElts)
+			o_scan_pk_constraint((Node *) lfirst(lc), &has_pk, &pk_placed);
+
+		/* A new table may get its primary key from LIKE or a parent */
+		if (!pk_placed)
+			targets = list_make1(stmt->relation);
+	}
+	else if (IsA(utilityStmt, AlterTableStmt) &&
+			 ((AlterTableStmt *) utilityStmt)->objtype == OBJECT_TABLE)
+	{
+		AlterTableStmt *stmt = (AlterTableStmt *) utilityStmt;
+		bool		check_rel = false;
+
+		foreach(lc, stmt->cmds)
+		{
+			AlterTableCmd *cmd = lfirst_node(AlterTableCmd, lc);
+			bool		has_pk = false;
+			bool		pk_placed = false;
+
+			switch (cmd->subtype)
+			{
+				case AT_AddConstraint:
+				case AT_AddColumn:
+					o_scan_pk_constraint(cmd->def, &has_pk, &pk_placed);
+					if (has_pk && !pk_placed)
+					{
+						check_rel = true;
+
+						/* ONLY leaves the partitions as they are */
+						if (stmt->relation->inh)
+						{
+							*scope = O_PK_CHECK_PARTITIONS;
+						}
+					}
+					break;
+				case AT_SetTableSpace:
+					check_rel = true;
+					break;
+				case AT_AttachPartition:
+					targets = lappend(targets,
+									  castNode(PartitionCmd, cmd->def)->name);
+					*scope = O_PK_CHECK_PARTITIONS;
+					break;
+				default:
+					break;
+			}
+		}
+		if (check_rel)
+			targets = lcons(stmt->relation, targets);
+	}
+
+	return targets;
+}
+
+static void
+o_check_rel_pk_tablespace(Oid relid)
+{
+	Relation	rel = relation_open(relid, AccessShareLock);
+	Oid			table_spc = rel->rd_rel->reltablespace;
+
+	if (rel->rd_rel->relkind == RELKIND_RELATION && is_orioledb_rel(rel) &&
+		OidIsValid(table_spc))
+	{
+		Oid			pk_oid;
+
+#if PG_VERSION_NUM >= 180000
+		pk_oid = RelationGetPrimaryKeyIndex(rel, false);
+#else
+		pk_oid = RelationGetPrimaryKeyIndex(rel);
+#endif
+
+		if (OidIsValid(pk_oid) && !OidIsValid(get_rel_tablespace(pk_oid)))
+			ereport(WARNING,
+					(errmsg("primary key of orioledb table \"%s\" is not stored in tablespace \"%s\"",
+							RelationGetRelationName(rel),
+							get_tablespace_name(table_spc)),
+					 errhint("Use USING INDEX TABLESPACE %s for the primary key, or ALTER INDEX ... SET TABLESPACE %s.",
+							 quote_identifier(get_tablespace_name(table_spc)),
+							 quote_identifier(get_tablespace_name(table_spc)))));
+	}
+
+	relation_close(rel, AccessShareLock);
+}
+
+static void
+o_check_pk_tablespace(List *targets, OPkCheckScope scope)
+{
+	ListCell   *lc;
+
+	foreach(lc, targets)
+	{
+		RangeVar   *relation = (RangeVar *) lfirst(lc);
+		Oid			relid;
+
+		if (scope == O_PK_CHECK_CREATED)
+		{
+			relid = o_created_relid(relation);
+		}
+		else
+		{
+			relid = RangeVarGetRelid(relation, NoLock, true);
+		}
+
+		if (!OidIsValid(relid))
+			continue;
+
+		/* Partitioned tables hold no data: check the partitions instead */
+		if (scope == O_PK_CHECK_PARTITIONS &&
+			get_rel_relkind(relid) == RELKIND_PARTITIONED_TABLE)
+		{
+			ListCell   *lc2;
+
+			foreach(lc2, find_all_inheritors(relid, AccessShareLock, NULL))
+				o_check_rel_pk_tablespace(lfirst_oid(lc2));
+		}
+		else
+			o_check_rel_pk_tablespace(relid);
+	}
+}
+
 static void
 orioledb_utility_command(PlannedStmt *pstmt,
 						 const char *queryString,
@@ -1008,6 +1205,8 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	bool		isTopLevel = (context == PROCESS_UTILITY_TOPLEVEL);
 	ParseState *pstate;
 	bool		call_next = true;
+	List	   *pk_tablespace_targets;
+	OPkCheckScope pk_tablespace_scope;
 
 	/*
 	 * First use of this database after a cross-major restart: rewrite the
@@ -1768,6 +1967,9 @@ orioledb_utility_command(PlannedStmt *pstmt,
 		call_next = false;
 	}
 
+	pk_tablespace_targets = o_pk_tablespace_targets(pstmt->utilityStmt,
+													&pk_tablespace_scope);
+
 	if (call_next)
 	{
 		if (next_ProcessUtility_hook)
@@ -1783,6 +1985,8 @@ orioledb_utility_command(PlannedStmt *pstmt,
 	}
 
 	in_cluster_rebuild = false;
+
+	o_check_pk_tablespace(pk_tablespace_targets, pk_tablespace_scope);
 
 	if (IsA(pstmt->utilityStmt, ReindexStmt))
 	{
