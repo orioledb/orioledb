@@ -370,7 +370,12 @@ class RestartpointXidsTest(BaseTest):
 				# isn't skipped.
 				master.safe_psql("CHECKPOINT;")
 				self.catchup_orioledb(replica)
+				since = os.path.getsize(replica.pg_log_file)
 				replica.stop()
+				with open(replica.pg_log_file) as f:
+					f.seek(since)
+					self.assertNotIn("restartpoint postponed", f.read(),
+					                 "the shutdown restartpoint was refused")
 				replica.start()
 				self.catchup_orioledb(replica)
 
