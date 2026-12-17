@@ -137,6 +137,34 @@ class BtreePrefetchTest(BaseTest):
 	def test_prefetch_backend_exit_releases_buffers(self):
 		self.interrupt_parked_scan('pg_terminate_backend')
 
+	def test_prefetch_concurrent_scans(self):
+		"""
+		Multiple backends scanning with prefetch contend for the shared
+		pool (16 buffers, each backend wants up to 16).  All must get
+		correct results and release their buffers.
+		"""
+		node = self.node
+		self.make_table()
+		expected = (ROWS, ROWS * (ROWS + 1) // 2, ROWS * 128)
+		n_backends = 4
+		connections = [node.connect() for _ in range(n_backends)]
+		scanners = []
+		for con in connections:
+			con.execute("SET orioledb.btree_prefetch_depth = 16;")
+			t = ThreadQueryExecutor(
+			    con, "SELECT count(*), sum(id::bigint), sum(length(v)) "
+			    "FROM o_prefetch;")
+			scanners.append(t)
+		for t in scanners:
+			t.start()
+		for t in scanners:
+			result = t.join()
+			self.assertEqual(result[0], expected)
+		for con in connections:
+			con.close()
+		self.assertEqual(self.held(), 0)
+		node.stop()
+
 	def test_prefetch_checksum_failure(self):
 		"""
 		A page read through an io worker gets its checksum verified like a
@@ -155,8 +183,10 @@ class BtreePrefetchTest(BaseTest):
 		                    str(relnode))
 		files = sorted(glob.glob(path))
 		self.assertTrue(files, f"no data file matched {path}")
+		BLCKSZ = 8192
 		with open(files[-1], 'r+b') as f:
-			f.seek(16000)
+			# Corrupt data area of the second page
+			f.seek(BLCKSZ + 64)
 			f.write(struct.pack('<Q', 0xDEADBEEF))
 
 		node.start()
