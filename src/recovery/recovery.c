@@ -3786,7 +3786,12 @@ update_undo_loc_flush_completed_number(bool single)
 		int			i;
 
 		for (i = 0; i < recovery_pool_size_guc; i++)
-			completedNumber = Min(completedNumber, worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber);
+		{
+			/* DEBUG: read the shared number once, Min() would read it twice */
+			uint32		workerNumber = *(volatile uint32 *) &worker_ptrs[i].flushedUndoLocCompletedCheckpointNumber;
+
+			completedNumber = Min(completedNumber, workerNumber);
+		}
 	}
 	if (recovery_undo_loc_flush->completedCheckpointNumber != completedNumber)
 	{
