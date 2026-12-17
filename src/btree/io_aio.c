@@ -284,6 +284,7 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 	otd->relnode = desc->oids.relnode;
 	otd->tablespace = desc->oids.spcoid;
 	otd->chkpNum = chkpNum;
+	Assert(segno <= PG_UINT16_MAX);
 	otd->segno = (uint16) segno;
 	otd->index_type = (uint8) desc->type;
 	otd->nblocks = (uint8) nblocks;
@@ -794,13 +795,12 @@ btree_prefetch_ring_consume(BTreePrefetchRing *ring,
 			}
 			memcpy(dest, prefetch_slot_buffer(ring, idx), ORIOLEDB_BLCKSZ);
 		}
-		prefetch_slot_clear(slot);
-
 		if (aioResult.status == PGAIO_RS_UNKNOWN)
 			elog(ERROR, "orioledb async read finished with no result");
 		if (aioResult.status != PGAIO_RS_OK)
 			pgaio_result_report(aioResult, &slot->ret.target_data, ERROR);
 
+		prefetch_slot_clear(slot);
 		*result_out = btree_finish_plain_page_read(dest);
 	}
 	else if (slot->state == PREFETCH_SLOT_DONE)
@@ -812,10 +812,12 @@ btree_prefetch_ring_consume(BTreePrefetchRing *ring,
 	else
 	{
 		FileExtent	extent;
+		uint64		downlink;
 
 		Assert(slot->state == PREFETCH_SLOT_DEFERRED);
+		downlink = slot->downlink;
 		prefetch_slot_clear(slot);
-		*result_out = read_page_from_disk(desc, dest, slot->downlink, &extent);
+		*result_out = read_page_from_disk(desc, dest, downlink, &extent);
 	}
 
 	return true;

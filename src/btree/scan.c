@@ -1829,15 +1829,26 @@ seq_scan_past_range(BTreeSeqScan *scan)
 }
 
 /*
- * Apply undo down to the scan snapshot's CSN to an on-disk leaf page just
- * read into scan->leafImg, and fail if the read did.  The page comes either
- * from read_disk_leaf_into_img() or from the prefetch ring.
+ * Validate, apply undo down to the scan snapshot's CSN, and fire the scan
+ * stopevent for an on-disk leaf page just read into scan->leafImg.  The page
+ * comes either from read_disk_leaf_into_img() or from the prefetch ring.
  */
 static void
 finish_disk_leaf_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn,
 					 OReadPageResult read_result)
 {
 	BTreePageHeader *header = (BTreePageHeader *) scan->leafImg;
+
+	if (read_result != OReadPageResultOk)
+	{
+		if (read_result == OReadPageResultChecksumFailed)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("invalid leaf page with file offset " UINT64_FORMAT " read from disk",
+							DOWNLINK_GET_DISK_OFF(downlinkLoc))));
+		else
+			elog(ERROR, "can not read leaf page from disk");
+	}
 
 	/*
 	 * Only a normal csn asks for a historical image.  COMMITSEQNO_INPROGRESS
@@ -1852,17 +1863,6 @@ finish_disk_leaf_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn,
 
 	STOPEVENT(STOPEVENT_SCAN_DISK_PAGE,
 			  btree_page_stopevent_params(scan->desc, scan->leafImg));
-
-	if (read_result != OReadPageResultOk)
-	{
-		if (read_result == OReadPageResultChecksumFailed)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("invalid leaf page with file offset " UINT64_FORMAT " read from disk",
-							DOWNLINK_GET_DISK_OFF(downlinkLoc))));
-		else
-			elog(ERROR, "can not read leaf page from disk");
-	}
 }
 
 /*
