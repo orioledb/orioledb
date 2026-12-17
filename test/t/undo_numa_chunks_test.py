@@ -5,7 +5,7 @@ import random
 import threading
 import time
 
-from .base_test import BaseTest
+from .base_test import BaseTest, wait_stopevent
 
 
 class UndoNumaChunksTest(BaseTest):
@@ -254,6 +254,62 @@ class UndoNumaChunksTest(BaseTest):
 		    retain, reserved, f"minProcRetainLocation ({retain}) jumped past "
 		    f"minProcReservedLocation ({reserved})")
 
+		ctl.close()
+		node.stop()
+
+	def test_chunk_switch_stopevent_keeps_transaction_retain(self):
+		# The undo_chunk_switch_after_bump stopevent hides the retain
+		# locations of the backend it stops.  It must leave the retain
+		# location of the backend's transaction alone: a scan of
+		# update_min_undo_locations() meanwhile would move the minimal retain
+		# location past the undo the transaction wrote before, and its
+		# rollback would read records that are gone.
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "orioledb.debug_undo_numa_nodes = 1\n"
+		    "orioledb.undo_chunk_size = 8kB\n"
+		    "orioledb.enable_stopevents = true\n"
+		    "statement_timeout = '60s'\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		               "CREATE TABLE o_test (id int PRIMARY KEY)"
+		               " USING orioledb;")
+
+		ctl = node.connect(autocommit=True)
+		writer = node.connect()
+		writer_pid = writer.pid
+		writer.begin()
+		# Spans several chunks
+		writer.execute("INSERT INTO o_test SELECT g"
+		               " FROM generate_series(1, 1000) g;")
+
+		ctl.execute("SELECT pg_stopevent_set("
+		            "'undo_chunk_switch_after_bump', '$.undoType == 0');")
+		errors = []
+
+		def insert_more():
+			try:
+				writer.execute("INSERT INTO o_test SELECT g"
+				               " FROM generate_series(1001, 2000) g;")
+			except Exception as e:
+				errors.append(e)
+
+		t = threading.Thread(target=insert_more)
+		t.start()
+		wait_stopevent(node, writer_pid)
+
+		# Two scans: the second one reads what the first one published
+		for _ in range(2):
+			ctl.execute("SELECT 1 FROM orioledb_get_undo_meta()"
+			            " WHERE undo_type = 'row';")
+		ctl.execute("SELECT pg_stopevent_reset("
+		            "'undo_chunk_switch_after_bump');")
+		t.join(timeout=60)
+		self.assertEqual(errors, [])
+
+		writer.rollback()
+		self.assertEqual(ctl.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+		writer.close()
 		ctl.close()
 		node.stop()
 
