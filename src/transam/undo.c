@@ -989,36 +989,36 @@ undo_chunk_switch(UndoLogType undoType, UndoNode *node, uint32 oldIndex)
 	 */
 	Assert(end <= pg_atomic_read_u64(&meta->writtenLocation) + circularBufferSize);
 
+	/*
+	 * Simulate the window where a transaction's first chunk allocation enters
+	 * undo_chunk_switch() before any snapshot or write location is published.
+	 * Only do it for a backend the stopevent actually stops: whoever just has
+	 * stopevents enabled would otherwise open the window on every switch. The
+	 * transaction's retain location is left alone, as it protects the undo
+	 * the transaction wrote before.
+	 */
 	if (STOPEVENTS_ENABLED())
 	{
-		/*
-		 * Simulate the window where a transaction's first chunk allocation
-		 * enters undo_chunk_switch before any retain or write location is
-		 * published.  The test must use single-UPDATE autocommit transactions
-		 * so that transactionUndoRetainLocation is genuinely Invalid here and
-		 * there is no old undo to corrupt.
-		 */
-		UndoRetainSharedLocations *locs = &curProcData->undoRetainLocations[(int) undoType];
-		UndoLocation savedTxRetain = pg_atomic_read_u64(&locs->transactionUndoRetainLocation);
-		UndoLocation savedSnapRetain = pg_atomic_read_u64(&locs->snapshotRetainUndoLocation);
-		UndoLocation savedChunkWrite = pg_atomic_read_u64(&locs->chunkWriteLocation);
+		Jsonb	   *params = undo_write_stopevent_params(undoType);
 
-		pg_atomic_write_u64(&locs->transactionUndoRetainLocation,
-							InvalidUndoLocation);
-		pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
-							InvalidUndoLocation);
-		pg_atomic_write_u64(&locs->chunkWriteLocation,
-							InvalidUndoLocation);
+		if (check_stopevent(STOPEVENT_UNDO_CHUNK_SWITCH_AFTER_BUMP, params))
+		{
+			UndoRetainSharedLocations *locs = &curProcData->undoRetainLocations[(int) undoType];
+			UndoLocation savedSnapRetain = pg_atomic_read_u64(&locs->snapshotRetainUndoLocation);
+			UndoLocation savedChunkWrite = pg_atomic_read_u64(&locs->chunkWriteLocation);
 
-		STOPEVENT(STOPEVENT_UNDO_CHUNK_SWITCH_AFTER_BUMP,
-				  undo_write_stopevent_params(undoType));
+			pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
+								InvalidUndoLocation);
+			pg_atomic_write_u64(&locs->chunkWriteLocation,
+								InvalidUndoLocation);
 
-		pg_atomic_write_u64(&locs->transactionUndoRetainLocation,
-							savedTxRetain);
-		pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
-							savedSnapRetain);
-		pg_atomic_write_u64(&locs->chunkWriteLocation,
-							savedChunkWrite);
+			STOPEVENT(STOPEVENT_UNDO_CHUNK_SWITCH_AFTER_BUMP, params);
+
+			pg_atomic_write_u64(&locs->snapshotRetainUndoLocation,
+								savedSnapRetain);
+			pg_atomic_write_u64(&locs->chunkWriteLocation,
+								savedChunkWrite);
+		}
 	}
 
 	gen = pg_atomic_read_u32(&chunk->gen);
