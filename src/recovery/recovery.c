@@ -4016,18 +4016,18 @@ recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown)
 }
 
 /*
- * The startup process of a single-process recovery exits before recovery has
- * finished: a standby or a recovery is being shut down.
+ * The startup process of a safe recovery exits before recovery has finished:
+ * a standby or a recovery is being shut down.
  *
- * The startup process's committed transactions are now handed to the
- * checkpointer via save_state_to_file(), but safe recovery's buffered
- * containers are not.  If any transaction is still in progress, the
- * shutdown restartpoint must not happen: hold its start at the very
- * beginning of WAL, so that o_perform_checkpoint() refuses it and the
- * next start replays from the previous restartpoint.
+ * save_state_to_file() hands the startup process's transactions to the
+ * checkpointer, but not the containers safe recovery buffered for them.  If
+ * any transaction is still in progress, the shutdown restartpoint must not
+ * happen: hold its start at the very beginning of WAL, so that
+ * o_perform_checkpoint() refuses it and the next start replays from the
+ * previous restartpoint.
  */
 static void
-recovery_single_process_exit(void)
+recovery_safe_process_exit(void)
 {
 	bool		in_progress = false;
 
@@ -4074,8 +4074,8 @@ recovery_on_proc_exit(int code, Datum arg)
 			pg_write_barrier();
 			pg_atomic_test_set_flag(&recovery_undo_loc_flush->mainHasTempFile);
 		}
-		if (*recovery_single_process && RecoveryInProgress())
-			recovery_single_process_exit();
+		if (*recovery_safe_process && RecoveryInProgress())
+			recovery_safe_process_exit();
 		return;
 	}
 
