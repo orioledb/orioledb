@@ -25,15 +25,30 @@ REPEATS=${REPEATS:-1}
 pass_banner () { [ "$REPEATS" = 1 ] || echo "=== $1: pass $2 of $REPEATS ==="; }
 
 cd orioledb
-if [ $CHECK_TYPE = "valgrind_1" ]; then
+if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ]; then
+	# make starts the goals in the order given, so name the slowest ones
+	# (by valgrind job timings) first: started late, a single long file
+	# would run on alone long after the rest have finished.
+	if [ $CHECK_TYPE = "valgrind_1" ]; then
+		targets="test/t/replication_test.py test/t/recovery_test.py
+			test/t/eviction_test.py test/t/eviction_bgwriter_test.py
+			isolationcheck test/t/merge_test.py regresscheck
+			test/t/index_bridging_test.py test/t/page_fit_items_test.py
+			test/t/rewind_xid_evict_large_test.py test/t/files_test.py
+			test/t/types_test.py test/t/move_database_test.py
+			testgrescheck_part_1"
+	else
+		targets="test/t/checkpoint_eviction_test.py test/t/logical_test.py
+			test/t/checkpoint_split2_test.py test/t/checkpoint_update_test.py
+			test/t/checkpoint_update_compress_test.py
+			test/t/checkpoint_concurrent_test.py
+			test/t/undo_image_chain_test.py test/t/checkpoint_split1_test.py
+			test/t/page_pool_test.py
+			testgrescheck_part_2"
+	fi
 	for pass in $(seq 1 "$REPEATS"); do
-		pass_banner valgrind_1 "$pass"
-	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 regresscheck isolationcheck testgrescheck_part_1 -j $(nproc) || status=$?
-	done
-elif [ $CHECK_TYPE = "valgrind_2" ]; then
-	for pass in $(seq 1 "$REPEATS"); do
-		pass_banner valgrind_2 "$pass"
-	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 testgrescheck_part_2 -j $(nproc) || status=$?
+		pass_banner $CHECK_TYPE "$pass"
+	make USE_PGXS=1 IS_DEV=1 VALGRIND=1 $targets -j $(nproc) || status=$?
 	done
 elif [ $CHECK_TYPE = "sanitize" ]; then
 	if [ $COMPILER = "clang" ]; then

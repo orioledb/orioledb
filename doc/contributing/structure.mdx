@@ -61,8 +61,9 @@ orioledb
 
 ## Makefile targets
 
-All test-related targets accept the `VALGRIND=1` argument, which runs the tests
-under [valgrind](https://valgrind.org/). Valgrind makes tests about ~100 times
+All test-related targets accept the `VALGRIND=1` argument, which runs the
+PostgreSQL server under [valgrind](https://valgrind.org/); the test drivers and
+client programs run natively. Valgrind makes tests about ~100 times
 slower but catches uninitialized memory access. Another positive side-effect of
 Valgrind's super-slow test runs is the altered timing, which can expose various
 types of concurrency errors.
