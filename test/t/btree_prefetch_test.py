@@ -18,8 +18,8 @@ ROWS = 150000
 class BtreePrefetchTest(BaseTest):
 	"""
 	Leaf prefetch of a sequential scan through the AIO subsystem with
-	io_method = worker, where the reads go into shared buffers of a pool so
-	that an io worker can perform them.
+	io_method = worker, where the reads go into pages of the main pool
+	so that an io worker can perform them.
 	"""
 
 	def setUp(self):
@@ -27,7 +27,6 @@ class BtreePrefetchTest(BaseTest):
 		self.node.append_conf(
 		    'postgresql.conf', "io_method = worker\n"
 		    "orioledb.main_buffers = 8MB\n"
-		    "orioledb.btree_prefetch_buffers = 16\n"
 		    "max_parallel_workers_per_gather = 0\n")
 
 	def make_table(self):
@@ -49,15 +48,11 @@ class BtreePrefetchTest(BaseTest):
 		return con.execute("SELECT count(*), sum(id::bigint), sum(length(v)) "
 		                   "FROM o_prefetch;")[0]
 
-	def held(self):
-		return self.node.execute(
-		    "SELECT orioledb_prefetch_buffers_held();")[0][0]
-
 	def test_prefetch_matches_plain_scan(self):
 		"""
 		A prefetching scan returns what a plain one does, also from an older
-		snapshot that needs the pages' undo, and gives its buffers back.
-		Adjacent pages are read together, several per read.
+		snapshot that needs the pages' undo.  Adjacent pages are read
+		together, several per read.
 		"""
 		node = self.node
 		self.make_table()
@@ -65,7 +60,6 @@ class BtreePrefetchTest(BaseTest):
 		with node.connect() as con:
 			self.assertEqual(self.scan(con, 0), expected)
 			self.assertEqual(self.scan(con, 16), expected)
-			# deeper than the pool: some pages get read synchronously
 			self.assertEqual(self.scan(con, 64), expected)
 
 			con.commit()
@@ -80,13 +74,12 @@ class BtreePrefetchTest(BaseTest):
 
 			self.assertEqual(self.scan(con, 16),
 			                 (ROWS, expected[1], expected[2] - 150 * 127))
-		self.assertEqual(self.held(), 0)
 		node.stop()
 
 	def test_prefetch_error_releases_buffers(self):
 		"""
 		A scan that fails with reads still in flight waits for them and
-		gives the buffers they target back.
+		releases the main pool pages they target.
 		"""
 		node = self.node
 		self.make_table()
@@ -96,14 +89,13 @@ class BtreePrefetchTest(BaseTest):
 				con.execute("SELECT sum(1 / (id - 50000)) FROM o_prefetch;")
 			self.assertIn("division by zero", str(cm.exception))
 			con.rollback()
-		self.assertEqual(self.held(), 0)
 		node.stop()
 
 	def interrupt_parked_scan(self, signal_function):
 		"""
-		Parks a prefetching scan on a disk page, when its ring holds pool
-		buffers, signals it and lets it go.  A parked backend does not act on
-		the signal, so the interrupt lands in the middle of the scan.
+		Parks a prefetching scan on a disk page, signals it and lets it go.
+		A parked backend does not act on the signal, so the interrupt lands
+		in the middle of the scan.
 		"""
 		node = self.node
 		self.make_table()
@@ -118,13 +110,11 @@ class BtreePrefetchTest(BaseTest):
 			    con, "SELECT count(*) FROM o_prefetch WHERE v = 'none';")
 			scanner.start()
 			wait_stopevent(node, pid)
-			self.assertGreater(self.held(), 0)
 			ctl.execute(f"SELECT {signal_function}({pid});")
 			ctl.execute("SELECT pg_stopevent_reset('scan_disk_page');")
 			ctl.commit()
 			with self.assertRaises(Exception):
 				scanner.join()
-		node.poll_query_until("SELECT orioledb_prefetch_buffers_held() = 0;")
 		try:
 			con.close()
 		except Exception:
@@ -139,9 +129,8 @@ class BtreePrefetchTest(BaseTest):
 
 	def test_prefetch_concurrent_scans(self):
 		"""
-		Multiple backends scanning with prefetch contend for the shared
-		pool (16 buffers, each backend wants up to 16).  All must get
-		correct results and release their buffers.
+		Multiple backends scanning with prefetch share the main pool.
+		All must get correct results.
 		"""
 		node = self.node
 		self.make_table()
@@ -162,7 +151,6 @@ class BtreePrefetchTest(BaseTest):
 			self.assertEqual(result[0], expected)
 		for con in connections:
 			con.close()
-		self.assertEqual(self.held(), 0)
 		node.stop()
 
 	def test_prefetch_checksum_failure(self):
@@ -198,5 +186,4 @@ class BtreePrefetchTest(BaseTest):
 			con.rollback()
 		with open(os.path.join(node.logs_dir, 'postgresql.log')) as f:
 			self.assertIn("page checksum mismatch", f.read())
-		self.assertEqual(self.held(), 0)
 		node.stop()

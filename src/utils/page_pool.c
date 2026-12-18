@@ -231,6 +231,31 @@ o_ppool_reserve_pages(PagePool *pool, int kind, int count)
 }
 
 /*
+ * Non-blocking variant of o_ppool_reserve_pages: returns true if the
+ * reservation could be satisfied from the available page count without
+ * running eviction, false otherwise.
+ */
+bool
+o_ppool_try_reserve_pages(PagePool *pool, int kind, int count)
+{
+	OPagePool  *o_pool = (OPagePool *) pool;
+
+	count -= pool->numPagesReserved[kind];
+	if (count <= 0)
+		return true;
+
+	if (pg_atomic_sub_fetch_u64(o_pool->availablePagesCount, count) &
+		(UINT64CONST(1) << 63))
+	{
+		pg_atomic_add_fetch_u64(o_pool->availablePagesCount, count);
+		return false;
+	}
+
+	pool->numPagesReserved[kind] += count;
+	return true;
+}
+
+/*
  * Release previously reserved pages according to mask (multiple kinds can be
  * released in one call).
  */
