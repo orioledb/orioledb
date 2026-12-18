@@ -1603,6 +1603,17 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	loc = &context->items[context->index].locator;
 
 	/*
+	 * o_btree_iterator_fetch_internal() fires this for each tuple.  Fire it
+	 * once for the whole batch.
+	 */
+	if (STOPEVENTS_ENABLED() && it->curKeySet)
+		STOPEVENT(STOPEVENT_ITERATOR_NEXT,
+				  (context->partial.isPartial &&
+				   !context->partial.hikeysChunkIsLoaded)
+				  ? NULL
+				  : btree_page_stopevent_params(desc, context->img));
+
+	/*
 	 * Load the chunk of a partial page.  If that fails, let
 	 * o_btree_iterator_fetch() find the position again.
 	 */
