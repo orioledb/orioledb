@@ -14,7 +14,9 @@
 #ifndef __CHECKPOINT_CONTROL_H__
 #define __CHECKPOINT_CONTROL_H__
 
+#ifndef FRONTEND
 #include "postgres.h"
+#endif
 
 #include "orioledb.h"
 

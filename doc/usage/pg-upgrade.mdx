@@ -6,49 +6,76 @@ sidebar_label: Major upgrades (pg_upgrade)
 # Major upgrades with `pg_upgrade`
 
 `pg_upgrade` migrates a PostgreSQL cluster to a new major version in place by
-copying the catalog and the heap relation files it knows about.  OrioleDB,
-however, keeps its table and index data in its own `orioledb_data/` directory
-(plus undo logs in `orioledb_undo/`), which `pg_upgrade` does not touch, and it
-persists some version-specific metadata in its system trees.  Upgrading an
-OrioleDB cluster therefore needs two extra manual steps that the stock
-`pg_upgrade` flow does not perform.
+copying the catalog and the heap relation files it knows about.  OrioleDB
+keeps its table and index data in its own `orioledb_data/` directory (one in
+the data directory and one under each tablespace that holds OrioleDB tables,
+plus undo logs in `orioledb_undo/`), which stock `pg_upgrade` does not touch.
+
+The `pg_upgrade` of OrioleDB's patched PostgreSQL handles this itself when
+given `-e pg_upgrade_orioledb`: it loads that library, which OrioleDB installs
+next to the extension, and lets it check and transfer those files.
+
+## Requirements
+
+- The new cluster runs the patched PostgreSQL release listed in
+  [`.pgtags`](https://github.com/orioledb/orioledb/blob/main/.pgtags), with
+  OrioleDB installed (this installs `pg_upgrade_orioledb` into its
+  `pkglibdir`) and `shared_preload_libraries = 'orioledb'` in its
+  `postgresql.conf`.
+- Both clusters use OrioleDB builds with the same `ORIOLEDB_BINARY_VERSION`
+  (see [binary compatibility](../contributing/binary-compatibility.mdx)).
+- The old cluster is not in S3 mode.
 
 :::note
-Always take a backup before upgrading, and run the steps below against a copy
-first.  Both clusters must be **stopped** during the file copy, and the old
-cluster must have been shut down cleanly (a final checkpoint on a clean
-shutdown means no WAL replay is required for the copied files).
+Always take a backup before upgrading, and run the upgrade against a copy
+first.
 :::
 
 ## Procedure
 
-1. **Stop the old cluster cleanly** and run `pg_upgrade` as usual (including
-   `pg_upgrade --check`).  OrioleDB tables are restored as empty shells at this
-   point — their data still lives in the old cluster's `orioledb_data/`.
+Run `pg_upgrade` as usual, first with `--check`, adding
+`-e pg_upgrade_orioledb`.  Any transfer mode works: `--copy`, `--link`,
+`--clone`, `--copy-file-range` and (PostgreSQL 18) `--swap`.  OrioleDB files
+are transferred with the same mode as the relation files.
 
-2. **Copy the OrioleDB storage** from the old data directory to the new one.
-   `pg_upgrade` preserves database OIDs, relation OIDs and relfilenodes, and
-   OrioleDB names its files by `(datoid, relnode)`, so the old cluster's files
-   are valid as-is in the new cluster:
+```bash title="bash"
+pg_upgrade --check -b "$OLD_BIN" -B "$NEW_BIN" -d "$OLD_DATA" -D "$NEW_DATA" --link -e pg_upgrade_orioledb
+pg_upgrade         -b "$OLD_BIN" -B "$NEW_BIN" -d "$OLD_DATA" -D "$NEW_DATA" --link -e pg_upgrade_orioledb
+```
 
-   ```bash title="bash"
-   rm -rf "$NEW_DATA/orioledb_data" "$NEW_DATA/orioledb_undo"
-   cp -R "$OLD_DATA/orioledb_data" "$NEW_DATA/orioledb_data"
-   [ -d "$OLD_DATA/orioledb_undo" ] && \
-       cp -R "$OLD_DATA/orioledb_undo" "$NEW_DATA/orioledb_undo"
-   ```
+Without `-e pg_upgrade_orioledb` the upgrade still completes, but the OrioleDB
+tables in the new cluster are empty; the data stays only in the old data
+directory, so don't delete the old cluster in that case.  The output includes
+OrioleDB's steps:
 
-3. **Start the new cluster.**  Nothing else is required: OrioleDB rewrites the
-   carried-over index expressions into the new server's format **automatically**,
-   the first time each database is used after the upgrade.
+```
+Checking extension library "pg_upgrade_orioledb"              ok
+...
+Transferring files of extension library "pg_upgrade_orioledb" ok
+...
+Finishing extension library "pg_upgrade_orioledb"             ok
+```
 
-   If you prefer to do it eagerly (for example in a migration script, before
-   opening the database to traffic), you can trigger the same work explicitly
-   **in every database that uses OrioleDB**:
+The check verifies that the old cluster's OrioleDB control file is readable
+and has a binary version the new server supports, so an incompatible upgrade
+fails before anything is changed.
 
-   ```sql title="psql"
-   SELECT orioledb_upgrade_refresh();
-   ```
+`pg_upgrade` preserves database OIDs, relation OIDs and relfilenodes, and
+OrioleDB names its files by `(datoid, relnode)`, so the old cluster's files
+are valid as-is in the new cluster.  As with heap tables, after `--link` or
+`--swap` the old cluster must not be started again.
+
+In the last step, while `pg_upgrade` runs the new cluster for the final time,
+OrioleDB rewrites the carried-over index expressions into the new server's
+format in every database that has the extension (see below).  Then **start
+the new cluster**; nothing else is required.
+
+`orioledb_upgrade_refresh()` performs the same rewrite on demand in the
+current database:
+
+```sql title="psql"
+SELECT orioledb_upgrade_refresh();
+```
 
 ## How the expression rewrite works
 
@@ -63,19 +90,20 @@ caches are dropped and rebuilt.
 
 The rewrite re-derives the index expressions and predicates from the catalog,
 stores them in the running server's format, and repopulates the caches it
-depends on.  It runs automatically on first use of each database, and
-`orioledb_upgrade_refresh()` performs exactly the same work on demand.  Either
-way it only touches indexes that actually carry node trees (expression and
-partial indexes); plain indexes need no rewriting.  It is safe to run more than
-once and is a no-op when there is nothing to rewrite.
+depends on.  `pg_upgrade` runs it in every database, and
+`orioledb_upgrade_refresh()` performs exactly the same work on demand.  It only
+touches indexes that actually carry node trees (expression and partial
+indexes); plain indexes need no rewriting.  It is safe to run more than once
+and is a no-op when there is nothing to rewrite.
 
 :::note
-The automatic rewrite is triggered by the first statement in a database that
-goes through utility processing (which the tools that connect after an upgrade,
-including `pg_dump`, do at session start).  A session that issues only a bare
-`SELECT` against a not-yet-rewritten **expression** or **partial** index before
-that happens gets a clear error rather than a crash, and can proceed after
-running `orioledb_upgrade_refresh()`:
+If the server starts on carried-over files that were not rewritten (for
+example, files copied by hand instead of by `pg_upgrade`), OrioleDB rewrites
+them on the first statement in each database that goes through utility
+processing.  A session that issues only a bare `SELECT` against a
+not-yet-rewritten **expression** or **partial** index before that happens gets
+a clear error rather than a crash, and can proceed after running
+`orioledb_upgrade_refresh()`:
 
 ```
 ERROR:  OrioleDB index "..." has expressions stored by another PostgreSQL major version

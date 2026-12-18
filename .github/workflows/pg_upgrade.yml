@@ -23,11 +23,14 @@ jobs:
       matrix:
         cpu: [amd64, arm64]
         compiler: [clang, gcc]
-        # Which major version we migrate from -> to.
+        # Which major version we migrate from -> to, and pg_upgrade's
+        # transfer mode (--swap needs PG18).
         version:
-          - { old: 16, new: 17 }
-          - { old: 16, new: 18 }
-          - { old: 17, new: 18 }
+          - { old: 16, new: 17, mode: copy }
+          - { old: 16, new: 18, mode: copy }
+          - { old: 17, new: 18, mode: copy }
+          - { old: 16, new: 17, mode: link }
+          - { old: 17, new: 18, mode: swap }
 
     runs-on: ${{ matrix.cpu == 'arm64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'blacksmith-8vcpu-ubuntu-2404' }}
 
@@ -40,6 +43,7 @@ jobs:
       CHECK_TYPE: normal
       PG_OLD_VERSION: ${{ matrix.version.old }}
       PG_NEW_VERSION: ${{ matrix.version.new }}
+      PG_UPGRADE_MODE: ${{ matrix.version.mode }}
       # Needed by prerequisites.sh; PG_VERSION is otherwise unused here.
       PG_VERSION: ${{ matrix.version.new }}
 
@@ -89,7 +93,7 @@ jobs:
         uses: actions/upload-artifact@v7
         if: ${{ failure() }}
         with:
-          name: ${{ matrix.cpu }}_${{ matrix.compiler }}_${{ matrix.version.old }}_to_${{ matrix.version.new }}_pg_upgrade.logs
+          name: ${{ matrix.cpu }}_${{ matrix.compiler }}_${{ matrix.version.old }}_to_${{ matrix.version.new }}_${{ matrix.version.mode }}_pg_upgrade.logs
           path: |
             ./pg${{ matrix.version.old }}.log
             ./pg${{ matrix.version.new }}.log
