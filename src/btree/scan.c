@@ -766,6 +766,13 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
  * a participant only detaches when it has run out of work or stopped early
  * (a LIMIT, an error).  So a missing segment means the scan is over for us:
  * no one is left to produce the downlinks, nor to need them.
+ *
+ * A participant can't run out of work while we hold a downlink: we are
+ * counted in downlinksWritersInProgress until it is published, and
+ * switch_to_disk_scan() waits for that count to drop to zero.  Stopping early
+ * means the rest of the query doesn't need our rows either, and raising an
+ * error instead would fail that query, since the leader rethrows worker
+ * errors while it shuts the workers down.
  */
 static bool
 attach_downlinks_dsm(BTreeSeqScan *scan)
@@ -2329,7 +2336,10 @@ iterate_internal_page(BTreeSeqScan *scan)
 				if (scan->poscan)
 					pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
 
-				/* The shared array is gone: the scan is over for us. */
+				/*
+				 * The shared array is gone: the scan is over for us, so the
+				 * downlink is not needed, see attach_downlinks_dsm().
+				 */
 				if (!published)
 					break;
 			}
