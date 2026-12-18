@@ -117,6 +117,8 @@ struct BTreeIterator
 	OInMemoryBlkno endPageBlkno;
 	uint32		endPageChangeCount;
 	void	   *endPageKey;
+	BTreeKeyType endPageKeyKind;
+	bool		endPageIsIncluded;
 	bool		endPageValid;
 	bool		endOnPage;
 
@@ -2218,19 +2220,23 @@ iterator_end_may_be_on_page(BTreeIterator *it, BtreeIterationEnd *end)
 		return true;
 
 	/*
-	 * Recompute on another leaf, a changed page, or another end key.
+	 * Recompute on another leaf, a changed page, or another end bound.
 	 * o_btree_iterator_advance() also invalidates the cache.
 	 */
 	if (!it->endPageValid ||
 		it->endPageBlkno != item->blkno ||
 		it->endPageChangeCount != item->pageChangeCount ||
-		it->endPageKey != end->key)
+		it->endPageKey != end->key ||
+		it->endPageKeyKind != end->keyKind ||
+		it->endPageIsIncluded != end->isIncluded)
 	{
 		it->endOnPage = page_contains_end(it, context->img,
 										  get_lokey_if_exists(it), end);
 		it->endPageBlkno = item->blkno;
 		it->endPageChangeCount = item->pageChangeCount;
 		it->endPageKey = end->key;
+		it->endPageKeyKind = end->keyKind;
+		it->endPageIsIncluded = end->isIncluded;
 		it->endPageValid = true;
 	}
 
