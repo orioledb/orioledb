@@ -315,12 +315,16 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 	 * o_tuple_fill() sets O_TUPLE_FLAGS_FIXED_FORMAT only if all the
 	 * attributes are fixed-length and non-NULL, so the offsets are a running
 	 * sum and there are no NULLs or TOAST pointers to check.
+	 *
+	 * The flag covers leafSpec.natts attributes, while the loop below reads
+	 * natts of them, so check that they agree.
 	 */
 	if ((oslot->tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
 		index_order &&
 		oslot->leafTuple &&
 		oslot->ixnum != PrimaryIndexNumber &&
 		oslot->ixnum != BridgeIndexNumber &&
+		natts == idx->leafSpec.natts &&
 		slot->tts_nvalid == 0 &&
 		oslot->state.attnum == 0)
 	{
@@ -328,9 +332,6 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 		char	   *tp = oslot->state.tp;
 		uint32		off = 0;
 		int			nvalues = natts;
-
-		/* Implied by the fixed-format flag */
-		Assert(natts == idx->leafSpec.natts);
 
 		/*
 		 * Skip the trailing ctid: it's not a table column, and
@@ -1009,8 +1010,9 @@ tts_orioledb_store_tuple_internal(TupleTableSlot *slot, OTuple tuple,
  * next fetch.  By-reference values point into the tuple, so they are valid
  * only as long as it is.
  *
- * The slot's attributes must match the leaf tuple's, all fixed-length: no
- * ctid to skip and no TOAST pointers.
+ * The slot must have as many attributes as the leaf tuple.  The caller must
+ * also make sure there's no ctid to skip, no bridge column and no TOAST
+ * pointers (see o_scan_can_batch()).
  */
 void
 tts_orioledb_store_index_values(TupleTableSlot *slot, OTuple tuple,
@@ -1026,16 +1028,20 @@ tts_orioledb_store_index_values(TupleTableSlot *slot, OTuple tuple,
 
 	Assert(slot->tts_ops == &TTSOpsOrioleDB);
 	Assert(ixnum != PrimaryIndexNumber && ixnum != BridgeIndexNumber);
-	Assert(slot->tts_tupleDescriptor->natts == natts);
+
+	if (slot->tts_tupleDescriptor->natts != natts)
+		elog(ERROR, "slot has %d attributes, index \"%s\" leaf tuple has %d",
+			 slot->tts_tupleDescriptor->natts, idx->name.data, natts);
 
 	/* Clear only if the previous row left something to release */
 	if (TTS_SHOULDFREE(slot) || oslot->to_toast || oslot->rowid ||
 		!O_TUPLE_IS_NULL(oslot->tuple))
 		tts_orioledb_clear(slot);
 
-	if (tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT)
+	/* See the fast path in tts_orioledb_getsomeattrs() */
+	if ((tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
+		natts == idx->leafSpec.natts)
 	{
-		/* See the fast path in tts_orioledb_getsomeattrs() */
 		uint32		off = 0;
 
 		for (attnum = 0; attnum < natts; attnum++)
@@ -1058,6 +1064,14 @@ tts_orioledb_store_index_values(TupleTableSlot *slot, OTuple tuple,
 		for (attnum = 0; attnum < natts; attnum++)
 			values[attnum] = o_tuple_read_next_field(&state, &isnull[attnum]);
 	}
+
+	/*
+	 * tts_orioledb_clear() may have been skipped above.  Reset the ctid and
+	 * page hint, which these values don't have.
+	 */
+	ItemPointerSetInvalid(&slot->tts_tid);
+	oslot->hint.blkno = OInvalidInMemoryBlkno;
+	oslot->hint.pageChangeCount = 0;
 
 	slot->tts_flags &= ~TTS_FLAG_EMPTY;
 	slot->tts_nvalid = natts;
