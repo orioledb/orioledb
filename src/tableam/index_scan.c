@@ -882,11 +882,20 @@ o_iterate_index(OIndexDescr *indexDescr, OScanState *ostate,
 					tup_is_valid = true;
 				else
 				{
-					tup_is_valid = !ostate->tupleValidNeeded ||
-						is_tuple_valid(tup, indexDescr,
-									   &ostate->curKeyRange,
-									   so,
-									   ostate->numPrefixExactKeys);
+					if (ostate->tupleValidNeeded)
+						tup_is_valid = is_tuple_valid(tup, indexDescr,
+													  &ostate->curKeyRange,
+													  so,
+													  ostate->numPrefixExactKeys);
+					else
+					{
+						/* is_tuple_valid() has nothing to check */
+						tup_is_valid = true;
+						Assert(is_tuple_valid(tup, indexDescr,
+											  &ostate->curKeyRange,
+											  so,
+											  ostate->numPrefixExactKeys));
+					}
 					if (tup_is_valid && indexDescr->desc.type == oIndexExclusion)
 					{
 						TupleDesc	tupdesc;
