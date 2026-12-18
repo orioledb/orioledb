@@ -286,6 +286,8 @@ jobs:
           name: ${{ matrix.pg_version }}_${{ matrix.cpu }}_${{ matrix.compiler }}_${{ matrix.check_type }}_r${{ matrix.run }}_test.logs
           path: |
             ./orioledb/test/tmp_check_t/*/logs/*log
+            ./orioledb/test/t/tmp_check_t/*/logs/*log
+            ./orioledb/test/t/crash/results/*.log
             ./orioledb/test/tmp_check/log/*log
             ./orioledb/test/tmp_check_iso/log/*log
             ./orioledb/test/log/*.log

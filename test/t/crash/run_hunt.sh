@@ -4,6 +4,8 @@
 #
 # Usage:
 #   ./test/t/crash/run_hunt.sh [TRIALS] [INSTANCE]
+#   INSTANCE: argument 2, else RR_INSTANCE from the environment, else
+#   bank_hunt.  `make bankcrashcheck RR_INSTANCE=<name>` passes RR_INSTANCE.
 #
 # Env overrides (all optional; defaults match the production-style hunt):
 #   RR_WRITERS=20  RR_ACCOUNTS=100  RR_DURATION=15  RR_ROLLBACKERS=0
@@ -17,6 +19,13 @@
 # Stop-event names (RR_ASSERT_INJECTIONS / RR_ERROR_INJECTIONS) use the
 # underscore form registered in stopevents.txt, e.g. commit_assert,
 # before_pre_commit_wal_finish, set_csn, wal_flush.
+#
+# Standard output: the `[config]` line, one `t=` line per trial and the
+# `[done]` line.  A failed plan check puts its `[plan-check trial=N FAIL]`
+# lines before the `t=` line of that trial.  After the `t=` line of a trial
+# that is not clean (BUG, ERROR, TIMEOUT), the complete captured output of
+# that trial, so that a CI job log shows the cause.  python3 runs unbuffered
+# (-u), thus a trial that `timeout` kills loses no output.
 #
 # Output: /tmp/hunt_<instance>.log
 #   - One header per trial: === trial N (Ts s, writes=W) ===
@@ -39,7 +48,7 @@
 set -u
 
 TRIALS=${1:-1}
-INSTANCE=${2:-bank_hunt}
+INSTANCE=${2:-${RR_INSTANCE:-bank_hunt}}
 
 REPO_ROOT=$(cd "$(dirname "$0")/../../.." && pwd)
 
@@ -145,6 +154,7 @@ verify_explain_plans() {
 	' <<< "$out")
 	if [ -n "$fails" ]; then
 		echo "$fails" >> "$LOG"
+		echo "$fails"
 		return 1
 	fi
 	echo "[plan-check trial=$trial PASS]" >> "$LOG"
@@ -161,7 +171,7 @@ n_error=0
 for trial in $(seq 1 "$TRIALS"); do
 	t0=$(date +%s)
 	out=$(timeout "$TIMEOUT" env RR_INSTANCE="$INSTANCE" \
-		python3 -m unittest \
+		python3 -u -m unittest \
 		test.t.crash.rr_stress_test.RrStressTest.test_bank_account_invariant \
 		2>&1)
 	rc=$?
@@ -231,6 +241,9 @@ for trial in $(seq 1 "$TRIALS"); do
 	fi
 	printf 't=%02d %2ss W=%s %-7s %s\n' "$trial" "${dt}" "${w:-?}" \
 		"$status" "$pc"
+	if [ "$status" != clean ]; then
+		printf '%s\n' "$out"
+	fi
 done
 
 echo "HUNT-DONE" >> "$LOG"
