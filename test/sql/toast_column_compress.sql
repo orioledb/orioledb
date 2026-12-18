@@ -183,6 +183,91 @@ SELECT length(k), k = body AS key_matches_body FROM cmpk3;
 SELECT orioledb_tbl_check('cmpk3'::regclass, true);
 DROP TABLE cmpk, cmpk2, cmpk3;
 
+-- an update that leaves compressed columns alone keeps their method
+CREATE TABLE o_test_keep (
+	id int PRIMARY KEY,
+	a text,
+	b text,
+	n int
+) USING orioledb;
+INSERT INTO o_test_keep VALUES (1, repeat('abcdefghij', 20000),
+								repeat('klmnopqrst', 20000), 0);
+SELECT pg_column_compression(a), pg_column_compression(b) FROM o_test_keep;
+UPDATE o_test_keep SET n = 1;
+SELECT pg_column_compression(a), pg_column_compression(b),
+	   a = repeat('abcdefghij', 20000) AS a_ok,
+	   b = repeat('klmnopqrst', 20000) AS b_ok FROM o_test_keep;
+
+-- INSERT...SELECT from orioledb keeps the compression method
+CREATE TABLE o_test_keep2 (
+	id int PRIMARY KEY,
+	a text,
+	b text,
+	n int
+) USING orioledb;
+INSERT INTO o_test_keep2 SELECT * FROM o_test_keep;
+SELECT pg_column_compression(a), pg_column_compression(b),
+	   a = repeat('abcdefghij', 20000) AS a_ok,
+	   b = repeat('klmnopqrst', 20000) AS b_ok FROM o_test_keep2;
+
+-- INSERT...SELECT from heap keeps the compression method
+CREATE TABLE o_test_heap_src (
+	id int PRIMARY KEY,
+	a text,
+	b text,
+	n int
+);
+INSERT INTO o_test_heap_src VALUES (1, repeat('uvwxyz1234', 20000),
+									repeat('5678abcdef', 20000), 0);
+SELECT pg_column_compression(a), pg_column_compression(b)
+	FROM o_test_heap_src;
+CREATE TABLE o_test_keep3 (
+	id int PRIMARY KEY,
+	a text,
+	b text,
+	n int
+) USING orioledb;
+INSERT INTO o_test_keep3 SELECT * FROM o_test_heap_src;
+SELECT pg_column_compression(a), pg_column_compression(b),
+	   a = repeat('uvwxyz1234', 20000) AS a_ok,
+	   b = repeat('5678abcdef', 20000) AS b_ok FROM o_test_keep3;
+
+DROP TABLE o_test_keep, o_test_keep2, o_test_keep3, o_test_heap_src;
+
+-- an inline compressed value keeps its own method when moved out of line,
+-- not the column's; plain pglz columns stand in when lz4 isn't built in
+CREATE TABLE o_test_inline_dst (
+	id int PRIMARY KEY,
+	a text,
+	b text
+) USING orioledb;
+DO $$
+BEGIN
+	CREATE TABLE o_test_inline_src (
+		id int PRIMARY KEY,
+		a text STORAGE MAIN COMPRESSION lz4,
+		b text STORAGE MAIN COMPRESSION lz4
+	);
+EXCEPTION WHEN feature_not_supported THEN
+	CREATE TABLE o_test_inline_src (
+		id int PRIMARY KEY,
+		a text STORAGE MAIN,
+		b text STORAGE MAIN
+	);
+END $$;
+-- two values of about 2kB each stay compressed inline in the source
+INSERT INTO o_test_inline_src
+	SELECT 1, repeat(x, 2), repeat(x || 'b', 2)
+	FROM (SELECT string_agg(md5(g::text), '') AS x
+		  FROM generate_series(1, 62) g) q;
+INSERT INTO o_test_inline_dst SELECT * FROM o_test_inline_src;
+SELECT pg_column_compression(s.a) IS NOT NULL AS src_compressed,
+	   pg_column_compression(s.a) = pg_column_compression(d.a) AS a_method_kept,
+	   pg_column_compression(s.b) = pg_column_compression(d.b) AS b_method_kept,
+	   s.a = d.a AND s.b = d.b AS same_data
+	FROM o_test_inline_src s JOIN o_test_inline_dst d USING (id);
+DROP TABLE o_test_inline_src, o_test_inline_dst;
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA toast_column_compress CASCADE;
 RESET search_path;
