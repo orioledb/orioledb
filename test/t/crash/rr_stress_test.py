@@ -89,6 +89,20 @@ def _sk_row_violations(pk_by_id, sk_pairs):
 	return violations
 
 
+# The text that a stop event writes when it fires.  In a critical section
+# the error becomes a PANIC with the same text.
+STOP_EVENT_FIRED_RE = re.compile(r'stop event "(\w+)" fired')
+
+
+def _unexpected_crash_lines(log_lines):
+	"""Crash lines (PANIC or TRAP) that no stop event set.  Only a stop
+	event may crash the primary."""
+	return [
+	    line for line in log_lines if ('PANIC' in line or 'TRAP:' in line)
+	    and not STOP_EVENT_FIRED_RE.search(line)
+	]
+
+
 class RrStressTest(BaseTest):
 
 	def setUp(self):
@@ -124,9 +138,10 @@ class RrStressTest(BaseTest):
 		n_replicas = int(_env_int('RR_REPLICAS', 0))
 		bridge_enabled = _env_int('RR_TEST_BRIDGE', 0)
 		# When 1: PANIC + cluster recovery is treated as a test
-		# failure. When 0: PANIC is tolerated, cluster restart is
-		# allowed, and the test only fails on data-invariant
-		# violations (the original intent).
+		# failure. When 0: a PANIC that a stop event set is tolerated,
+		# cluster restart is allowed, and the test fails on
+		# data-invariant violations (the original intent) and on a
+		# crash that no stop event set.
 		panic_fatal = _env_int('RR_PANIC_FATAL', 1)
 		# Postmaster SIGKILL chaos: when on, a dedicated worker
 		# periodically `kill -9`s the postmaster and restarts the
@@ -773,13 +788,12 @@ class RrStressTest(BaseTest):
 		log_path = os.path.join(node.logs_dir, 'postgresql.log')
 		panic_lines = []
 		fired_counts = {}
-		fired_re = re.compile(r'stop event "(\w+)" fired')
 		try:
 			with open(log_path, 'r', errors='replace') as f:
 				for line in f:
 					if 'PANIC' in line or 'TRAP:' in line:
 						panic_lines.append(line.rstrip())
-					m = fired_re.search(line)
+					m = STOP_EVENT_FIRED_RE.search(line)
 					if m:
 						fired_counts[m.group(1)] = (
 						    fired_counts.get(m.group(1), 0) + 1)
@@ -1187,6 +1201,11 @@ class RrStressTest(BaseTest):
 		# single assertEqual against an empty list reports all failures
 		# together.
 		violations = []
+		_unexpected = _unexpected_crash_lines(panic_lines)
+		if _unexpected:
+			violations.append(
+			    f'unexpected crash lines that no stop event set: '
+			    f'{_unexpected}')
 
 		if bridge_enabled:
 			bridge_check(node, violations_list=violations)
