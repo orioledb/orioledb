@@ -5071,6 +5071,10 @@ class RecoveryWithArchivingTest(BaseTest):
 		                          suffix="tgsn",
 		                          has_archiving=True,
 		                          allows_streaming=True)
+		# Several tests predict the next xid as pg_current_xact_id() + 1.  An
+		# autoanalyze while the replica starts (slow under Valgrind) would
+		# take one in between.
+		self.node.append_conf('autovacuum = off')
 
 	def test_recovery_target_time(self):
 		node = self.node
