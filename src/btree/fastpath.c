@@ -39,6 +39,9 @@ typedef struct
 	int			typlen;
 	int			align;
 	ArraySearchFunc func;
+
+	/* func() orders values the same way as the opclass */
+	bool		rawOrderExact;
 } ArraySearchDesc;
 
 static ArraySearchDesc *find_array_search_desc_by_typeid(Oid typeid,
@@ -62,13 +65,17 @@ static void float8_array_search(Pointer p, int stride, int *lower,
 static void tid_array_search(Pointer p, int stride, int *lower,
 							 int *upper, Datum keyDatum, bool ascending);
 
+/*
+ * The float searches compare with C operators, which leave NaN unordered,
+ * while the float opclasses sort NaN last.
+ */
 static ArraySearchDesc arraySearchDescs[] = {
-	{OIDOID, OID_BTREE_OPS_OID, sizeof(Oid), ALIGNOF_INT, oid_array_search},
-	{INT4OID, INT4_BTREE_OPS_OID, sizeof(int32), ALIGNOF_INT, int4_array_search},
-	{INT8OID, INT8_BTREE_OPS_OID, sizeof(int64), ALIGNOF_DOUBLE, int8_array_search},
-	{FLOAT4OID, InvalidOid, sizeof(float4), ALIGNOF_INT, float4_array_search},
-	{FLOAT8OID, FLOAT8_BTREE_OPS_OID, sizeof(float8), ALIGNOF_DOUBLE, float8_array_search},
-	{TIDOID, InvalidOid, sizeof(ItemPointerData), ALIGNOF_SHORT, tid_array_search}
+	{OIDOID, OID_BTREE_OPS_OID, sizeof(Oid), ALIGNOF_INT, oid_array_search, true},
+	{INT4OID, INT4_BTREE_OPS_OID, sizeof(int32), ALIGNOF_INT, int4_array_search, true},
+	{INT8OID, INT8_BTREE_OPS_OID, sizeof(int64), ALIGNOF_DOUBLE, int8_array_search, true},
+	{FLOAT4OID, InvalidOid, sizeof(float4), ALIGNOF_INT, float4_array_search, false},
+	{FLOAT8OID, FLOAT8_BTREE_OPS_OID, sizeof(float8), ALIGNOF_DOUBLE, float8_array_search, false},
+	{TIDOID, InvalidOid, sizeof(ItemPointerData), ALIGNOF_SHORT, tid_array_search, true}
 };
 
 /*
@@ -143,6 +150,7 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 	meta->numKeys = numKeys;
 
 	offset = 0;
+	meta->rawOrderExact = true;
 	for (i = 0; i < numKeys; i++)
 	{
 		ArraySearchDesc *searchDesc;
@@ -177,6 +185,8 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		meta->offsets[i] = offset;
 		meta->ascending[i] = field->ascending;
 		types[i] = searchDesc->typeid;
+		if (!searchDesc->rawOrderExact)
+			meta->rawOrderExact = false;
 
 		offset += searchDesc->typlen;
 	}
@@ -191,14 +201,6 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 
 	meta->enabled = true;
 	meta->length = MAXALIGN(id->nonLeafSpec.len);
-
-	meta->rawOrderExact = true;
-	for (i = 0; i < numKeys; i++)
-	{
-		/* The float searches do not order NaN as the opclass does */
-		if (types[i] == FLOAT4OID || types[i] == FLOAT8OID)
-			meta->rawOrderExact = false;
-	}
 
 	/*
 	 * Leaf tuples can only be fixed-format if all their attributes are
