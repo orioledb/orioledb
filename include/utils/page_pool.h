@@ -182,6 +182,13 @@ typedef struct LocalPagePool
 	/* count of dirty pages in the pool */
 	uint32		dirtyPagesCount;
 	uint32	   *usage_count;
+
+	/*
+	 * Change count of each slot's last page.  A slot's page is freed and
+	 * allocated anew, so the count would otherwise restart from zero, and a
+	 * stale (blkno, pageChangeCount) would match a later page in the slot.
+	 */
+	uint32	   *change_count;
 } LocalPagePool;
 
 extern void local_ppool_init(LocalPagePool *pool);

@@ -563,8 +563,10 @@ local_ppool_init(LocalPagePool *pool)
 	local_ppool_pages = calloc(orioledb_temp_buffers_count, sizeof(Page));
 	local_ppool_page_descs = calloc(orioledb_temp_buffers_count, sizeof(OrioleDBPageDesc));
 	pool->usage_count = calloc(orioledb_temp_buffers_count, sizeof(uint32));
+	pool->change_count = calloc(orioledb_temp_buffers_count, sizeof(uint32));
 
-	if (!local_ppool_pages || !local_ppool_page_descs || !pool->usage_count)
+	if (!local_ppool_pages || !local_ppool_page_descs || !pool->usage_count ||
+		!pool->change_count)
 		ereport(ERROR, errmsg("Failed to allocate memory for local page pool"));
 
 	for (int i = 0; i < orioledb_temp_buffers_count; i++)
@@ -602,6 +604,7 @@ local_ppool_alloc_page(PagePool *pool, int kind)
 		if (local_ppool_pages[i] == NULL)
 		{
 			local_ppool_pages[i] = (Page) MemoryContextAllocZero(local_pool->slab_context, ORIOLEDB_BLCKSZ);
+			O_PAGE_HEADER(local_ppool_pages[i])->pageChangeCount = local_pool->change_count[i];
 			local_pool->alloc_current_slot = i;
 			/* Set the local page bit */
 			return i | BLKNO_LOCAL_BIT;
@@ -617,6 +620,9 @@ local_ppool_free_page(PagePool *pool, OInMemoryBlkno blkno, bool haveLock)
 	int			i = blkno & O_BLKNO_MASK;
 	LocalPagePool *local_pool = (LocalPagePool *) pool;
 
+	/* As o_ppool_free_page() does for a shared page */
+	O_PAGE_CHANGE_COUNT_INC(local_ppool_pages[i]);
+	local_pool->change_count[i] = O_PAGE_GET_CHANGE_COUNT(local_ppool_pages[i]);
 	pfree(local_ppool_pages[i]);
 	local_ppool_pages[i] = NULL;
 	local_pool->usage_count[i] = 0;

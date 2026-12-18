@@ -616,3 +616,44 @@ class TempLocalPoolTest(BaseTest):
 
 		con.close()
 		node.stop()
+
+	def test_ctid_insert_hint_after_slot_reuse(self):
+		"""
+		A ctid primary key insert starts from the leaf the backend used last.
+		Inserts into another temp table evict that leaf and give its local
+		pool slot to a page of the other table.  The slot's page change
+		count must not restart, or the stale hint matches the new page and
+		the insert lands in the other table's tree.
+		"""
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
+		    "orioledb.temp_buffers = 1MB\n"
+		    "orioledb.debug_disable_pools_limit = true\n"
+		    "orioledb.debug_disable_bgwriter = true\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION orioledb;")
+		con = node.connect()
+		con.execute("""
+			CREATE TEMP TABLE o_hint_a (v text COLLATE "C") USING orioledb;
+			CREATE TEMP TABLE o_hint_b (v text COLLATE "C") USING orioledb;
+			INSERT INTO o_hint_a SELECT 'a' || repeat('a', 500)
+				FROM generate_series(1, 1000);
+		""")
+		con.commit()
+
+		n = 30
+		for k in range(n):
+			con.execute(f"INSERT INTO o_hint_a VALUES ('a{k}');")
+			con.execute("INSERT INTO o_hint_b SELECT 'b' || repeat('b', 1000) "
+			            "FROM generate_series(1, 300);")
+			con.commit()
+
+		# Don't scan o_hint_b: a tree it shares pages with may never end
+		self.assertEqual(
+		    con.execute("SELECT count(*), "
+		                "count(*) FILTER (WHERE left(v, 1) = 'b') "
+		                "FROM o_hint_a;")[0], (1000 + n, 0))
+
+		con.close()
+		node.stop()
