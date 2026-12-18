@@ -69,11 +69,6 @@ StaticAssertDecl(sizeof(OrioleBtreeAioTargetData) <=
 /* Initialisation: registers the target + callback descriptors. */
 extern void orioledb_aio_init(void);
 
-/* Shared pool of prefetch buffers, allocated for io_method = worker only */
-extern Size btree_prefetch_shmem_needs(void);
-extern void btree_prefetch_shmem_init(Pointer ptr, bool found);
-
-
 /*
  * Per-scan prefetch ring buffer used by btree seqscan to issue async reads
  * of leaf pages ahead of consumption.  Treat the struct as opaque.

@@ -31,6 +31,8 @@
  */
 #if PG_VERSION_NUM >= 180000
 
+#include "utils/page_pool.h"
+
 #include "miscadmin.h"
 #include "storage/aio.h"
 #include "storage/aio_types.h"
@@ -315,149 +317,6 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 }
 
 /* --------------------------------------------------------------------------
- * Shared pool of prefetch buffers, for io_method = worker.
- *
- * An io worker can only write into shared memory, so with io_method = worker
- * the ring reads into buffers taken from this pool.  Only io_workers reads
- * proceed at once, so the pool is sized by its own setting rather than per
- * backend; a ring that finds no free buffer reads synchronously.  A buffer
- * is held from submit until its page is copied out, or until the read it is
- * the target of has finished, never longer.
- * -------------------------------------------------------------------------- */
-
-typedef struct BTreePrefetchPool
-{
-	int			nbuffers;
-	pg_atomic_uint32 nextSearch;	/* where the next free-buffer search
-									 * starts */
-	/* owner of each buffer: 0 if free, else the owner's ProcNumber + 1 */
-	pg_atomic_uint32 owner[FLEXIBLE_ARRAY_MEMBER];
-} BTreePrefetchPool;
-
-static BTreePrefetchPool *prefetchPool = NULL;
-static char *prefetchPoolBuffers = NULL;
-
-/*
- * Wait reference of the read each buffer this backend holds is the target
- * of, so that the buffers can be released safely when the backend exits.
- */
-static PgAioWaitRef *heldBufferWrefs = NULL;
-static bool prefetchPoolExitRegistered = false;
-
-static bool
-prefetch_pool_enabled(void)
-{
-	return io_method == IOMETHOD_WORKER && btree_prefetch_buffers > 0;
-}
-
-Size
-btree_prefetch_shmem_needs(void)
-{
-	Size		size;
-
-	if (!prefetch_pool_enabled())
-		return 0;
-
-	size = add_size(offsetof(BTreePrefetchPool, owner),
-					mul_size(btree_prefetch_buffers, sizeof(pg_atomic_uint32)));
-	size = add_size(size, PG_IO_ALIGN_SIZE);
-	size = add_size(size, mul_size(btree_prefetch_buffers, ORIOLEDB_BLCKSZ));
-	return size;
-}
-
-void
-btree_prefetch_shmem_init(Pointer ptr, bool found)
-{
-	Size		headerSize;
-
-	if (!prefetch_pool_enabled())
-		return;
-
-	headerSize = offsetof(BTreePrefetchPool, owner) +
-		btree_prefetch_buffers * sizeof(pg_atomic_uint32);
-	prefetchPool = (BTreePrefetchPool *) ptr;
-	prefetchPoolBuffers = (char *) TYPEALIGN(PG_IO_ALIGN_SIZE, ptr + headerSize);
-
-	if (!found)
-	{
-		prefetchPool->nbuffers = btree_prefetch_buffers;
-		pg_atomic_init_u32(&prefetchPool->nextSearch, 0);
-		for (int i = 0; i < btree_prefetch_buffers; i++)
-			pg_atomic_init_u32(&prefetchPool->owner[i], 0);
-	}
-}
-
-#define POOL_BUFFER(i) (prefetchPoolBuffers + (Size) (i) * ORIOLEDB_BLCKSZ)
-
-/*
- * Gives a buffer back.  At backend exit prefetch_pool_at_exit() may have
- * done so already, before the scan's ring gets destroyed, and someone else
- * may hold the buffer by then, so only a buffer still ours is released.
- * The compare-and-exchange is a full barrier: the page is copied out before
- * another backend can reuse the buffer.
- */
-static void
-prefetch_pool_release(int i)
-{
-	uint32		expected = (uint32) MyProcNumber + 1;
-
-	if (pg_atomic_compare_exchange_u32(&prefetchPool->owner[i], &expected, 0))
-		pgaio_wref_clear(&heldBufferWrefs[i]);
-}
-
-/*
- * Releases the buffers a backend still holds when it exits, waiting first
- * for the reads that target them.  Runs before AIO shuts down for this
- * backend, as it is registered later -- and also before an open transaction
- * is aborted, so before the rings of its scans release the same buffers.
- */
-static void
-prefetch_pool_at_exit(int code, Datum arg)
-{
-	for (int i = 0; i < prefetchPool->nbuffers; i++)
-	{
-		if (pg_atomic_read_u32(&prefetchPool->owner[i]) !=
-			(uint32) MyProcNumber + 1)
-			continue;
-		if (pgaio_wref_valid(&heldBufferWrefs[i]))
-			pgaio_wref_wait(&heldBufferWrefs[i]);
-		prefetch_pool_release(i);
-	}
-}
-
-/* Takes a free buffer of the pool, or returns -1 if there is none. */
-static int
-prefetch_pool_acquire(void)
-{
-	int			n = prefetchPool->nbuffers;
-	uint32		start;
-
-	if (!prefetchPoolExitRegistered)
-	{
-		heldBufferWrefs = MemoryContextAllocZero(TopMemoryContext,
-												 sizeof(PgAioWaitRef) * n);
-		for (int i = 0; i < n; i++)
-			pgaio_wref_clear(&heldBufferWrefs[i]);
-		before_shmem_exit(prefetch_pool_at_exit, (Datum) 0);
-		prefetchPoolExitRegistered = true;
-	}
-
-	start = pg_atomic_fetch_add_u32(&prefetchPool->nextSearch, 1) % n;
-	for (int k = 0; k < n; k++)
-	{
-		int			i = (start + k) % n;
-		uint32		expected = 0;
-
-		if (pg_atomic_read_u32(&prefetchPool->owner[i]) == 0 &&
-			pg_atomic_compare_exchange_u32(&prefetchPool->owner[i], &expected,
-										   (uint32) MyProcNumber + 1))
-			return i;
-	}
-	return -1;
-}
-
-
-/* --------------------------------------------------------------------------
  * Prefetch ring buffer for btree seqscan.
  * -------------------------------------------------------------------------- */
 
@@ -477,7 +336,7 @@ typedef struct PrefetchSlot
 	bool		fullyInRange;
 	uint32		chkpNum;
 	PrefetchSlotState state;
-	int			poolBuffer;		/* pool buffer read into, or -1 */
+	OInMemoryBlkno mainBufBlkno;	/* main pool page read into */
 
 	/*
 	 * One read covers a group of slots holding consecutive pages.  Its first
@@ -497,8 +356,6 @@ struct BTreePrefetchRing
 	int			inflight;		/* number of populated slots */
 	int			refillBatch;	/* refill once this many slots are free */
 	int			combineLimit;	/* pages per read at most */
-	bool		usePool;		/* read into the shared pool */
-	char	   *buffers;		/* depth * ORIOLEDB_BLCKSZ, unless usePool */
 	PrefetchSlot *slots;
 	MemoryContext mctx;
 
@@ -509,7 +366,6 @@ struct BTreePrefetchRing
 	uint64		pendingNextBlock;	/* disk block that may extend it */
 };
 
-#define RING_BUFFER(ring, i) ((ring)->buffers + (i) * ORIOLEDB_BLCKSZ)
 #define RING_NEXT(ring, i) (((i) + 1) % (ring)->depth)
 
 static char *
@@ -517,14 +373,12 @@ prefetch_slot_buffer(BTreePrefetchRing *ring, int i)
 {
 	PrefetchSlot *slot = &ring->slots[i];
 
-	return slot->poolBuffer >= 0 ? POOL_BUFFER(slot->poolBuffer) :
-		RING_BUFFER(ring, i);
+	return (char *) O_GET_IN_MEMORY_PAGE(slot->mainBufBlkno);
 }
 
 /*
  * Creates a ring of the given depth, or returns NULL when prefetching cannot
- * help: io_method = sync runs every read in this process anyway, and
- * io_method = worker needs the shared pool.
+ * help (io_method = sync runs every read in this process anyway).
  */
 BTreePrefetchRing *
 btree_prefetch_ring_create(int depth, MemoryContext mctx)
@@ -536,14 +390,11 @@ btree_prefetch_ring_create(int depth, MemoryContext mctx)
 
 	if (io_method == IOMETHOD_SYNC)
 		return NULL;
-	if (io_method == IOMETHOD_WORKER && !prefetchPool)
-		return NULL;
 
 	oldcxt = MemoryContextSwitchTo(mctx);
 	ring = palloc0(sizeof(BTreePrefetchRing));
 	ring->depth = depth;
 	ring->mctx = mctx;
-	ring->usePool = (io_method == IOMETHOD_WORKER);
 	ring->combineLimit = Max(1, Min(io_combine_limit, PG_UINT8_MAX));
 
 	/*
@@ -552,36 +403,74 @@ btree_prefetch_ring_create(int depth, MemoryContext mctx)
 	 * half of the ring in flight.
 	 */
 	ring->refillBatch = Max(1, Min(ring->combineLimit, depth / 2));
-	if (!ring->usePool)
-		ring->buffers = MemoryContextAllocAligned(mctx,
-												  (Size) depth * ORIOLEDB_BLCKSZ,
-												  PG_IO_ALIGN_SIZE, 0);
 	ring->slots = palloc0(sizeof(PrefetchSlot) * depth);
 	for (int i = 0; i < depth; i++)
 	{
 		ring->slots[i].state = PREFETCH_SLOT_EMPTY;
-		ring->slots[i].poolBuffer = -1;
+		ring->slots[i].mainBufBlkno = OInvalidInMemoryBlkno;
 		pgaio_wref_clear(&ring->slots[i].wref);
 	}
 	MemoryContextSwitchTo(oldcxt);
 
+	ppool_reserve_pages(get_ppool(OPagePoolMain), PPOOL_RESERVE_PREFETCH, depth);
+
 	return ring;
 }
 
-/* Empties a slot, first waiting for the read targeting its buffer, if any */
+/*
+ * Discard a slot: wait for any in-flight read and free its pool page.
+ * Used by ring destroy and when recycling an unconsumed prefetch page.
+ */
 static void
-prefetch_slot_clear(PrefetchSlot *slot)
+prefetch_slot_discard(PrefetchSlot *slot)
 {
 	if (slot->state == PREFETCH_SLOT_ASYNC && pgaio_wref_valid(&slot->wref))
 		pgaio_wref_wait(&slot->wref);
 	pgaio_wref_clear(&slot->wref);
-	if (slot->poolBuffer >= 0)
+	if (OInMemoryBlknoIsValid(slot->mainBufBlkno))
 	{
-		prefetch_pool_release(slot->poolBuffer);
-		slot->poolBuffer = -1;
+		ppool_free_page(get_ppool(OPagePoolMain), slot->mainBufBlkno, false);
+		slot->mainBufBlkno = OInvalidInMemoryBlkno;
 	}
 	slot->groupSize = 0;
 	slot->state = PREFETCH_SLOT_EMPTY;
+}
+
+/*
+ * Detach a slot after promoting its page to live: the page stays in the
+ * main pool (descriptor initialized, UCM-managed) and is no longer owned
+ * by the ring.
+ */
+static void
+prefetch_slot_detach(PrefetchSlot *slot)
+{
+	pgaio_wref_clear(&slot->wref);
+	slot->mainBufBlkno = OInvalidInMemoryBlkno;
+	slot->groupSize = 0;
+	slot->state = PREFETCH_SLOT_EMPTY;
+}
+
+/*
+ * Promote a prefetched page to a live pool page.  The caller must have
+ * already converted the on-disk header to in-memory format (via
+ * btree_finish_plain_page_read).
+ *
+ * No locking is needed: the page was just allocated for prefetch and no
+ * downlink points to it, so no other backend can find it.  We must not
+ * call lock_page here because the AIO read overwrote the page header
+ * (finish_page_read zeroed state to 0), leaving it out of sync with the
+ * UCM; lock_page's ucm_after_update_state would spin on the stale tree.
+ */
+static void
+prefetch_promote_to_live(OInMemoryBlkno blkno, BTreeDescr *desc)
+{
+	OrioleDBPageDesc *page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
+
+	page_desc->oids = desc->oids;
+	page_desc->type = desc->type;
+	page_desc->fileExtent.off = InvalidFileExtentOff;
+	page_desc->fileExtent.len = InvalidFileExtentLen;
+	ppool_ucm_init(get_ppool(OPagePoolMain), blkno);
 }
 
 /*
@@ -608,7 +497,7 @@ prefetch_ring_flush(BTreePrefetchRing *ring)
 	submitted = orioledb_aio_submit_btree_read(ring->pendingDesc,
 											   first->chkpNum,
 											   (off_t) DOWNLINK_GET_DISK_OFF(first->downlink) * ORIOLEDB_BLCKSZ,
-											   dests, n, !ring->usePool,
+											   dests, n, false,
 											   &first->wref, &first->ret);
 	for (i = ring->pendingFirst, n = 0; n < ring->pendingCount;
 		 i = RING_NEXT(ring, i), n++)
@@ -620,16 +509,14 @@ prefetch_ring_flush(BTreePrefetchRing *ring)
 		{
 			slot->state = PREFETCH_SLOT_ASYNC;
 			slot->wref = first->wref;
-			if (slot->poolBuffer >= 0)
-				heldBufferWrefs[slot->poolBuffer] = first->wref;
 		}
 		else
 		{
 			slot->state = PREFETCH_SLOT_DEFERRED;
-			if (slot->poolBuffer >= 0)
+			if (OInMemoryBlknoIsValid(slot->mainBufBlkno))
 			{
-				prefetch_pool_release(slot->poolBuffer);
-				slot->poolBuffer = -1;
+				ppool_free_page(get_ppool(OPagePoolMain), slot->mainBufBlkno, false);
+				slot->mainBufBlkno = OInvalidInMemoryBlkno;
 			}
 		}
 	}
@@ -650,14 +537,13 @@ btree_prefetch_ring_destroy(BTreePrefetchRing *ring)
 	 */
 	while (ring->inflight > 0)
 	{
-		prefetch_slot_clear(&ring->slots[ring->tail]);
+		prefetch_slot_discard(&ring->slots[ring->tail]);
 		ring->tail = RING_NEXT(ring, ring->tail);
 		ring->inflight--;
 	}
 
 	pfree(ring->slots);
-	if (ring->buffers)
-		pfree(ring->buffers);
+	ppool_release_reserved(get_ppool(OPagePoolMain), PPOOL_RESERVE_PREFETCH_MASK);
 	pfree(ring);
 }
 
@@ -697,7 +583,7 @@ btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 	idx = ring->head;
 	slot = &ring->slots[idx];
 	Assert(slot->state == PREFETCH_SLOT_EMPTY);
-	Assert(slot->poolBuffer < 0);
+	Assert(!OInMemoryBlknoIsValid(slot->mainBufBlkno));
 
 	slot->downlink = downlink;
 	slot->csn = csn;
@@ -714,17 +600,15 @@ btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 		return true;
 	}
 
-	if (ring->usePool)
+	if (!o_ppool_try_reserve_pages(get_ppool(OPagePoolMain),
+								  PPOOL_RESERVE_PREFETCH, 1))
 	{
-		slot->poolBuffer = prefetch_pool_acquire();
-		if (slot->poolBuffer < 0)
-		{
-			/* no buffer to read into: read this page at consume */
-			prefetch_ring_flush(ring);
-			slot->state = PREFETCH_SLOT_DEFERRED;
-			return true;
-		}
+		prefetch_ring_flush(ring);
+		slot->state = PREFETCH_SLOT_DEFERRED;
+		return true;
 	}
+	slot->mainBufBlkno = ppool_alloc_page(get_ppool(OPagePoolMain),
+										  PPOOL_RESERVE_PREFETCH);
 
 	/* Extend the pending group if this page continues it on disk */
 	if (ring->pendingCount > 0 &&
@@ -793,21 +677,39 @@ btree_prefetch_ring_consume(BTreePrefetchRing *ring,
 				Assert(ring->slots[i].state == PREFETCH_SLOT_ASYNC);
 				ring->slots[i].state = PREFETCH_SLOT_DONE;
 			}
-			memcpy(dest, prefetch_slot_buffer(ring, idx), ORIOLEDB_BLCKSZ);
 		}
 		if (aioResult.status == PGAIO_RS_UNKNOWN)
 			elog(ERROR, "orioledb async read finished with no result");
 		if (aioResult.status != PGAIO_RS_OK)
 			pgaio_result_report(aioResult, &slot->ret.target_data, ERROR);
 
-		prefetch_slot_clear(slot);
-		*result_out = btree_finish_plain_page_read(dest);
+		/*
+		 * Convert the on-disk header to in-memory format and verify the
+		 * checksum.  On success, promote the pool page to a live cached
+		 * page so it stays in the pool for future access.  On failure,
+		 * discard the page and let the caller report the error.
+		 */
+		*result_out = btree_finish_plain_page_read(prefetch_slot_buffer(ring, idx));
+		memcpy(dest, prefetch_slot_buffer(ring, idx), ORIOLEDB_BLCKSZ);
+		if (*result_out == OReadPageResultOk)
+		{
+			prefetch_promote_to_live(slot->mainBufBlkno, desc);
+			prefetch_slot_detach(slot);
+		}
+		else
+			prefetch_slot_discard(slot);
 	}
 	else if (slot->state == PREFETCH_SLOT_DONE)
 	{
+		*result_out = btree_finish_plain_page_read(prefetch_slot_buffer(ring, idx));
 		memcpy(dest, prefetch_slot_buffer(ring, idx), ORIOLEDB_BLCKSZ);
-		prefetch_slot_clear(slot);
-		*result_out = btree_finish_plain_page_read(dest);
+		if (*result_out == OReadPageResultOk)
+		{
+			prefetch_promote_to_live(slot->mainBufBlkno, desc);
+			prefetch_slot_detach(slot);
+		}
+		else
+			prefetch_slot_discard(slot);
 	}
 	else
 	{
@@ -816,7 +718,7 @@ btree_prefetch_ring_consume(BTreePrefetchRing *ring,
 
 		Assert(slot->state == PREFETCH_SLOT_DEFERRED);
 		downlink = slot->downlink;
-		prefetch_slot_clear(slot);
+		prefetch_slot_discard(slot);
 		*result_out = read_page_from_disk(desc, dest, downlink, &extent);
 	}
 
@@ -827,24 +729,15 @@ btree_prefetch_ring_consume(BTreePrefetchRing *ring,
 
 #ifdef IS_DEV
 /*
- * Number of shared prefetch buffers held by any backend, for tests that a
- * scan releases them however it ends.  Zero when there is no pool.
+ * Kept for backward compatibility with existing test SQL.  Always returns 0
+ * now that prefetched pages use the main page pool instead of a separate
+ * shared buffer pool.
  */
 PG_FUNCTION_INFO_V1(orioledb_prefetch_buffers_held);
 
 Datum
 orioledb_prefetch_buffers_held(PG_FUNCTION_ARGS)
 {
-	int32		held = 0;
-
-#if PG_VERSION_NUM >= 180000
-	if (prefetchPool)
-	{
-		for (int i = 0; i < prefetchPool->nbuffers; i++)
-			if (pg_atomic_read_u32(&prefetchPool->owner[i]) != 0)
-				held++;
-	}
-#endif
-	PG_RETURN_INT32(held);
+	PG_RETURN_INT32(0);
 }
 #endif

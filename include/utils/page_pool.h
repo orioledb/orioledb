@@ -26,7 +26,8 @@
 #define PPOOL_RESERVE_INSERT	1
 #define PPOOL_RESERVE_FIND	2
 #define PPOOL_RESERVE_SHARED_INFO_INSERT	3
-#define PPOOL_RESERVE_COUNT	4
+#define PPOOL_RESERVE_PREFETCH	4
+#define PPOOL_RESERVE_COUNT	5
 
 #define PPOOL_KIND_GET_MASK(kind) (1 << (kind))
 
@@ -34,8 +35,10 @@
 #define PPOOL_RESERVE_INSERT_MASK PPOOL_KIND_GET_MASK(PPOOL_RESERVE_INSERT)
 #define PPOOL_RESERVE_FIND_MASK PPOOL_KIND_GET_MASK(PPOOL_RESERVE_FIND)
 #define PPOOL_RESERVE_SHARED_INFO_INSERT_MASK PPOOL_KIND_GET_MASK(PPOOL_RESERVE_SHARED_INFO_INSERT)
+#define PPOOL_RESERVE_PREFETCH_MASK PPOOL_KIND_GET_MASK(PPOOL_RESERVE_PREFETCH)
 #define PPOOL_RESERVE_MASK_ALL (PPOOL_RESERVE_META_MASK | PPOOL_RESERVE_INSERT_MASK \
-								| PPOOL_RESERVE_FIND_MASK | PPOOL_RESERVE_SHARED_INFO_INSERT_MASK)
+								| PPOOL_RESERVE_FIND_MASK | PPOOL_RESERVE_SHARED_INFO_INSERT_MASK \
+								| PPOOL_RESERVE_PREFETCH_MASK)
 
 typedef struct PagePool PagePool;
 
@@ -166,6 +169,7 @@ typedef struct OPagePool
 
 /* Shared memory based page pool operations */
 
+extern bool o_ppool_try_reserve_pages(PagePool *pool, int kind, int count);
 extern Size o_ppool_estimate_space(OPagePool *pool, OInMemoryBlkno offset, OInMemoryBlkno size, bool debug);
 extern void o_ppool_shmem_init(OPagePool *pool, Pointer ptr, bool found);
 
