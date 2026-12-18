@@ -995,6 +995,86 @@ o_cic_is_native_index(Relation rel, IndexStmt *stmt)
 	return native;
 }
 
+/*
+ * Derived from RefreshMatViewByOid() in commands/matview.c: we run
+ * REFRESH ... CONCURRENTLY as a plain refresh, so PostgreSQL's own
+ * preconditions are never reached.  Keep raising the same errors.
+ *
+ * The index eligibility test below is a copy of is_usable_unique_index().
+ */
+static void
+check_refresh_concurrently_prerequisites(Relation matviewRel)
+{
+	List	   *indexes;
+	ListCell   *lc;
+	bool		has_unique = false;
+	Oid			save_userid;
+	int			save_sec_context;
+	int			save_nestlevel;
+
+	if (!matviewRel->rd_rel->relispopulated)
+		ereport(ERROR,
+				(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+				 errmsg("CONCURRENTLY cannot be used when the materialized view is not populated")));
+
+	/*
+	 * Like PostgreSQL, evaluate the index predicates as the matview owner
+	 * with a safe search_path: RelationGetIndexPredicate() can run or inline
+	 * user-defined immutable functions.
+	 */
+	GetUserIdAndSecContext(&save_userid, &save_sec_context);
+	SetUserIdAndSecContext(matviewRel->rd_rel->relowner,
+						   save_sec_context | SECURITY_RESTRICTED_OPERATION);
+	save_nestlevel = NewGUCNestLevel();
+#if PG_VERSION_NUM >= 170000
+	RestrictSearchPath();
+#endif
+
+	indexes = RelationGetIndexList(matviewRel);
+	foreach(lc, indexes)
+	{
+		Relation	indexRel = index_open(lfirst_oid(lc), AccessShareLock);
+		Form_pg_index indexStruct = indexRel->rd_index;
+
+		if (indexStruct->indisunique &&
+			indexStruct->indimmediate &&
+#if PG_VERSION_NUM < 180000
+			indexRel->rd_rel->relam == BTREE_AM_OID &&
+#endif
+			indexStruct->indisvalid &&
+			RelationGetIndexPredicate(indexRel) == NIL &&
+			indexStruct->indnatts > 0)
+		{
+			int			i;
+
+			has_unique = true;
+			for (i = 0; i < indexStruct->indnatts; i++)
+			{
+				if (indexStruct->indkey.values[i] <= 0)
+				{
+					has_unique = false;
+					break;
+				}
+			}
+		}
+		index_close(indexRel, AccessShareLock);
+		if (has_unique)
+			break;
+	}
+	list_free(indexes);
+
+	AtEOXact_GUC(false, save_nestlevel);
+	SetUserIdAndSecContext(save_userid, save_sec_context);
+
+	if (!has_unique)
+		ereport(ERROR,
+				(errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+				 errmsg("cannot refresh materialized view \"%s\" concurrently",
+						quote_qualified_identifier(get_namespace_name(RelationGetNamespace(matviewRel)),
+												   RelationGetRelationName(matviewRel))),
+				 errhint("Create a unique index with no WHERE clause on one or more columns of the materialized view.")));
+}
+
 static void
 orioledb_utility_command(PlannedStmt *pstmt,
 						 const char *queryString,
@@ -1684,6 +1764,7 @@ orioledb_utility_command(PlannedStmt *pstmt,
 					}
 					else
 					{
+						check_refresh_concurrently_prerequisites(matviewRel);
 						stmt->concurrent = false;
 						elog(WARNING, "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported for orioledb tables yet, using a plain REFRESH MATERIALIZED VIEW instead");
 					}

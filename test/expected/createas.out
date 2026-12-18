@@ -528,6 +528,93 @@ TABLE pg_test_refresh_matview_no_data;
         1
 (1 row)
 
+-- REFRESH CONCURRENTLY is run as a plain refresh, but must still reject what
+-- PostgreSQL rejects
+CREATE TABLE o_test_mv_conc_tbl (a int, b int) USING orioledb;
+INSERT INTO o_test_mv_conc_tbl VALUES (1, 1), (1, 2), (2, 3);
+CREATE MATERIALIZED VIEW o_test_mv_conc USING orioledb
+	AS SELECT a, b FROM o_test_mv_conc_tbl;
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc;
+ERROR:  cannot refresh materialized view "createas.o_test_mv_conc" concurrently
+HINT:  Create a unique index with no WHERE clause on one or more columns of the materialized view.
+CREATE UNIQUE INDEX o_test_mv_conc_partial ON o_test_mv_conc (b) WHERE b > 1;
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc;
+ERROR:  cannot refresh materialized view "createas.o_test_mv_conc" concurrently
+HINT:  Create a unique index with no WHERE clause on one or more columns of the materialized view.
+DROP INDEX o_test_mv_conc_partial;
+CREATE UNIQUE INDEX o_test_mv_conc_expr ON o_test_mv_conc ((b + 1));
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc;
+ERROR:  cannot refresh materialized view "createas.o_test_mv_conc" concurrently
+HINT:  Create a unique index with no WHERE clause on one or more columns of the materialized view.
+DROP INDEX o_test_mv_conc_expr;
+CREATE UNIQUE INDEX o_test_mv_conc_ix ON o_test_mv_conc (b);
+INSERT INTO o_test_mv_conc_tbl VALUES (3, 4);
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc;
+WARNING:  REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported for orioledb tables yet, using a plain REFRESH MATERIALIZED VIEW instead
+SELECT * FROM o_test_mv_conc ORDER BY b;
+ a | b 
+---+---
+ 1 | 1
+ 1 | 2
+ 2 | 3
+ 3 | 4
+(4 rows)
+
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc WITH NO DATA;
+ERROR:  CONCURRENTLY and WITH NO DATA options cannot be used together
+CREATE MATERIALIZED VIEW o_test_mv_conc_np USING orioledb
+	AS SELECT a, b FROM o_test_mv_conc_tbl WITH NO DATA;
+CREATE UNIQUE INDEX o_test_mv_conc_np_ix ON o_test_mv_conc_np (b);
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc_np;
+ERROR:  CONCURRENTLY cannot be used when the materialized view is not populated
+SELECT * FROM o_test_mv_conc_np;
+ERROR:  materialized view "o_test_mv_conc_np" has not been populated
+HINT:  Use the REFRESH MATERIALIZED VIEW command.
+DROP MATERIALIZED VIEW o_test_mv_conc, o_test_mv_conc_np;
+DROP TABLE o_test_mv_conc_tbl;
+-- The index predicates must be evaluated as the matview owner, not as the
+-- user running the REFRESH, and since PostgreSQL 17 with a safe search_path
+CREATE ROLE regress_mv_conc_owner;
+GRANT ALL ON SCHEMA createas TO regress_mv_conc_owner;
+CREATE FUNCTION o_test_mv_conc_pred(int) RETURNS bool LANGUAGE plpgsql IMMUTABLE
+AS $$
+BEGIN
+	IF current_user <> 'regress_mv_conc_owner' THEN
+		RAISE NOTICE 'predicate evaluated as the wrong user';
+	END IF;
+	IF current_setting('server_version_num')::int >= 170000 AND
+	   current_setting('search_path') <> 'pg_catalog, pg_temp' THEN
+		RAISE NOTICE 'predicate evaluated with the caller''s search_path';
+	END IF;
+	RETURN true;
+END $$;
+CREATE TABLE o_test_mv_conc_tbl (a int) USING orioledb;
+INSERT INTO o_test_mv_conc_tbl VALUES (1);
+GRANT SELECT ON o_test_mv_conc_tbl TO regress_mv_conc_owner;
+CREATE MATERIALIZED VIEW o_test_mv_conc USING orioledb
+	AS SELECT a FROM o_test_mv_conc_tbl;
+ALTER MATERIALIZED VIEW o_test_mv_conc OWNER TO regress_mv_conc_owner;
+SET ROLE regress_mv_conc_owner;
+CREATE UNIQUE INDEX o_test_mv_conc_ix ON o_test_mv_conc (a)
+	WHERE o_test_mv_conc_pred(1);
+RESET ROLE;
+-- Reconnect to drop the predicate cached in relcache by CREATE INDEX
+\c
+SET SESSION search_path = 'createas';
+REFRESH MATERIALIZED VIEW CONCURRENTLY o_test_mv_conc;
+WARNING:  REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported for orioledb tables yet, using a plain REFRESH MATERIALIZED VIEW instead
+-- The owner's search_path must not outlive the checks
+SHOW search_path;
+ search_path 
+-------------
+ createas
+(1 row)
+
+DROP MATERIALIZED VIEW o_test_mv_conc;
+DROP TABLE o_test_mv_conc_tbl;
+DROP FUNCTION o_test_mv_conc_pred(int);
+REVOKE ALL ON SCHEMA createas FROM regress_mv_conc_owner;
+DROP ROLE regress_mv_conc_owner;
 RESET enable_seqscan;
 SET allow_in_place_tablespaces = true;
 CREATE TABLESPACE regress_tblspace LOCATION '';
