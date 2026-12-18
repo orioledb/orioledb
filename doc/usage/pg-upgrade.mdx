@@ -24,7 +24,16 @@ next to the extension, and lets it check and transfer those files.
   `postgresql.conf`.
 - Both clusters use OrioleDB builds with the same `ORIOLEDB_BINARY_VERSION`
   (see [binary compatibility](../contributing/binary-compatibility.mdx)).
-- The old cluster is not in S3 mode.
+- The old cluster's OrioleDB checkpoint version is not newer than the new
+  server's.
+- The old cluster is not in S3 mode and does not use
+  `orioledb.device_filename`: the library only transfers local directories.
+- `orioledb_data/` and `orioledb_undo/` may be symbolic links to directories
+  elsewhere, but must not contain symbolic links themselves.  With `--link`
+  the new cluster gets a symbolic link to the same directory; with `--swap`
+  the link is moved; the other modes copy the contents into the new data
+  directory, so it needs enough space (and `--clone` needs the same file
+  system).
 
 :::note
 Always take a backup before upgrading, and run the upgrade against a copy
@@ -57,8 +66,8 @@ Finishing extension library "pg_upgrade_orioledb"             ok
 ```
 
 The check verifies that the old cluster's OrioleDB control file is readable
-and has a binary version the new server supports, so an incompatible upgrade
-fails before anything is changed.
+and has binary and checkpoint versions the new server supports, so an
+incompatible upgrade fails before anything is changed.
 
 `pg_upgrade` preserves database OIDs, relation OIDs and relfilenodes, and
 OrioleDB names its files by `(datoid, relnode)`, so the old cluster's files
@@ -69,6 +78,13 @@ In the last step, while `pg_upgrade` runs the new cluster for the final time,
 OrioleDB rewrites the carried-over index expressions into the new server's
 format in every database that has the extension (see below).  Then **start
 the new cluster**; nothing else is required.
+
+This works whatever extension version a database has.  A database whose
+rewrite fails is reported with a warning instead of failing the upgrade,
+because the files are already transferred by then.  Fix the cause, then run
+`ALTER EXTENSION orioledb UPDATE` (if it is older than 1.8) and
+`SELECT orioledb_upgrade_refresh();` in that database.  Until then its
+expression and partial indexes raise the error shown below.
 
 `orioledb_upgrade_refresh()` performs the same rewrite on demand in the
 current database:

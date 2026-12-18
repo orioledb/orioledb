@@ -2,6 +2,7 @@
 # coding: utf-8
 
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -181,3 +182,36 @@ class PgUpgradeTest(BaseTest):
 		old, new = self.upgrade('swap')
 		self.assertFalse(
 		    os.path.exists(os.path.join(old.data_dir, 'orioledb_data')))
+
+	def move_undo_out(self):
+		"""Turn orioledb_undo into a symlink to a directory elsewhere."""
+		self.node.stop()
+		target = tempfile.mkdtemp(prefix='orioledb_undo_')
+		self.addCleanup(shutil.rmtree, target, True)
+		target = os.path.join(target, 'undo')
+		undo = os.path.join(self.node.data_dir, 'orioledb_undo')
+		shutil.move(undo, target)
+		os.symlink(target, undo)
+		self.node.start()
+		return target
+
+	def test_symlinked_undo_copy(self):
+		self.move_undo_out()
+		old, new = self.upgrade('copy')
+		undo = os.path.join(new.data_dir, 'orioledb_undo')
+		self.assertFalse(os.path.islink(undo))
+		self.assertTrue(os.path.isdir(undo))
+
+	def test_symlinked_undo_link(self):
+		target = self.move_undo_out()
+		old, new = self.upgrade('link')
+		undo = os.path.join(new.data_dir, 'orioledb_undo')
+		self.assertTrue(os.path.islink(undo))
+		self.assertEqual(os.path.realpath(undo), os.path.realpath(target))
+
+	def test_old_extension_version(self):
+		# orioledb_upgrade_refresh() appeared in 1.8
+		self.node.safe_psql("CREATE DATABASE old_ext;")
+		self.node.safe_psql("CREATE EXTENSION orioledb VERSION '1.7';",
+		                    dbname='old_ext')
+		self.upgrade('copy')

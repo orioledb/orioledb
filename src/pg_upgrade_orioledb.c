@@ -35,7 +35,7 @@
 
 /*
  * Check that the old cluster's OrioleDB files can be used by the new server.
- * Mirrors check_checkpoint_control().
+ * Mirrors get_checkpoint_control_data() and check_checkpoint_control().
  */
 void
 _PG_upgrade_check(void)
@@ -51,10 +51,16 @@ _PG_upgrade_check(void)
 	if (fd < 0)
 		pg_fatal("could not open OrioleDB control file \"%s\": %m", path);
 	nread = read(fd, &control, sizeof(control));
+	if (nread < 0)
+		pg_fatal("could not read OrioleDB control file \"%s\": %m", path);
+	close(fd);
+
+	/* Like get_checkpoint_control_data(): no checkpoint has finished yet */
+	if (nread == 0)
+		return;
 	if (nread != sizeof(control))
 		pg_fatal("could not read OrioleDB control file \"%s\": read %d of %zu bytes",
 				 path, nread, sizeof(control));
-	close(fd);
 
 	if (control.controlFileVersion != ORIOLEDB_CHECKPOINT_CONTROL_VERSION)
 		pg_fatal("OrioleDB control file of the old cluster has version %u, but the new server requires version %d",
@@ -72,9 +78,22 @@ _PG_upgrade_check(void)
 				 UNPACK_BINARY_VERSION(control.binaryVersion),
 				 ORIOLEDB_BINARY_VERSION);
 
+	/*
+	 * Only crash recovery checks this in the server, and the new cluster
+	 * starts without it.
+	 */
+	if (UNPACK_CHECKPOINT_VERSION(control.binaryVersion) > ORIOLEDB_CHECKPOINT_VERSION)
+		pg_fatal("OrioleDB files of the old cluster have checkpoint version %u, but the new server supports checkpoint version %d at most",
+				 UNPACK_CHECKPOINT_VERSION(control.binaryVersion),
+				 ORIOLEDB_CHECKPOINT_VERSION);
+
 	/* In S3 mode the data lives in the bucket, not in the local files */
 	if (control.s3Mode)
 		pg_fatal("upgrading an OrioleDB cluster in S3 mode is not supported");
+
+	/* Likewise for the data in orioledb.device_filename */
+	if (control.mmapDataLength != 0)
+		pg_fatal("upgrading an OrioleDB cluster that uses orioledb.device_filename is not supported");
 }
 
 static void
@@ -141,19 +160,25 @@ transfer_dir(const char *old_dir, const char *new_dir)
 
 /*
  * Replace new_dir with the contents of old_dir.  A missing old_dir is fine
- * unless it is required.
+ * unless it is required.  old_dir may be a symlink to a directory elsewhere.
  */
 static void
 transfer_location(const char *old_dir, const char *new_dir, bool required)
 {
 	struct stat st;
+	bool		is_link;
 
-	if (stat(old_dir, &st) != 0)
+	if (lstat(old_dir, &st) != 0)
 	{
 		if (errno == ENOENT && !required)
 			return;
 		pg_fatal("could not stat directory \"%s\": %m", old_dir);
 	}
+	is_link = S_ISLNK(st.st_mode);
+	if (is_link && stat(old_dir, &st) != 0)
+		pg_fatal("could not stat directory \"%s\": %m", old_dir);
+	if (!S_ISDIR(st.st_mode))
+		pg_fatal("\"%s\" is not a directory", old_dir);
 
 	pg_log(PG_VERBOSE, "transferring \"%s\" to \"%s\"", old_dir, new_dir);
 
@@ -174,6 +199,25 @@ transfer_location(const char *old_dir, const char *new_dir, bool required)
 		return;
 	}
 #endif
+
+	if (is_link && user_opts.transfer_mode == TRANSFER_MODE_LINK)
+	{
+		/*
+		 * Hard links can't cross file systems.  The new cluster takes over
+		 * the target, as it takes over the old cluster's linked files.
+		 */
+		char	   *target = realpath(old_dir, NULL);
+
+		if (target == NULL)
+			pg_fatal("could not resolve symbolic link \"%s\": %m", old_dir);
+		if (symlink(target, new_dir) != 0)
+			pg_fatal("could not create symbolic link \"%s\": %m", new_dir);
+		free(target);
+		if (fsync_parent_path(new_dir) != 0)
+			pg_fatal("could not synchronize parent directory of \"%s\": %m",
+					 new_dir);
+		return;
+	}
 
 	transfer_dir(old_dir, new_dir);
 }
@@ -210,9 +254,14 @@ _PG_upgrade_transfer(void)
 /*
  * Runs while the upgraded cluster is up for the last time under pg_upgrade.
  * The new server notices the cross-major upgrade only at its first start
- * after the transfer, which happens inside pg_upgrade, so rewrite the
- * carried-over index expressions now instead of relying on the first use
- * after pg_upgrade.
+ * after the transfer, which happens here, so rewrite the carried-over index
+ * expressions now: the shutdown checkpoint stamps the new major, so the
+ * first-use refresh won't happen after pg_upgrade.
+ *
+ * orioledb_upgrade_refresh() is called through a temporary function because
+ * the SQL one exists only since extension version 1.8.  The files are
+ * already transferred, so a failing database is reported instead of failing
+ * the upgrade; its stale indexes raise an error that names the fix.
  */
 void
 _PG_upgrade_finish(void)
@@ -224,15 +273,17 @@ _PG_upgrade_finish(void)
 
 		PQclear(executeQueryOrDie(conn,
 								  "DO $$\n"
-								  "DECLARE\n"
-								  "	nsp name;\n"
 								  "BEGIN\n"
-								  "	SELECT n.nspname INTO nsp\n"
-								  "	FROM pg_catalog.pg_extension e\n"
-								  "	JOIN pg_catalog.pg_namespace n ON n.oid = e.extnamespace\n"
-								  "	WHERE e.extname = 'orioledb';\n"
-								  "	IF FOUND THEN\n"
-								  "		EXECUTE pg_catalog.format('SELECT %%I.orioledb_upgrade_refresh()', nsp);\n"
+								  "	IF EXISTS (SELECT FROM pg_catalog.pg_extension\n"
+								  "			   WHERE extname = 'orioledb') THEN\n"
+								  "		CREATE FUNCTION pg_temp.orioledb_upgrade_refresh() RETURNS void\n"
+								  "			AS '$libdir/orioledb', 'orioledb_upgrade_refresh' LANGUAGE C;\n"
+								  "		BEGIN\n"
+								  "			PERFORM pg_temp.orioledb_upgrade_refresh();\n"
+								  "		EXCEPTION WHEN OTHERS THEN\n"
+								  "			RAISE WARNING 'could not refresh OrioleDB expressions in database \"%%\": %%',\n"
+								  "				pg_catalog.current_database(), SQLERRM;\n"
+								  "		END;\n"
 								  "	END IF;\n"
 								  "END\n"
 								  "$$"));
