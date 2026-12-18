@@ -1492,6 +1492,21 @@ o_btree_iterator_fetch(BTreeIterator *it, CommitSeqNo *tupleCsn,
 			return result;
 		}
 	}
+#ifdef USE_ASSERT_CHECKING
+	else if (!O_TUPLE_IS_NULL(result) && endKey != NULL)
+	{
+		int			cmp;
+
+		/*
+		 * iterator_end_may_be_on_page() let us skip the comparison with the
+		 * end key.  Check that it would have passed.
+		 */
+		cmp = o_btree_cmp(desc, &result, BTreeKeyLeafTuple, endKey, endKind);
+		if (IT_IS_BACKWARD(it))
+			cmp *= -1;
+		Assert(cmp < (endIsIncluded ? 1 : 0));
+	}
+#endif
 
 #ifdef USE_ASSERT_CHECKING
 	if (!O_TUPLE_IS_NULL(result))
