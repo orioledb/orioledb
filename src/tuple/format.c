@@ -714,26 +714,13 @@ o_tuple_fill_ex(TupleDesc tupleDesc, OTupleFixedFormatSpec *spec,
 			toastValue.raw_size = o_get_raw_size(value);
 			toastValue.toasted_size = o_get_src_size(value);
 
-			{
-				if (VARATT_IS_COMPRESSED(value))
-				{
-					if (att->attcompression == InvalidCompressionMethod)
-						att->attcompression = default_toast_compression;
-					switch (att->attcompression)
-					{
-						case TOAST_PGLZ_COMPRESSION:
-							toastValue.compression = TOAST_PGLZ_COMPRESSION_ID;
-							break;
-						case TOAST_LZ4_COMPRESSION:
-							toastValue.compression = TOAST_LZ4_COMPRESSION_ID;
-							break;
-						default:
-							toastValue.compression = TOAST_INVALID_COMPRESSION_ID;
-					}
-				}
-				else
-					toastValue.compression = TOAST_INVALID_COMPRESSION_ID;
-			}
+			/*
+			 * Record the method the value is actually compressed with,
+			 * whether it is inline compressed or an already external pointer
+			 * being TOASTed again; not the column's attcompression.
+			 */
+			toastValue.compression =
+				toast_get_compression_id((struct varlena *) DatumGetPointer(value));
 
 			data_length = sizeof(OToastValue);
 			memcpy(data, &toastValue, data_length);
