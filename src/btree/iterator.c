@@ -1642,6 +1642,35 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	if (stop <= loc->itemOffset)
 		return false;
 
+#ifdef USE_ASSERT_CHECKING
+
+	/*
+	 * Check that o_find_tuple_version() returns the same tuples, with the
+	 * snapshot's csn.
+	 */
+	probe = *loc;
+	for (; probe.itemOffset < stop; probe.itemOffset++)
+	{
+		OTuple		tuple,
+					walked;
+		CommitSeqNo walkedCsn = COMMITSEQNO_INPROGRESS;
+		int			len;
+
+		BTREE_PAGE_READ_LEAF_TUPLE(tuple, context->img, &probe);
+		len = o_btree_len(desc, tuple, OTupleLength);
+
+		walked = o_find_tuple_version(desc, context->img, &probe,
+									  &it->oSnapshot, &walkedCsn,
+									  it->tupleCxt, NULL, NULL);
+		Assert(!O_TUPLE_IS_NULL(walked));
+		Assert(walked.formatFlags == tuple.formatFlags);
+		Assert(o_btree_len(desc, walked, OTupleLength) == len);
+		Assert(memcmp(walked.data, tuple.data, len) == 0);
+		Assert(walkedCsn == it->oSnapshot.csn);
+		pfree(walked.data);
+	}
+#endif
+
 	/*
 	 * Moving past the last item of a partial page needs its hikeys.  Load
 	 * them now: if loading failed later, finding the position again would
