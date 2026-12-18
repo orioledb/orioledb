@@ -47,6 +47,60 @@ SELECT (SELECT row(count(*), sum(b), sum(id)) FROM o WHERE n = 5 AND b > 100) =
 SELECT (SELECT count(*) FROM generate_series(0, 4999, 7) k JOIN o ON o.c = k) =
 	   (SELECT count(*) FROM generate_series(0, 4999, 7) k JOIN h ON h.c = k) AS joined;
 
+-- A DESC key column, for which the end bound comparison is reversed
+CREATE TABLE od (id int PRIMARY KEY, c int) USING orioledb;
+CREATE TABLE hd (id int PRIMARY KEY, c int);
+INSERT INTO od SELECT g, (g * 7919) % 5000 FROM generate_series(1, 30000) g;
+INSERT INTO hd SELECT * FROM od;
+CREATE INDEX od_c ON od (c DESC);
+CREATE INDEX hd_c ON hd (c DESC);
+VACUUM ANALYZE hd;
+ANALYZE od;
+
+EXPLAIN (COSTS OFF) SELECT count(*), sum(c), sum(id) FROM od WHERE c <= 4000;
+
+SELECT (SELECT row(count(*), sum(c), sum(id)) FROM od WHERE c <= 4000) =
+	   (SELECT row(count(*), sum(c), sum(id)) FROM hd WHERE c <= 4000) AS desc_bounded;
+SELECT (SELECT row(count(*), sum(c), sum(id)) FROM od WHERE c > 1000 AND c < 1500) =
+	   (SELECT row(count(*), sum(c), sum(id)) FROM hd WHERE c > 1000 AND c < 1500) AS desc_exclusive;
+SELECT (SELECT array_agg(row(c, id)::text) FROM
+			(SELECT c, id FROM od WHERE c BETWEEN 1000 AND 1200 ORDER BY c DESC, id) s) =
+	   (SELECT array_agg(row(c, id)::text) FROM
+			(SELECT c, id FROM hd WHERE c BETWEEN 1000 AND 1200 ORDER BY c DESC, id) s) AS desc_ordered;
+
+-- A fixed-length by-reference key column.  The slot's values point into the
+-- page image, so nodes that keep rows must copy them.
+CREATE TABLE ou (id int PRIMARY KEY, u uuid) USING orioledb;
+CREATE TABLE hu (id int PRIMARY KEY, u uuid);
+INSERT INTO ou SELECT g, ('00000000-0000-4000-8000-' ||
+		lpad(to_hex((g * 7919) % 20011), 12, '0'))::uuid
+	FROM generate_series(1, 20000) g;
+INSERT INTO hu SELECT * FROM ou;
+CREATE INDEX ou_u ON ou (u);
+CREATE INDEX hu_u ON hu (u);
+VACUUM ANALYZE hu;
+ANALYZE ou;
+
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM ou
+	WHERE u > '00000000-0000-4000-8000-000000000000';
+
+SELECT (SELECT row(count(*), sum(id)) FROM ou
+			WHERE u > '00000000-0000-4000-8000-000000000000') =
+	   (SELECT row(count(*), sum(id)) FROM hu
+			WHERE u > '00000000-0000-4000-8000-000000000000') AS uuid_bounded;
+-- A tuplestore between the scan and the aggregate
+SELECT (WITH b AS MATERIALIZED (SELECT u, id FROM ou
+			WHERE u > '00000000-0000-4000-8000-000000000000')
+		SELECT row(count(*), sum(id), md5(string_agg(u::text, ',' ORDER BY u, id)))
+		FROM b) =
+	   (WITH b AS MATERIALIZED (SELECT u, id FROM hu
+			WHERE u > '00000000-0000-4000-8000-000000000000')
+		SELECT row(count(*), sum(id), md5(string_agg(u::text, ',' ORDER BY u, id)))
+		FROM b) AS uuid_materialized;
+-- A sort of the values themselves
+SELECT (SELECT md5(string_agg(u::text, ',' ORDER BY u, id)) FROM ou) =
+	   (SELECT md5(string_agg(u::text, ',' ORDER BY u, id)) FROM hu) AS uuid_sorted;
+
 -- A cursor stopping inside a batch
 BEGIN;
 DECLARE cur CURSOR FOR SELECT c, id FROM o WHERE c >= 0;

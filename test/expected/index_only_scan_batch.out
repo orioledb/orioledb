@@ -90,6 +90,100 @@ SELECT (SELECT count(*) FROM generate_series(0, 4999, 7) k JOIN o ON o.c = k) =
  t
 (1 row)
 
+-- A DESC key column, for which the end bound comparison is reversed
+CREATE TABLE od (id int PRIMARY KEY, c int) USING orioledb;
+CREATE TABLE hd (id int PRIMARY KEY, c int);
+INSERT INTO od SELECT g, (g * 7919) % 5000 FROM generate_series(1, 30000) g;
+INSERT INTO hd SELECT * FROM od;
+CREATE INDEX od_c ON od (c DESC);
+CREATE INDEX hd_c ON hd (c DESC);
+VACUUM ANALYZE hd;
+ANALYZE od;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(c), sum(id) FROM od WHERE c <= 4000;
+                QUERY PLAN                
+------------------------------------------
+ Aggregate
+   ->  Custom Scan (o_scan) on od
+         Forward index only scan of: od_c
+         Conds: (c <= 4000)
+(4 rows)
+
+SELECT (SELECT row(count(*), sum(c), sum(id)) FROM od WHERE c <= 4000) =
+	   (SELECT row(count(*), sum(c), sum(id)) FROM hd WHERE c <= 4000) AS desc_bounded;
+ desc_bounded 
+--------------
+ t
+(1 row)
+
+SELECT (SELECT row(count(*), sum(c), sum(id)) FROM od WHERE c > 1000 AND c < 1500) =
+	   (SELECT row(count(*), sum(c), sum(id)) FROM hd WHERE c > 1000 AND c < 1500) AS desc_exclusive;
+ desc_exclusive 
+----------------
+ t
+(1 row)
+
+SELECT (SELECT array_agg(row(c, id)::text) FROM
+			(SELECT c, id FROM od WHERE c BETWEEN 1000 AND 1200 ORDER BY c DESC, id) s) =
+	   (SELECT array_agg(row(c, id)::text) FROM
+			(SELECT c, id FROM hd WHERE c BETWEEN 1000 AND 1200 ORDER BY c DESC, id) s) AS desc_ordered;
+ desc_ordered 
+--------------
+ t
+(1 row)
+
+-- A fixed-length by-reference key column.  The slot's values point into the
+-- page image, so nodes that keep rows must copy them.
+CREATE TABLE ou (id int PRIMARY KEY, u uuid) USING orioledb;
+CREATE TABLE hu (id int PRIMARY KEY, u uuid);
+INSERT INTO ou SELECT g, ('00000000-0000-4000-8000-' ||
+		lpad(to_hex((g * 7919) % 20011), 12, '0'))::uuid
+	FROM generate_series(1, 20000) g;
+INSERT INTO hu SELECT * FROM ou;
+CREATE INDEX ou_u ON ou (u);
+CREATE INDEX hu_u ON hu (u);
+VACUUM ANALYZE hu;
+ANALYZE ou;
+EXPLAIN (COSTS OFF) SELECT count(*), sum(id) FROM ou
+	WHERE u > '00000000-0000-4000-8000-000000000000';
+                            QUERY PLAN                             
+-------------------------------------------------------------------
+ Aggregate
+   ->  Custom Scan (o_scan) on ou
+         Forward index only scan of: ou_u
+         Conds: (u > '00000000-0000-4000-8000-000000000000'::uuid)
+(4 rows)
+
+SELECT (SELECT row(count(*), sum(id)) FROM ou
+			WHERE u > '00000000-0000-4000-8000-000000000000') =
+	   (SELECT row(count(*), sum(id)) FROM hu
+			WHERE u > '00000000-0000-4000-8000-000000000000') AS uuid_bounded;
+ uuid_bounded 
+--------------
+ t
+(1 row)
+
+-- A tuplestore between the scan and the aggregate
+SELECT (WITH b AS MATERIALIZED (SELECT u, id FROM ou
+			WHERE u > '00000000-0000-4000-8000-000000000000')
+		SELECT row(count(*), sum(id), md5(string_agg(u::text, ',' ORDER BY u, id)))
+		FROM b) =
+	   (WITH b AS MATERIALIZED (SELECT u, id FROM hu
+			WHERE u > '00000000-0000-4000-8000-000000000000')
+		SELECT row(count(*), sum(id), md5(string_agg(u::text, ',' ORDER BY u, id)))
+		FROM b) AS uuid_materialized;
+ uuid_materialized 
+-------------------
+ t
+(1 row)
+
+-- A sort of the values themselves
+SELECT (SELECT md5(string_agg(u::text, ',' ORDER BY u, id)) FROM ou) =
+	   (SELECT md5(string_agg(u::text, ',' ORDER BY u, id)) FROM hu) AS uuid_sorted;
+ uuid_sorted 
+-------------
+ t
+(1 row)
+
 -- A cursor stopping inside a batch
 BEGIN;
 DECLARE cur CURSOR FOR SELECT c, id FROM o WHERE c >= 0;
@@ -150,7 +244,13 @@ RESET enable_seqscan;
 RESET enable_bitmapscan;
 RESET max_parallel_workers_per_gather;
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to table o
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to table o
+drop cascades to table od
+drop cascades to table ou
 DROP SCHEMA index_only_scan_batch CASCADE;
-NOTICE:  drop cascades to table h
+NOTICE:  drop cascades to 3 other objects
+DETAIL:  drop cascades to table h
+drop cascades to table hd
+drop cascades to table hu
 RESET search_path;
