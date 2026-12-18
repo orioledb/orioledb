@@ -97,24 +97,22 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 
 	ASAN_UNPOISON_MEMORY_REGION(meta, sizeof(*meta));
 
+	/* Start disabled, so that the early returns below needn't do it */
+	fastpath_find_downlink_disable(meta);
+	meta->rawOrderExact = true;
+
 	/*
 	 * Which levels of the descent may use the fastpath depends on the mode;
 	 * find_page() decides that per level.
 	 */
 	if (IS_SYS_TREE_OIDS(desc->oids))
-	{
-		meta->enabled = false;
 		return;
-	}
 
 	id = (OIndexDescr *) desc->arg;
 
 	if (id->nonLeafTupdesc->natts > FASTPATH_FIND_DOWNLINK_MAX_KEYS ||
 		id->nonLeafSpec.natts != id->nonLeafTupdesc->natts)
-	{
-		meta->enabled = false;
 		return;
-	}
 
 	if (keyType == BTreeKeyUniqueLowerBound ||
 		keyType == BTreeKeyUniqueUpperBound)
@@ -144,13 +142,11 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		 * broken). Just return from the function if it is a release version.
 		 */
 		Assert(false);
-		meta->enabled = false;
 		return;
 	}
 	meta->numKeys = numKeys;
 
 	offset = 0;
-	meta->rawOrderExact = true;
 	for (i = 0; i < numKeys; i++)
 	{
 		ArraySearchDesc *searchDesc;
@@ -175,15 +171,13 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		 * bailing.
 		 */
 		if (!searchDesc || searchDesc->opcid != field->opclass)
-		{
-			meta->enabled = false;
 			return;
-		}
 
 		offset = TYPEALIGN(searchDesc->align, offset);
 		meta->funcs[i] = searchDesc->func;
 		meta->offsets[i] = offset;
 		meta->ascending[i] = field->ascending;
+		meta->leafExclusive[i] = 0;
 		types[i] = searchDesc->typeid;
 		if (!searchDesc->rawOrderExact)
 			meta->rawOrderExact = false;
@@ -194,10 +188,7 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 	if (!find_downlink_get_keys(context->desc, key, keyType,
 								&meta->inclusive, numKeys, types,
 								meta->values, meta->flags))
-	{
-		meta->enabled = false;
 		return;
-	}
 
 	meta->enabled = true;
 	meta->length = MAXALIGN(id->nonLeafSpec.len);
@@ -223,9 +214,12 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		{
 			uint8		f = bound->keys[i].flags;
 
-			meta->leafExclusive[i] = 0;
 			if ((f & O_VALUE_BOUND_NULL) || bound->keys[i].exclusion_fn)
 				meta->leafSearch = false;
+			else if (f & O_VALUE_BOUND_UNBOUNDED)
+			{
+				/* No value to compare with; meta->flags[] handles it */
+			}
 			else if (!(f & O_VALUE_BOUND_INCLUSIVE))
 			{
 				if (f & O_VALUE_BOUND_LOWER)

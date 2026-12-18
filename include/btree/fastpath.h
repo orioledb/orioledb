@@ -73,6 +73,17 @@ typedef struct
 	int8		leafExclusive[FASTPATH_FIND_DOWNLINK_MAX_KEYS];
 } FastpathFindDownlinkMeta;
 
+/*
+ * Disable the fast path.  fastpath_search_leaf_items() checks leafSearch
+ * rather than enabled, so clear both.
+ */
+static inline void
+fastpath_find_downlink_disable(FastpathFindDownlinkMeta *meta)
+{
+	meta->enabled = false;
+	meta->leafSearch = false;
+}
+
 typedef enum
 {
 	OBTreeFastPathFindOK,
