@@ -3,6 +3,7 @@
 
 import os
 import shutil
+import struct
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,8 @@ import unittest
 from testgres.utils import get_pg_config
 
 from .base_test import BaseTest
+from .checkpoint_version_test import (BINARY_VERSION_OFFSET,
+                                      patch_checkpoint_version)
 
 
 @unittest.skipUnless(BaseTest.extension_installed('pg_upgrade_orioledb'),
@@ -208,6 +211,28 @@ class PgUpgradeTest(BaseTest):
 		undo = os.path.join(new.data_dir, 'orioledb_undo')
 		self.assertTrue(os.path.islink(undo))
 		self.assertEqual(os.path.realpath(undo), os.path.realpath(target))
+
+	def test_checkpoint_version_too_new(self):
+		# A stopped old cluster would be started and stopped by pg_upgrade,
+		# and the shutdown checkpoint would rewrite the control file before
+		# the check.  A live check leaves the running old cluster alone, so
+		# patch the control file under it, with no checkpoint in between.
+		old = self.node
+		old.safe_psql("ALTER SYSTEM SET checkpoint_timeout = '1d';")
+		old.safe_psql("SELECT pg_reload_conf();")
+		old.safe_psql("CHECKPOINT;")
+		control = os.path.join(old.data_dir, 'orioledb_data', 'control')
+		with open(control, 'rb') as f:
+			binary_version = struct.unpack_from('<I', f.read(),
+			                                    BINARY_VERSION_OFFSET)[0]
+		patch_checkpoint_version(control, (binary_version >> 16) + 1)
+
+		new = self.initNode(self.getBasePort() + 1, 'new_tgsn')
+		self.restoredNode = new
+		with tempfile.TemporaryDirectory() as self.socketdir:
+			res = self.pg_upgrade(old, new, 'copy', check=True)
+		self.assertNotEqual(res.returncode, 0, res.stdout)
+		self.assertIn('checkpoint version', res.stdout)
 
 	def test_old_extension_version(self):
 		# orioledb_upgrade_refresh() appeared in 1.8
