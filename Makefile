@@ -106,7 +106,6 @@ REGRESSCHECKS = btree_sys_check \
 				alter_index \
 				bitmap_scan \
 				bitmap_fixed_types \
-				index_only_scan_batch \
 				btree_compression \
 				btree_print \
 				createas \
@@ -122,6 +121,7 @@ REGRESSCHECKS = btree_sys_check \
 				getsomeattrs \
 				index_bridging \
 				include_pk \
+				index_only_scan_batch \
 				indices \
 				indices_build \
 				inherits \

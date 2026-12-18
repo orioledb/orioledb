@@ -1494,7 +1494,6 @@ o_exec_parallel_idx_scan(OScanState *ostate, ScanState *ss)
 static bool
 o_scan_can_batch(OTableDescr *descr, OScanState *ostate, TupleTableSlot *slot)
 {
-	BTScanOpaque so = (BTScanOpaque) ostate->scandesc.opaque;
 	OIndexDescr *id;
 	int			i;
 
@@ -1507,8 +1506,7 @@ o_scan_can_batch(OTableDescr *descr, OScanState *ostate, TupleTableSlot *slot)
 	if (ostate->skipScanProbePending)
 		return false;
 #endif
-	if (tuple_valid_check_needed(&ostate->curKeyRange, so,
-								 ostate->numPrefixExactKeys))
+	if (ostate->tupleValidNeeded)
 		return false;
 
 	id = descr->indices[ostate->ixNum];

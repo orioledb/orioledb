@@ -674,9 +674,11 @@ fetch_our_tuple_from_page(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			 * us.  Even if tuple is modified by us, there might be FOR KEY
 			 * SHARE locks placed by concurrent transactions. Find the first
 			 * non-lock-only undo record in the chain and check if it belongs
-			 * to our transaction.
+			 * to our transaction.  There is nothing to find if the tuple
+			 * isn't lock-only.
 			 */
-			(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
+			if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
+				(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
 
 			if (!XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo) &&
 				XACT_INFO_OXID_IS_CURRENT(tupHdr.xactInfo))
