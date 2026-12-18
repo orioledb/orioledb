@@ -13,7 +13,8 @@ DATA = $(filter-out $(wildcard sql/*_*.sql) $(DATA_built), $(wildcard sql/*sql))
 
 EXTRA_CLEAN = include/utils/stopevents_defs.h \
 			  include/utils/stopevents_data.h \
-			  orioledb_version.txt
+			  orioledb_version.txt \
+			  test/valgrind_bin
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
@@ -334,6 +335,11 @@ TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
 # scripts/perf/*_perf.py -- see scripts/perf/README.md.
 PERFCHECKS = $(sort $(wildcard scripts/perf/*_perf.py))
 
+ifdef VALGRIND
+VALGRIND_BIN = $(CURDIR)/test/valgrind_bin
+VALGRIND_REQUIREMENT = valgrind_bin
+endif
+
 PG_REGRESS_ARGS=--no-locale --inputdir=test --outputdir=test --temp-instance=./test/tmp_check
 PG_ISOLATION_REGRESS_ARGS=--no-locale --inputdir=test --outputdir=test/output_iso --temp-instance=./test/tmp_check_iso
 
@@ -365,27 +371,30 @@ INSTALL_REQUIREMENT = | install
 TEMP_INSTALL_COMMAND = $(with_temp_install)
 endif
 
-regresscheck: $(INSTALL_REQUIREMENT)
+regresscheck: $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 	$(pg_regress_check) \
 		--temp-config test/orioledb_regression.conf \
 		$(PG_REGRESS_ARGS) \
 		$(REGRESSCHECKS)
 
-isolationcheck: $(INSTALL_REQUIREMENT)
+isolationcheck: $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 	$(pg_isolation_regress_check) \
 		--temp-config test/orioledb_isolation.conf \
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): $(INSTALL_REQUIREMENT)
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 	$(TEMP_INSTALL_COMMAND) \
 	python3 -W ignore::DeprecationWarning -m unittest -v $@
 
-$(PERFCHECKS): $(INSTALL_REQUIREMENT)
+$(PERFCHECKS): $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 	$(TEMP_INSTALL_COMMAND) \
 	python3 -W ignore::DeprecationWarning $@
 
 perfcheck: $(PERFCHECKS)
+
+valgrind_bin:
+	scripts/dev/valgrind_bin.sh $(VALGRIND_BIN) '$(bindir)' $(VALGRIND_CMD)
 
 ifdef IS_DEV
 installcheck: regresscheck isolationcheck testgrescheck
@@ -402,29 +411,32 @@ override PG_CPPFLAGS += -I$(top_srcdir)/$(subdir)/include
 include $(top_builddir)/src/Makefile.global
 include $(top_srcdir)/contrib/contrib-global.mk
 
-regresscheck: | submake-regress submake-orioledb temp-install
+regresscheck: | submake-regress submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
 	$(pg_regress_check) \
 		--temp-config $(top_srcdir)/contrib/orioledb/test/orioledb_regression.conf \
 		$(PG_REGRESS_ARGS) \
 		$(REGRESSCHECKS)
 
-isolationcheck: | submake-isolation submake-orioledb temp-install
+isolationcheck: | submake-isolation submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
 	$(pg_isolation_regress_check) \
 		--temp-config $(top_srcdir)/contrib/orioledb/test/orioledb_isolation.conf \
 		$(PG_ISOLATION_REGRESS_ARGS) \
 		$(ISOLATIONCHECKS)
 
-$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): | submake-orioledb temp-install
+$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3): | submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
 	PG_CONFIG="$(abs_top_builddir)/tmp_install$(bindir)/pg_config" \
 		$(with_temp_install) \
 		python3 -m unittest -v $@
 
-$(PERFCHECKS): | submake-orioledb temp-install
+$(PERFCHECKS): | submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
 	PG_CONFIG="$(abs_top_builddir)/tmp_install$(bindir)/pg_config" \
 		$(with_temp_install) \
 		python3 $@
 
 perfcheck: $(PERFCHECKS)
+
+valgrind_bin: | temp-install
+	scripts/dev/valgrind_bin.sh $(VALGRIND_BIN) '$(abs_top_builddir)/tmp_install$(bindir)' $(VALGRIND_CMD)
 
 ifdef IS_DEV
 check: regresscheck isolationcheck testgrescheck
@@ -445,12 +457,16 @@ endif
 override CFLAGS_SL += -DCOMMIT_HASH=$(COMMIT_HASH)
 
 ifdef VALGRIND
+# Only the server runs under Valgrind (see scripts/dev/valgrind_bin.sh):
+# check_output.sh reads only the logs of postgres processes, and tracing the
+# Python harness, psql and pg_regress too slows every test down for nothing.
+# PG_CONFIG is cleared so that testgres takes its binaries from PG_BIN.
+VALGRIND_CMD = valgrind --vgdb=yes --leak-check=no \
+	--num-callers=20 --suppressions=$(CURDIR)/valgrind.supp --time-stamp=yes \
+	--log-file=$(CURDIR)/pid-%p.log --trace-children=yes
 override with_temp_install += USE_VALGRIND=1 \
 	PGCTLTIMEOUT=3000 PG_TEST_TIMEOUT_DEFAULT=500 \
-	valgrind --vgdb=yes --leak-check=no \
-	--num-callers=20 --suppressions=$(CURDIR)/valgrind.supp --time-stamp=yes \
-	--log-file=$(CURDIR)/pid-%p.log --trace-children=yes \
-	--trace-children-skip=*/initdb
+	PATH="$(VALGRIND_BIN):$$PATH" PG_BIN=$(VALGRIND_BIN) PG_CONFIG=
 else
 override with_temp_install += PGCTLTIMEOUT=900
 endif
@@ -516,6 +532,6 @@ yapf:
 	yapf -i scripts/release/*.py
 
 .PHONY: submake-orioledb submake-regress check \
-	regresscheck isolationcheck testgrescheck perfcheck pgindent \
+	regresscheck isolationcheck testgrescheck perfcheck pgindent valgrind_bin \
 	$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) \
 	$(PERFCHECKS)
