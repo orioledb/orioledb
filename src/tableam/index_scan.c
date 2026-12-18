@@ -1011,6 +1011,11 @@ o_iterate_index(OIndexDescr *indexDescr, OScanState *ostate,
 														indexDescr->fields,
 														indexDescr->oids.datoid);
 
+				/* Recompute for the new range */
+				ostate->tupleValidNeeded =
+					tuple_valid_check_needed(&ostate->curKeyRange, so,
+											 ostate->numPrefixExactKeys);
+
 				if (!ostate->exact && !ostate->curKeyRange.empty)
 				{
 					OBTreeKeyBound *new_bound;

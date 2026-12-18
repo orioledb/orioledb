@@ -44,7 +44,8 @@ typedef struct OScanState
 
 	/*
 	 * False if is_tuple_valid() accepts every tuple of the current key range,
-	 * so the call can be skipped.  Set wherever the range is built.
+	 * so the call can be skipped.  Set wherever the range is built, and true
+	 * until then.
 	 */
 	bool		tupleValidNeeded;
 	int			numPrefixExactKeys;

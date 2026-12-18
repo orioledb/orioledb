@@ -834,6 +834,9 @@ o_create_custom_scan_state(CustomScan *cscan)
 		ix_plan_state->ostate.curKeyRange.low.n_row_keys = 0;
 		ix_plan_state->ostate.curKeyRange.high.n_row_keys = 0;
 
+		/* No key range yet, so don't skip is_tuple_valid() */
+		ix_plan_state->ostate.tupleValidNeeded = true;
+
 		if (cscan->scan.plan.parallel_aware)
 			ocstate->css.methods = &o_parallel_idx_scan_exec_methods;
 		else
@@ -1173,6 +1176,7 @@ o_rescan_custom_scan(CustomScanState *node)
 		}
 
 		ix_plan_state->ostate.curKeyRangeIsLoaded = false;
+		ix_plan_state->ostate.tupleValidNeeded = true;
 		ix_plan_state->ostate.numPrefixExactKeys = o_get_num_prefix_exact_keys(ix_plan_state->iss_ScanKeys, ix_plan_state->iss_NumScanKeys);
 		ix_plan_state->ostate.curKeyRange.empty = true;
 		ix_plan_state->ostate.curKeyRange.low.n_row_keys = 0;
