@@ -20,6 +20,7 @@
 
 #include <dirent.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -205,14 +206,17 @@ transfer_location(const char *old_dir, const char *new_dir, bool required)
 		/*
 		 * Hard links can't cross file systems.  The new cluster takes over
 		 * the target, as it takes over the old cluster's linked files.
+		 *
+		 * Pass a buffer: with the sanitizer runtime loaded by this library,
+		 * realpath(path, NULL) resolves to glibc's old version on x86_64,
+		 * which fails with EINVAL.
 		 */
-		char	   *target = realpath(old_dir, NULL);
+		char		target[PATH_MAX];
 
-		if (target == NULL)
+		if (realpath(old_dir, target) == NULL)
 			pg_fatal("could not resolve symbolic link \"%s\": %m", old_dir);
 		if (symlink(target, new_dir) != 0)
 			pg_fatal("could not create symbolic link \"%s\": %m", new_dir);
-		free(target);
 		if (fsync_parent_path(new_dir) != 0)
 			pg_fatal("could not synchronize parent directory of \"%s\": %m",
 					 new_dir);
