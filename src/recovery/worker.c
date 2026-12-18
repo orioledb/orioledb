@@ -107,7 +107,7 @@ o_delete_copy_callback(BTreeDescr *descr,
 
 	if (descr->type == oIndexPrimary || descr->type == oIndexToast)
 	{
-		if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+		if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 			o_tuple_get_version(tup) > o_tuple_get_version(copyArg->key))
 			return OBTreeCallbackActionUndo;
 	}
@@ -138,7 +138,7 @@ o_update_copy_callback(BTreeDescr *descr,
 
 	if (descr->type == oIndexPrimary || descr->type == oIndexToast)
 	{
-		if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+		if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 			o_tuple_get_version(tup) >= o_tuple_get_version(*newtup))
 			return OBTreeCallbackActionUndo;
 	}
@@ -1108,6 +1108,10 @@ apply_tbl_insert(OTableDescr *descr, OTuple tuple,
 		if (!isPrimary && id->state != OINDEX_STATE_VALID)
 			continue;
 
+		/* pg_rewind has applied the whole tree */
+		if (!isPrimary && rewind_tree_revived(id->oids))
+			continue;
+
 		if (!isPrimary)
 		{
 			stuple = tts_orioledb_make_secondary_tuple(slot, descr->indices[i], true);
@@ -1216,6 +1220,10 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 
 		/* CIC: skip BUILDING secondaries.  See apply_tbl_insert. */
 		if (!isPrimary && id->state != OINDEX_STATE_VALID)
+			continue;
+
+		/* pg_rewind has applied the whole tree */
+		if (!isPrimary && rewind_tree_revived(id->oids))
 			continue;
 
 		if (isPrimary)

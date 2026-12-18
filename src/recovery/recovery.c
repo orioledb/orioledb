@@ -106,7 +106,6 @@ static void recovery_send_leader_oids(ORelOids oids, OIndexNumber ix_num,
 									  ORelOids old_oids, uint32 old_o_table_version,
 									  bool isrebuild);
 static void workers_send_finish(bool send_to_idx_pool);
-static XLogRecPtr recovery_get_current_ptr(void);
 static XLogRecPtr recovery_get_retain_ptr(void);
 
 /*
@@ -963,6 +962,7 @@ RecoveryWorkerPtrs *worker_ptrs;
 pg_atomic_uint64 *recovery_ptr;
 static pg_atomic_uint64 *recovery_main_retain_ptr;
 pg_atomic_uint64 *recovery_finished_list_ptr;
+pg_atomic_uint64 *recovery_rewind_keys_switchpoint;
 bool	   *recovery_single_process;
 bool	   *recovery_safe_process;
 pg_atomic_uint64 *recovery_held_ptr;
@@ -990,18 +990,12 @@ static void abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_p
 static void worker_send_modify(int worker_id, BTreeDescr *desc,
 							   RecoveryMsgType recType,
 							   OTuple tuple, int tuple_len);
-static void workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback,
-									 bool commit);
 static void workers_send_savepoint(SubTransactionId parentSubId);
 static void workers_send_rollback_to_savepoint(XLogRecPtr ptr,
 											   SubTransactionId parentSubId);
-static void workers_synchronize(XLogRecPtr ptr, bool send_synchronize);
 static void workers_notify_toast_consistent(void);
 static void worker_wait_shutdown(RecoveryWorkerState *worker);
 
-static inline bool apply_sys_tree_modify_record(int sys_tree_num, uint16 type,
-												OTuple tup,
-												OXid oxid, CommitSeqNo csn);
 static inline void spread_idx_modify(BTreeDescr *desc,
 									 RecoveryMsgType recType,
 									 OTuple rec);
@@ -1036,6 +1030,7 @@ recovery_shmem_needs(void)
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 	size = add_size(size, CACHELINEALIGN(sizeof(ConditionVariable)));
+	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
 
 	return size;
 }
@@ -1100,6 +1095,9 @@ recovery_shmem_init(Pointer ptr, bool found)
 	recovery_index_cv = (ConditionVariable *) ptr;
 	ptr += CACHELINEALIGN(sizeof(ConditionVariable));
 
+	recovery_rewind_keys_switchpoint = (pg_atomic_uint64 *) ptr;
+	ptr += CACHELINEALIGN(sizeof(pg_atomic_uint64));
+
 	if (!found)
 	{
 		int			i;
@@ -1135,6 +1133,7 @@ recovery_shmem_init(Pointer ptr, bool found)
 		pg_atomic_init_u64(recovery_index_next_pos, 0);
 		pg_atomic_init_u64(recovery_index_completed_pos, 0);
 		ConditionVariableInit(recovery_index_cv);
+		pg_atomic_init_u64(recovery_rewind_keys_switchpoint, InvalidXLogRecPtr);
 	}
 }
 
@@ -1513,6 +1512,7 @@ o_recovery_start_hook(void)
 
 	if (checkpoint_state->lastCheckpointNumber > 0)
 		apply_xids_branches();
+	replay_rewind();
 }
 
 void
@@ -1522,7 +1522,8 @@ orioledb_redo(XLogReaderState *record)
 	int			msg_len = XLogRecGetDataLen(record);
 	bool		recovery_single;
 
-	Assert((XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER);
+	Assert((XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER ||
+		   (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS);
 	recovery_single = *recovery_single_process;
 
 	/*
@@ -1638,7 +1639,11 @@ orioledb_redo(XLogReaderState *record)
 			workers_notify_toast_consistent();
 	}
 
-	if (record->ReadRecPtr >= checkpoint_state->controlSysTreesStartPtr)
+	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+	{
+		/* Read by pg_rewind from WAL, nothing to replay */
+	}
+	else if (record->ReadRecPtr >= checkpoint_state->controlSysTreesStartPtr)
 	{
 		bool		ok;
 
@@ -1733,8 +1738,15 @@ o_recovery_finish_hook(bool cleanup)
 	int			i,
 				num_workers = recovery_idx_pool_size_guc ? recovery_pool_size_guc + 1 : recovery_pool_size_guc;
 	bool		recovery_single;
+	XLogRecPtr	rewind_switchpoint = InvalidXLogRecPtr;
 
 	recovery_single = *recovery_single_process;
+	if (ArchiveRecoveryRequested)
+	{
+		rewind_switchpoint = GetXLogReplayRecPtr(NULL);
+		rewind_keys_remove_parts();
+	}
+	pg_atomic_write_u64(recovery_rewind_keys_switchpoint, rewind_switchpoint);
 
 	if (*recovery_safe_process)
 		safe_recovery_finish(cleanup);
@@ -1748,6 +1760,8 @@ o_recovery_finish_hook(bool cleanup)
 
 	update_proc_retain_undo_location(-1);
 	recovery_finish(-1);
+	if (ArchiveRecoveryRequested)
+		rewind_keys_captured_all(rewind_switchpoint);
 
 	if (!recovery_single)
 	{
@@ -1828,7 +1842,7 @@ get_workers_commit_ptr(void)
 /*
  * Returns minimum ptr which is already reached by all recovery workers.
  */
-static XLogRecPtr
+XLogRecPtr
 recovery_get_current_ptr(void)
 {
 	Assert(RecoveryInProgress());
@@ -1925,6 +1939,9 @@ orioledb_recovery_stops_before_hook(XLogReaderState *record,
 
 	/* Currently we consider only recovery_target_time */
 	if (recoveryTarget != RECOVERY_TARGET_TIME)
+		return false;
+
+	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) != ORIOLEDB_XLOG_CONTAINER)
 		return false;
 
 	/* If for some reason data is empty just exit */
@@ -2395,6 +2412,13 @@ recovery_finish(int worker_id)
 		replay_start_reached = true;
 	}
 
+	/*
+	 * Record the rows the in-progress transactions are rolled back on, for
+	 * pg_rewind of the old primary (see rewind_keys_capture()).
+	 */
+	rewind_keys_capturing =
+		XLogRecPtrIsValid(pg_atomic_read_u64(recovery_rewind_keys_switchpoint));
+
 	hash_seq_init(&hash_seq, recovery_xid_state_hash);
 	while ((cur_state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)
 	{
@@ -2532,6 +2556,9 @@ recovery_finish(int worker_id)
 		if (cur_state->used_by)
 			pfree(cur_state->used_by);
 	}
+	/* Index-build children have no state independent of their leader. */
+	if (worker_id <= index_build_leader)
+		rewind_keys_finish_process(worker_id);
 	HandleStartupProcInterrupts_hook = NULL;
 	hash_destroy(recovery_xid_state_hash);
 	recovery_xid_state_hash = NULL;
@@ -2745,7 +2772,6 @@ recovery_switch_to_oxid(OXid oxid, int worker_id)
 			else
 				cur_state->used_by = NULL;
 		}
-
 		cur_recovery_xid_state = cur_state;
 		update_proc_retain_undo_location(worker_id);
 	}
@@ -2996,7 +3022,7 @@ recovery_insert_primary_callback(BTreeDescr *descr,
 								 UndoLocation location, RowLockMode *lock_mode,
 								 BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 		o_tuple_get_version(tup) >= o_tuple_get_version(*newtup))
 		return OBTreeCallbackActionUndo;
 	return OBTreeCallbackActionUpdate;
@@ -3012,7 +3038,7 @@ recovery_delete_primary_callback(BTreeDescr *descr,
 {
 	OTuple	   *key = (OTuple *) arg;
 
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 		o_tuple_get_version(tup) > o_tuple_get_version(*key))
 		return OBTreeCallbackActionUndo;
 
@@ -3027,7 +3053,7 @@ recovery_insert_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid))
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3041,7 +3067,7 @@ recovery_delete_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid))
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
@@ -3065,7 +3091,7 @@ recovery_insert_deleted_primary_callback(BTreeDescr *descr,
 										 UndoLocation location, RowLockMode *lock_mode,
 										 BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 		o_tuple_get_version(tup) >= o_tuple_get_version(*newtup))
 		return OBTreeCallbackActionUndo;
 	return OBTreeCallbackActionUpdate;
@@ -3082,7 +3108,7 @@ recovery_delete_deleted_primary_callback(BTreeDescr *descr,
 {
 	OTuple	   *key = (OTuple *) arg;
 
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid) &&
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid) &&
 		o_tuple_get_version(tup) > o_tuple_get_version(*key))
 		return OBTreeCallbackActionUndo;
 
@@ -3098,7 +3124,7 @@ recovery_insert_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid))
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3113,7 +3139,7 @@ recovery_delete_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (XACT_INFO_WRITTEN_BY(xactInfo, oxid))
+	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
@@ -6323,7 +6349,7 @@ workers_send_rollback_to_savepoint(XLogRecPtr ptr,
 /*
  * Sends commit or rollback message to workers with active the oxid in the pool.
  */
-static void
+void
 workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback, bool commit)
 {
 	RecoveryWorkerState *state;
@@ -6376,7 +6402,7 @@ workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback, bool commit)
  * used by workers and synchronize only with needed workers. But we assume that
  * it does not happen too often and we can use this simple solution.
  */
-static void
+void
 workers_synchronize(XLogRecPtr ptr, bool send_synchronize)
 {
 	int			i;
@@ -6518,14 +6544,14 @@ worker_queue_flush(int worker_id)
  * Worker can not fetch table description because another worker does not
  * commit transaction yet.
  */
-static bool
-apply_sys_tree_modify_record(int sys_tree_num, uint16 type, OTuple tup,
+bool
+apply_sys_tree_modify_record(int sys_tree_num, RecoveryMsgType recType, OTuple tup,
 							 OXid oxid, CommitSeqNo csn)
 {
 	bool		result;
 
 	result = apply_btree_modify_record(get_sys_tree(sys_tree_num),
-									   type, tup, oxid, csn);
+									   recType, tup, oxid, csn);
 
 	return result;
 }
