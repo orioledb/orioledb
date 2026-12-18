@@ -1536,6 +1536,21 @@ o_btree_iterator_fetch(BTreeIterator *it, CommitSeqNo *tupleCsn,
 }
 
 /*
+ * btree_iterator_check_load_next_page() has nothing to do unless the page is
+ * combined with an undo image or has no items left.  Check that first to save
+ * the call for nearly every tuple.
+ */
+static inline bool
+iterator_needs_page_step(BTreeIterator *it)
+{
+	OBTreeFindPageContext *context = &it->context;
+
+	return it->combinedPage ||
+		!BTREE_PAGE_LOCATOR_IS_VALID(context->img,
+									 &context->items[context->index].locator);
+}
+
+/*
  * Returns true if the snapshot sees the leaf item as it is on the page, so
  * that o_find_tuple_version() wouldn't need to look into undo: the item is
  * neither deleted nor lock-only, and its transaction is older than the
@@ -1592,9 +1607,7 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 		endPtr = &end;
 	}
 
-	if ((it->combinedPage ||
-		 !BTREE_PAGE_LOCATOR_IS_VALID(context->img,
-									  &context->items[context->index].locator)) &&
+	if (iterator_needs_page_step(it) &&
 		!btree_iterator_check_load_next_page(it, endPtr))
 		return false;
 	if (it->combinedPage)
@@ -2018,14 +2031,7 @@ o_btree_iterator_fetch_internal(BTreeIterator *it, CommitSeqNo *tupleCsn,
 
 	while (true)
 	{
-		/*
-		 * btree_iterator_check_load_next_page() has nothing to do unless the
-		 * page is combined with an undo image or has no items left.  Check
-		 * that here to save the call for nearly every tuple.
-		 */
-		if ((it->combinedPage ||
-			 !BTREE_PAGE_LOCATOR_IS_VALID(context->img,
-										  &context->items[context->index].locator)) &&
+		if (iterator_needs_page_step(it) &&
 			!btree_iterator_check_load_next_page(it, end))
 		{
 			O_TUPLE_SET_NULL(result);
