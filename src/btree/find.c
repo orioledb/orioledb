@@ -476,6 +476,20 @@ convert_fastpath_target_to_img(OBTreeFindPageContext *context,
 										   context->img, locator);
 }
 
+/*
+ * Record the page where the lock holder inserted our tuple: the caller may
+ * keep it as the starting point for its next insert (see o_btree_modify()).
+ */
+static inline OFindPageResult
+inserted_by_waiter(OBTreeFindPageInternalContext *intCxt)
+{
+	OBTreeFindPageContext *context = intCxt->context;
+
+	context->items[context->index].blkno = intCxt->blkno;
+	context->items[context->index].pageChangeCount = intCxt->pageChangeCount;
+	return OFindPageResultInserted;
+}
+
 /*--
  * Locate page and location within it for given key
  *
@@ -500,20 +514,6 @@ convert_fastpath_target_to_img(OBTreeFindPageContext *context,
  * memcpy() a leaf page to the context.image. It holds lokey
  * if BTREE_PAGE_FIND_KEEP_LOKEY is set.
  */
-/*
- * Record the page where the lock holder inserted our tuple: the caller may
- * keep it as the starting point for its next insert (see o_btree_modify()).
- */
-static inline OFindPageResult
-inserted_by_waiter(OBTreeFindPageInternalContext *intCxt)
-{
-	OBTreeFindPageContext *context = intCxt->context;
-
-	context->items[context->index].blkno = intCxt->blkno;
-	context->items[context->index].pageChangeCount = intCxt->pageChangeCount;
-	return OFindPageResultInserted;
-}
-
 OFindPageResult
 find_page(OBTreeFindPageContext *context, void *key, BTreeKeyType keyType,
 		  uint16 targetLevel)
