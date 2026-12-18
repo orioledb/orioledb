@@ -343,7 +343,8 @@ TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
 						test/t/rewind_time_test.py \
-						test/t/checkpoint_version_test.py
+						test/t/checkpoint_version_test.py \
+						test/t/crash/sk_row_verdict_test.py
 
 # scripts/perf/*_perf.py -- see scripts/perf/README.md.
 PERFCHECKS = $(sort $(wildcard scripts/perf/*_perf.py))

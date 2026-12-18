@@ -70,6 +70,25 @@ BRIDGE_IDX_SETUP_SQL = """
 """
 
 
+def _sk_row_violations(pk_by_id, sk_pairs):
+	"""Violations of the row-by-row agreement of the SK with the PK: SK
+	entries whose PK row has a different token, and PK rows without
+	their SK entry.  The tuples have the format of the two diag lines."""
+	ghost_rows = sorted((tok, _id, pk_by_id.get(_id))
+	                    for tok, _id in sk_pairs
+	                    if pk_by_id.get(_id) != tok)
+	missing_rows = sorted((tok, _id) for _id, tok in pk_by_id.items()
+	                      if (tok, _id) not in sk_pairs)
+	violations = []
+	if ghost_rows:
+		violations.append(
+			f'sk_ghost_rows (sk_token, id, pk_token_now) = {ghost_rows}')
+	if missing_rows:
+		violations.append(
+			f'sk_missing_rows (pk_token, id) = {missing_rows}')
+	return violations
+
+
 class RrStressTest(BaseTest):
 
 	def setUp(self):
@@ -1277,6 +1296,9 @@ class RrStressTest(BaseTest):
 			violations.append(f'pk_row_count ({pk_row_count}) != '
 			                  f'sk_row_count ({sk_row_count}) '
 			                  f'-- PK heap and SK index disagree on row count')
+		# The checks of the token set and of the row count do not see a
+		# token swap that reached the PK only.
+		violations.extend(_sk_row_violations(pk_by_id, sk_pairs))
 		if universe_extra:
 			violations.append(
 			    f'token universe extra: {len(universe_extra)} '
