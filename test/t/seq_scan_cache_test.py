@@ -1,6 +1,11 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import glob
+import os
+import struct
+import unittest
+
 from .base_test import BaseTest
 from .base_test import ThreadQueryExecutor
 from .base_test import wait_stopevent
@@ -173,4 +178,135 @@ class SeqScanCacheTest(BaseTest):
 			           RETURNING id, v)
 			SELECT count(*), min(length(v)) FROM u;
 		""")[0], (50, 65))
+		node.stop()
+
+
+@unittest.skipIf(BaseTest.get_pg_version() < 18,
+                 'AIO prefetch needs PostgreSQL 18')
+class SeqScanCachePrefetchTest(SeqScanCacheTest):
+	"""
+	The same with the leaves read ahead through io workers: a cached scan
+	loads them from the images the prefetch read.
+	"""
+
+	def setUp(self):
+		super().setUp()
+		self.node.append_conf(
+		    'postgresql.conf', "io_method = worker\n"
+		    "orioledb.btree_prefetch_depth = 16\n")
+
+	def test_leaf_rewritten_in_place_after_read_ahead(self):
+		"""
+		A leaf written twice in one checkpoint interval keeps its place on
+		disk, so its downlink looks the same after the second write.  A
+		cached scan must not load the image it read ahead before that.
+		"""
+		node = self.node
+		# one page per read, so reads go out as soon as they are queued
+		node.append_conf('postgresql.conf', "io_combine_limit = 1\n")
+		node.start()
+		self.make_table('o_inplace', 5000)
+		node.restart()
+		# write every leaf once in the interval after the last checkpoint
+		node.safe_psql(
+		    'postgres', """
+			UPDATE o_inplace SET v = v || '1';
+			SELECT orioledb_evict_pages('o_inplace'::regclass, 0);
+		""")
+
+		con = node.connect()
+		con.execute("SET orioledb.enable_stopevents = true;")
+		pid = con.pid
+		with node.connect() as ctl:
+			ctl.execute("SELECT pg_stopevent_set('scan_disk_page', 'true');")
+			ctl.commit()
+			scanner = ThreadQueryExecutor(con,
+			                              "SELECT count(*) FROM o_inplace;")
+			scanner.start()
+			wait_stopevent(node, pid)
+			# the leaves ahead are read; change some and write them again
+			ctl.execute("UPDATE o_inplace SET v = 'new' "
+			            "WHERE id BETWEEN 200 AND 600;")
+			ctl.commit()
+			ctl.execute(
+			    "SELECT orioledb_evict_pages('o_inplace'::regclass, 0);")
+			ctl.commit()
+			ctl.execute("SELECT pg_stopevent_reset('scan_disk_page');")
+			ctl.commit()
+			self.assertEqual(scanner.join()[0][0], 5000)
+		con.close()
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_inplace WHERE v = 'new';")[0]
+		    [0], 401)
+		node.stop()
+
+	def test_checkpoint_after_read_ahead(self):
+		"""
+		Once a checkpoint completes, an extent freed before it can be handed
+		out again, so a cached scan does not load what it read ahead before
+		that: it reads the leaves again.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf', "io_combine_limit = 1\n")
+		node.start()
+		self.make_table('o_chkp', 5000)
+		node.restart()
+
+		con = node.connect()
+		con.execute("SET orioledb.enable_stopevents = true;")
+		pid = con.pid
+		with node.connect() as ctl:
+			ctl.execute("SELECT pg_stopevent_set('scan_disk_page', 'true');")
+			ctl.commit()
+			scanner = ThreadQueryExecutor(
+			    con, "SELECT count(*), sum(id::bigint) FROM o_chkp;")
+			scanner.start()
+			wait_stopevent(node, pid)
+			# the leaves ahead are read; change some and checkpoint them
+			ctl.execute("UPDATE o_chkp SET v = 'new' "
+			            "WHERE id BETWEEN 200 AND 600;")
+			ctl.commit()
+			ctl.execute("CHECKPOINT;")
+			ctl.execute("SELECT orioledb_evict_pages('o_chkp'::regclass, 0);")
+			ctl.commit()
+			ctl.execute("SELECT pg_stopevent_reset('scan_disk_page');")
+			ctl.commit()
+			self.assertEqual(scanner.join()[0], (5000, 5000 * 5001 // 2))
+		con.close()
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_chkp WHERE v = 'new';")[0][0],
+		    401)
+		node.stop()
+
+	def test_checksum_failure_on_cached_leaf(self):
+		"""
+		A leaf read ahead with a bad checksum is not loaded from its image:
+		the load reads it again and reports it.
+		"""
+		node = self.node
+		node.start()
+		self.make_table('o_corrupt', 5000)
+		datoid, relnode = node.execute("""
+			SELECT (SELECT oid FROM pg_database WHERE datname = 'postgres'),
+			       (SELECT relfilenode FROM pg_class
+			        WHERE relname = 'o_corrupt_pkey');
+		""")[0]
+		node.stop()
+		path = os.path.join(node.data_dir, 'orioledb_data', str(datoid),
+		                    str(relnode))
+		files = sorted(glob.glob(path))
+		self.assertTrue(files, f"no data file matched {path}")
+		with open(files[-1], 'r+b') as f:
+			# corrupt the data area of the second page, a leaf
+			f.seek(8192 + 64)
+			f.write(struct.pack('<Q', 0xDEADBEEF))
+
+		node.start()
+		with node.connect() as con:
+			with self.assertRaises(Exception) as cm:
+				con.execute("SELECT count(*) FROM o_corrupt;")
+			self.assertIn("invalid page with file offset", str(cm.exception))
+			con.rollback()
+		with open(node.pg_log_file) as f:
+			self.assertIn("page checksum mismatch", f.read())
 		node.stop()
