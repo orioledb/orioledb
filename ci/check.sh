@@ -30,20 +30,23 @@ if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ]; then
 	# (by valgrind job timings) first: started late, a single long file
 	# would run on alone long after the rest have finished.
 	if [ $CHECK_TYPE = "valgrind_1" ]; then
-		targets="test/t/replication_test.py test/t/recovery_test.py
-			test/t/eviction_test.py test/t/eviction_bgwriter_test.py
-			isolationcheck test/t/merge_test.py regresscheck
-			test/t/index_bridging_test.py test/t/page_fit_items_test.py
-			test/t/rewind_xid_evict_large_test.py test/t/files_test.py
-			test/t/types_test.py test/t/move_database_test.py
+		targets="regresscheck_part_2 regresscheck_part_1 isolationcheck
+			test/t/eviction_test.py test/t/recovery_test.py
+			test/t/replication_test.py test/t/replication_hot_read_test.py
+			test/t/eviction_2_test.py
+			test/t/rewind_xid_evict_large_test.py test/t/index_bridging_test.py
+			test/t/files_test.py test/t/eviction_bgwriter_test.py
+			test/t/page_fit_items_test.py test/t/types_test.py
+			test/t/move_database_test.py
 			testgrescheck_part_1"
 	else
-		targets="test/t/checkpoint_eviction_test.py test/t/logical_test.py
-			test/t/checkpoint_split2_test.py test/t/checkpoint_update_test.py
+		targets="test/t/wal_savepoint_buffer_test.py test/t/page_pool_test.py
+			test/t/checkpoint_update_test.py
 			test/t/checkpoint_update_compress_test.py
-			test/t/checkpoint_concurrent_test.py
-			test/t/undo_image_chain_test.py test/t/checkpoint_split1_test.py
-			test/t/page_pool_test.py
+			test/t/checkpoint_concurrent_test.py test/t/logical_test.py
+			test/t/checkpoint_split2_test.py test/t/undo_image_chain_test.py
+			test/t/checkpoint_eviction_test.py test/t/checkpoint_split1_test.py
+			test/t/restartpoint_xids_test.py test/t/eviction_full_memory_test.py
 			testgrescheck_part_2"
 	fi
 	for pass in $(seq 1 "$REPEATS"); do

@@ -14,7 +14,9 @@ DATA = $(filter-out $(wildcard sql/*_*.sql) $(DATA_built), $(wildcard sql/*sql))
 EXTRA_CLEAN = include/utils/stopevents_defs.h \
 			  include/utils/stopevents_data.h \
 			  orioledb_version.txt \
-			  test/valgrind_bin
+			  test/valgrind_bin \
+			  test/regresscheck_part_1 \
+			  test/regresscheck_part_2
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
@@ -156,6 +158,10 @@ REGRESSCHECKS = btree_sys_check \
 				truncate \
 				types \
 				database_template
+# The valgrind CI jobs run these slow regression tests on an instance of their
+# own (regresscheck_part_1), in parallel with the rest (regresscheck_part_2).
+REGRESSCHECKS_PART_1 = indices_build parallel_scan database
+REGRESSCHECKS_PART_2 = $(filter-out $(REGRESSCHECKS_PART_1),$(REGRESSCHECKS))
 ISOLATIONCHECKS = bitmap_hist_scan \
 				  bitmap_for_update_epq \
 				  bridge_index \
@@ -218,6 +224,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/eviction_bgwriter_test.py \
 						test/t/eviction_compression_test.py \
 						test/t/eviction_test.py \
+						test/t/eviction_2_test.py \
 						test/t/evict_stale_descr_test.py \
 						test/t/file_operations_test.py \
 						test/t/files_test.py \
@@ -241,6 +248,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/concurrent_index_stopevents_test.py \
 						test/t/safe_recovery_test.py \
 						test/t/replication_test.py \
+						test/t/replication_hot_read_test.py \
 						test/t/replident_full_physical_test.py \
 						test/t/fuzzy_checkpoint_test.py \
 						test/t/types_test.py \
@@ -377,6 +385,14 @@ regresscheck: $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 		$(PG_REGRESS_ARGS) \
 		$(REGRESSCHECKS)
 
+regresscheck_part_1: REGRESSCHECKS_PART = $(REGRESSCHECKS_PART_1)
+regresscheck_part_2: REGRESSCHECKS_PART = $(REGRESSCHECKS_PART_2)
+regresscheck_part_1 regresscheck_part_2: $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
+	mkdir -p test/$@ && $(pg_regress_check) \
+		--temp-config test/orioledb_regression.conf \
+		$(PG_REGRESS_ARGS) --outputdir=test/$@ --temp-instance=./test/$@/tmp_check \
+		$(REGRESSCHECKS_PART)
+
 isolationcheck: $(INSTALL_REQUIREMENT) $(VALGRIND_REQUIREMENT)
 	$(pg_isolation_regress_check) \
 		--temp-config test/orioledb_isolation.conf \
@@ -416,6 +432,14 @@ regresscheck: | submake-regress submake-orioledb temp-install $(VALGRIND_REQUIRE
 		--temp-config $(top_srcdir)/contrib/orioledb/test/orioledb_regression.conf \
 		$(PG_REGRESS_ARGS) \
 		$(REGRESSCHECKS)
+
+regresscheck_part_1: REGRESSCHECKS_PART = $(REGRESSCHECKS_PART_1)
+regresscheck_part_2: REGRESSCHECKS_PART = $(REGRESSCHECKS_PART_2)
+regresscheck_part_1 regresscheck_part_2: | submake-regress submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
+	mkdir -p test/$@ && $(pg_regress_check) \
+		--temp-config $(top_srcdir)/contrib/orioledb/test/orioledb_regression.conf \
+		$(PG_REGRESS_ARGS) --outputdir=test/$@ --temp-instance=./test/$@/tmp_check \
+		$(REGRESSCHECKS_PART)
 
 isolationcheck: | submake-isolation submake-orioledb temp-install $(VALGRIND_REQUIREMENT)
 	$(pg_isolation_regress_check) \
@@ -533,5 +557,6 @@ yapf:
 
 .PHONY: submake-orioledb submake-regress check \
 	regresscheck isolationcheck testgrescheck perfcheck pgindent valgrind_bin \
+	regresscheck_part_1 regresscheck_part_2 \
 	$(TESTGRESCHECKS_PART_1) $(TESTGRESCHECKS_PART_2) $(TESTGRESCHECKS_PART_3) \
 	$(PERFCHECKS)
