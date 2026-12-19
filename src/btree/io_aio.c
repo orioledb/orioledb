@@ -114,6 +114,8 @@ btree_aio_reopen(PgAioHandle *ioh)
 
 	Assert(!INTERRUPTS_CAN_BE_PROCESSED());
 
+	/* the completion closes it, also when the open below fails */
+	od->read.fd = -1;
 	path = btree_aio_segment_path(otd);
 	fd = open(path, O_RDONLY | PG_BINARY);
 	if (fd < 0)
@@ -168,7 +170,7 @@ btree_aio_readv_complete_shared(PgAioHandle *ioh,
 	{
 		result.status = (result.result < 0) ? PGAIO_RS_ERROR : PGAIO_RS_PARTIAL;
 		result.id = ORIOLEDB_AIO_HCB_BTREE_READV;
-		result.error_data = (result.result < 0) ? errno : 0;
+		result.error_data = (result.result < 0) ? -result.result : 0;
 	}
 	else if (result.status == PGAIO_RS_OK)
 	{
