@@ -287,6 +287,8 @@ jobs:
             ./orioledb/test/tmp_check_iso/log/*log
             ./orioledb/test/log/*.log
             ./orioledb/test/output_iso/log/*.log
+            ./orioledb/test/regresscheck_part_*/log/*.log
+            ./orioledb/test/regresscheck_part_*/tmp_check/log/*log
             ./postgresql/pg.log
             ./postgresql/rep_pg.log
             ./postgresql/src/test/**/tmp_check/*.dump
