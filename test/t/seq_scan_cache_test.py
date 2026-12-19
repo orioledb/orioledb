@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import glob
+import os
+import struct
 import unittest
 
 from .base_test import BaseTest
@@ -190,4 +193,37 @@ class SeqScanCachePrefetchTest(SeqScanCacheTest):
 		self.assertEqual(
 		    node.execute("SELECT count(*) FROM o_inplace WHERE v = 'new';")[0]
 		    [0], 401)
+		node.stop()
+
+	def test_checksum_failure_on_cached_leaf(self):
+		"""
+		A leaf read ahead with a bad checksum is not loaded from its image:
+		the load reads it again and reports it.
+		"""
+		node = self.node
+		node.start()
+		self.make_table('o_corrupt', 5000)
+		datoid, relnode = node.execute("""
+			SELECT (SELECT oid FROM pg_database WHERE datname = 'postgres'),
+			       (SELECT relfilenode FROM pg_class
+			        WHERE relname = 'o_corrupt_pkey');
+		""")[0]
+		node.stop()
+		path = os.path.join(node.data_dir, 'orioledb_data', str(datoid),
+		                    str(relnode))
+		files = sorted(glob.glob(path))
+		self.assertTrue(files, f"no data file matched {path}")
+		with open(files[-1], 'r+b') as f:
+			# corrupt the data area of the second page, a leaf
+			f.seek(8192 + 64)
+			f.write(struct.pack('<Q', 0xDEADBEEF))
+
+		node.start()
+		with node.connect() as con:
+			with self.assertRaises(Exception) as cm:
+				con.execute("SELECT count(*) FROM o_corrupt;")
+			self.assertIn("invalid page with file offset", str(cm.exception))
+			con.rollback()
+		with open(node.pg_log_file) as f:
+			self.assertIn("page checksum mismatch", f.read())
 		node.stop()

@@ -200,3 +200,58 @@ class BtreePrefetchTest(BaseTest):
 			self.assertIn("page checksum mismatch", f.read())
 		self.assertEqual(self.held(), 0)
 		node.stop()
+
+	def test_prefetch_parallel_scan(self):
+		"""
+		Participants of a parallel scan read ahead the leaves they claim from
+		the shared array and still return every row once.
+		"""
+		node = self.node
+		self.make_table()
+		node.restart()
+		with node.connect() as con:
+			expected = self.scan(con, 0)
+			con.execute("SET max_parallel_workers_per_gather = 2;"
+			            "SET parallel_setup_cost = 0;"
+			            "SET parallel_tuple_cost = 0;"
+			            "SET min_parallel_table_scan_size = 0;")
+			plan = '\n'.join(r[0] for r in con.execute(
+			    "EXPLAIN SELECT count(*), sum(id::bigint), sum(length(v)) "
+			    "FROM o_prefetch;"))
+			self.assertIn("Parallel Seq Scan", plan)
+			self.assertEqual(self.scan(con, 16), expected)
+		node.restart()
+		with node.connect() as con:
+			con.execute("SET max_parallel_workers_per_gather = 2;"
+			            "SET parallel_setup_cost = 0;"
+			            "SET parallel_tuple_cost = 0;"
+			            "SET min_parallel_table_scan_size = 0;")
+			self.assertEqual(self.scan(con, 16), expected)
+		self.assertEqual(self.held(), 0)
+		node.stop()
+
+	def test_prefetch_compressed_tree(self):
+		"""
+		Pages of a compressed tree can't be read through AIO: a prefetching
+		scan reads them synchronously and returns the same rows.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql(
+		    'postgres', f"""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_prefetch (id int PRIMARY KEY, v text NOT NULL)
+				USING orioledb WITH (compress = 1);
+			INSERT INTO o_prefetch
+				SELECT i, repeat(md5(i::text), 4)
+				FROM generate_series(1, {ROWS}) i;
+			CHECKPOINT;
+		""")
+		node.restart()
+		with node.connect() as con:
+			expected = self.scan(con, 0)
+		node.restart()
+		with node.connect() as con:
+			self.assertEqual(self.scan(con, 16), expected)
+		self.assertEqual(expected[0], ROWS)
+		node.stop()
