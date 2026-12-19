@@ -1,10 +1,12 @@
 #!/bin/bash
 #
 # pg_upgrade smoke test: populate a PG_OLD_VERSION cluster with orioledb
-# data, upgrade in-place to PG_NEW_VERSION (both set by the CI matrix;
-# default 16 -> 17), then verify that
+# data, upgrade in-place to PG_NEW_VERSION with the PG_UPGRADE_MODE transfer
+# mode (all set by the CI matrix; default 16 -> 17 with --copy), then verify
+# that
 #
-#   1. pg_upgrade itself runs (with --check and the real run),
+#   1. pg_upgrade itself runs (with --check and the real run) and transfers
+#      the OrioleDB files through the pg_upgrade_orioledb module,
 #   2. a pg_dump of the upgraded $TEST_DB matches the pre-upgrade dump
 #      (schema and data),
 #   3. pg_upgrade preserves every row of the regression database too
@@ -17,6 +19,8 @@ set -eux
 # the original 16 -> 17 pair so the script still runs standalone).
 OLD_VERSION="${PG_OLD_VERSION:-16}"
 NEW_VERSION="${PG_NEW_VERSION:-17}"
+# pg_upgrade transfer mode: copy, link, clone, copy-file-range or swap
+MODE="${PG_UPGRADE_MODE:-copy}"
 OLD_PREFIX="$GITHUB_WORKSPACE/pgsql${OLD_VERSION}"
 NEW_PREFIX="$GITHUB_WORKSPACE/pgsql${NEW_VERSION}"
 OLD_DATA="$OLD_PREFIX/pgdata"
@@ -33,6 +37,9 @@ NEW_DATA="$NEW_PREFIX/pgdata"
 PORT_OLD=5432
 PORT_NEW=5433
 TEST_DB=upgrade_test
+# OrioleDB keeps a separate orioledb_data under each tablespace
+TEST_TABLESPACE=upgrade_ts
+TEST_TABLESPACE_DIR="$GITHUB_WORKSPACE/upgrade_ts"
 SORT_DUMP="$GITHUB_WORKSPACE/orioledb/ci/sort_dump.py"
 
 # Capture core dumps produced by any backend during the test (mirrors
@@ -152,8 +159,10 @@ write_pg_conf "$OLD_DATA"
 #    Individual regression diffs are not fatal here -- we only care
 #    that the server stays alive and ends with the populated state.
 # ----------------------------------------------------------------------
+mkdir -p "$TEST_TABLESPACE_DIR"
 "$OLD_PREFIX/bin/psql" -p $PORT_OLD -d postgres -v ON_ERROR_STOP=1 <<EOF
 CREATE DATABASE $TEST_DB;
+CREATE TABLESPACE $TEST_TABLESPACE LOCATION '$TEST_TABLESPACE_DIR';
 EOF
 
 "$OLD_PREFIX/bin/psql" -p $PORT_OLD -d $TEST_DB -v ON_ERROR_STOP=1 <<'EOF'
@@ -163,7 +172,7 @@ CREATE TABLE numbers (id int PRIMARY KEY, val text) USING orioledb;
 INSERT INTO numbers SELECT i, 'v_' || i FROM generate_series(1, 10000) i;
 CREATE INDEX numbers_val_idx ON numbers (val);
 -- Expression + partial index: its node trees are version-specific, so a
--- cross-major upgrade must rewrite them (see step 7a / 7b).
+-- cross-major upgrade must rewrite them (see step 7a).
 CREATE INDEX numbers_expr_idx ON numbers ((val || '_x')) WHERE id > 5;
 
 CREATE TABLE composite (
@@ -189,6 +198,12 @@ CREATE FUNCTION oriole_suffix(t text) RETURNS text
 CREATE TABLE func_index (id int PRIMARY KEY, val text) USING orioledb;
 INSERT INTO func_index SELECT i, 'v_' || i FROM generate_series(1, 1000) i;
 CREATE INDEX func_index_expr ON func_index ((oriole_suffix(val)));
+
+-- Lives in the tablespace's own orioledb_data, which pg_upgrade_orioledb
+-- moves from the old tablespace version directory to the new one.
+CREATE TABLE in_tablespace (id int PRIMARY KEY, val text)
+	USING orioledb TABLESPACE upgrade_ts;
+INSERT INTO in_tablespace SELECT i, 'ts_' || i FROM generate_series(1, 1000) i;
 
 CHECKPOINT;
 EOF
@@ -222,7 +237,7 @@ EOF
 #     (their data is already gone).
 # ----------------------------------------------------------------------
 ts_names=$("$OLD_PREFIX/bin/psql" -p $PORT_OLD -d postgres -tA -c \
-	"SELECT spcname FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global')")
+	"SELECT spcname FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global','$TEST_TABLESPACE')")
 dbs=$("$OLD_PREFIX/bin/psql" -p $PORT_OLD -d postgres -tA -c \
 	"SELECT datname FROM pg_database WHERE datallowconn AND datname <> 'template0'")
 for ts in $ts_names; do
@@ -245,7 +260,7 @@ done
 # Safety net: any tablespace we could not drop still needs a backing
 # directory or pg_upgrade --check refuses to run.
 ts_oids=$("$OLD_PREFIX/bin/psql" -p $PORT_OLD -d postgres -tA -c \
-	"SELECT oid FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global')")
+	"SELECT oid FROM pg_tablespace WHERE spcname NOT IN ('pg_default','pg_global','$TEST_TABLESPACE')")
 for oid in $ts_oids; do
 	[ -n "$oid" ] || continue
 	dir="$OLD_DATA/pg_tblspc/$oid"
@@ -356,42 +371,41 @@ write_pg_conf "$NEW_DATA"
 # ----------------------------------------------------------------------
 # 6. pg_upgrade --check first to surface incompatibilities cleanly,
 #    then the real upgrade.
-# ----------------------------------------------------------------------
-"$NEW_PREFIX/bin/pg_upgrade" --check \
-	-b "$OLD_PREFIX/bin" \
-	-B "$NEW_PREFIX/bin" \
-	-d "$OLD_DATA" \
-	-D "$NEW_DATA" \
-	-p $PORT_OLD \
-	-P $PORT_NEW || { dump_pg_upgrade_logs; exit 1; }
-
-"$NEW_PREFIX/bin/pg_upgrade" \
-	-b "$OLD_PREFIX/bin" \
-	-B "$NEW_PREFIX/bin" \
-	-d "$OLD_DATA" \
-	-D "$NEW_DATA" \
-	-p $PORT_OLD \
-	-P $PORT_NEW || { dump_pg_upgrade_logs; exit 1; }
-
-# ----------------------------------------------------------------------
-# 6b. Migrate OrioleDB storage.
 #
-#     pg_upgrade only transfers the per-relation heap files it knows about
-#     from pg_class.  OrioleDB keeps its table/index data in its own
-#     orioledb_data/ tree (plus undo logs in orioledb_undo/), which
-#     pg_upgrade never touches -- so without this the upgraded tables come
-#     up empty.
-#
-#     pg_upgrade preserves database OIDs, relation OIDs and relfilenodes,
-#     and OrioleDB names its files by (datoid, relnode), so the old
-#     cluster's files are valid as-is in the new cluster.  Both clusters
-#     are stopped here and the old one was shut down cleanly (fully
-#     checkpointed), so a wholesale copy needs no WAL replay.
+#    -e makes the patched pg_upgrade load pg_upgrade_orioledb, which checks the old
+#    cluster's OrioleDB files and transfers orioledb_data/ and orioledb_undo/
+#    (plus each tablespace's orioledb_data/) with the chosen transfer mode.
+#    Without it the upgraded OrioleDB tables would come up empty, so insist
+#    on its output lines.
 # ----------------------------------------------------------------------
-rm -rf "$NEW_DATA/orioledb_data" "$NEW_DATA/orioledb_undo"
-cp -R "$OLD_DATA/orioledb_data" "$NEW_DATA/orioledb_data"
-if [ -d "$OLD_DATA/orioledb_undo" ]; then
-	cp -R "$OLD_DATA/orioledb_undo" "$NEW_DATA/orioledb_undo"
+run_pg_upgrade() {
+	local rc=0
+	PG_UPGRADE_OUTPUT=$("$NEW_PREFIX/bin/pg_upgrade" "$@" --$MODE \
+		-e pg_upgrade_orioledb \
+		-b "$OLD_PREFIX/bin" \
+		-B "$NEW_PREFIX/bin" \
+		-d "$OLD_DATA" \
+		-D "$NEW_DATA" \
+		-p $PORT_OLD \
+		-P $PORT_NEW) || rc=$?
+	echo "$PG_UPGRADE_OUTPUT"
+	[ $rc -eq 0 ] || { dump_pg_upgrade_logs; exit 1; }
+}
+
+run_pg_upgrade --check
+if ! printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'Checking extension library "pg_upgrade_orioledb"'; then
+	echo "ERROR: pg_upgrade --check did not run the OrioleDB module"
+	exit 1
+fi
+
+run_pg_upgrade
+if ! printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'Transferring files of extension library "pg_upgrade_orioledb"'; then
+	echo "ERROR: pg_upgrade did not transfer the OrioleDB files"
+	exit 1
+fi
+if ! printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'Finishing extension library "pg_upgrade_orioledb"'; then
+	echo "ERROR: pg_upgrade did not refresh the OrioleDB expressions"
+	exit 1
 fi
 
 # ----------------------------------------------------------------------
@@ -401,68 +415,28 @@ fi
 	-o "-p $PORT_NEW" -l "$GITHUB_WORKSPACE/pg${NEW_VERSION}.log" -w start
 
 # ----------------------------------------------------------------------
-# 7a. Before anything triggers the automatic refresh, confirm that a
-#     plain read of an index whose expression trees were written by the old
-#     major raises a clean error instead of crashing.  A bare SELECT does not
-#     go through ProcessUtility, so it does not trip the automatic refresh
-#     (step 7b) and still exercises the read-time fallback guard.  Only
-#     meaningful across majors; same-version carries compatible trees.
-# ----------------------------------------------------------------------
-if [ "$OLD_VERSION" != "$NEW_VERSION" ] && db_exists $PORT_NEW "$TEST_DB"; then
-	set +e
-	refresh_err=$("$NEW_PREFIX/bin/psql" -p $PORT_NEW -d "$TEST_DB" -v ON_ERROR_STOP=1 \
-		-c "SELECT count(*) FROM numbers;" 2>&1)
-	refresh_rc=$?
-	set -e
-	if [ $refresh_rc -eq 0 ]; then
-		echo "ERROR: expression-index table was readable before the automatic refresh"
-		echo "$refresh_err"
-		exit 1
-	fi
-	if ! printf '%s' "$refresh_err" | grep -q "orioledb_upgrade_refresh"; then
-		echo "ERROR: accessing an un-refreshed expression index did not raise the expected error:"
-		echo "$refresh_err"
-		exit 1
-	fi
-	if ! db_exists $PORT_NEW "$TEST_DB"; then
-		echo "ERROR: server is down after accessing an un-refreshed index (crash, not error)"
-		exit 1
-	fi
-	echo "OK: un-refreshed expression index raises a clean error and the server stays up"
-fi
-
-# ----------------------------------------------------------------------
-# 7b. Exercise the AUTOMATIC refresh.  A cross-major upgrade carries over
-#     expression/predicate node trees in the old major's nodeToString format,
-#     which the new server cannot read; OrioleDB rewrites them into the running
-#     server's format on the first utility command in each database
-#     (maybe_auto_upgrade_refresh), so no manual orioledb_upgrade_refresh() call
-#     is required.  Issue one trivial utility statement to trigger it, then
-#     confirm the expression-index table that erred in step 7a is now readable.
+# 7a. A cross-major upgrade carries over expression/predicate node trees in
+#     the old major's nodeToString format, which the new server cannot read.
+#     pg_upgrade_orioledb rewrites them in every database while pg_upgrade
+#     still runs the new cluster, so a plain read of the expression-index
+#     table must work right away, without any refresh call.  (A bare SELECT
+#     does not go through ProcessUtility, so it can't trigger OrioleDB's
+#     first-use refresh either.)
 #
 #     $TEST_DB is fully controlled by this script, so a failure there is a real
-#     bug -- fail the job immediately.  The regression database can be left
-#     half-broken by a tolerated mid-suite failure (see step 2), so it stays
-#     best-effort, but we still surface the actual error.
+#     bug -- fail the job immediately.
 # ----------------------------------------------------------------------
 if db_exists $PORT_NEW "$TEST_DB"; then
 	"$NEW_PREFIX/bin/psql" -p $PORT_NEW -d "$TEST_DB" -v ON_ERROR_STOP=1 <<'SQL'
-DISCARD ALL;					-- utility command: triggers the automatic refresh
-SELECT count(*) FROM numbers;	-- erred in step 7a; must succeed after the refresh
+SELECT count(*) FROM numbers;
+SELECT count(*) FROM in_tablespace;
 -- Foreground read of the SQL-function index: this backend has a catalog, so
 -- the function is resolved through it (not the proc cache) and succeeds even
 -- if the proc cache is stale.  The proc-cache path is exercised catalog-free
 -- in step 9b.
 SELECT count(*) FROM func_index WHERE oriole_suffix(val) = 'v_1_sql';
 SQL
-	echo "Auto-refreshed OrioleDB expressions in $TEST_DB"
-fi
-
-if db_exists $PORT_NEW regression; then
-	refresh_out=$("$NEW_PREFIX/bin/psql" -p $PORT_NEW -d regression -v ON_ERROR_STOP=1 \
-		-c "DISCARD ALL;" 2>&1) \
-		&& echo "Auto-refresh triggered in regression" \
-		|| echo "[WARN] triggering auto-refresh in regression failed: $refresh_out"
+	echo "OrioleDB expressions in $TEST_DB were refreshed by pg_upgrade"
 fi
 
 # ----------------------------------------------------------------------

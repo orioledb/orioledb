@@ -14,6 +14,11 @@
 #ifndef __ORIOLEDB_H__
 #define __ORIOLEDB_H__
 
+/*
+ * Frontend code (the pg_upgrade module) only gets the definitions up to the
+ * basic types below.
+ */
+#ifndef FRONTEND
 #include "access/nbtree.h"
 #include "access/reloptions.h"
 #include "access/xact.h"
@@ -32,6 +37,7 @@
 #include "utils/typcache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
+#endif
 
 #if defined __has_include
 #if __has_include ("sanitizer/asan_interface.h")
@@ -182,6 +188,8 @@ typedef uint64 OXid;
 
 /* Index number */
 typedef uint16 OIndexNumber;
+
+#ifndef FRONTEND
 
 /* Index type */
 typedef enum
@@ -679,5 +687,7 @@ extern void orioledb_drop_database_xact_callback(XactEvent event, void *arg);
 
 /* scan.c */
 extern CustomScanMethods o_scan_methods;
+
+#endif							/* !FRONTEND */
 
 #endif							/* __ORIOLEDB_H__ */

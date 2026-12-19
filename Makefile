@@ -13,7 +13,8 @@ DATA = $(filter-out $(wildcard sql/*_*.sql) $(DATA_built), $(wildcard sql/*sql))
 
 EXTRA_CLEAN = include/utils/stopevents_defs.h \
 			  include/utils/stopevents_data.h \
-			  orioledb_version.txt
+			  orioledb_version.txt \
+			  pg_upgrade_orioledb$(DLSUFFIX)
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
@@ -329,7 +330,8 @@ TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
 						test/t/rewind_time_test.py \
-						test/t/checkpoint_version_test.py
+						test/t/checkpoint_version_test.py \
+						test/t/pg_upgrade_test.py
 
 # scripts/perf/*_perf.py -- see scripts/perf/README.md.
 PERFCHECKS = $(sort $(wildcard scripts/perf/*_perf.py))
@@ -467,6 +469,47 @@ include/utils/stopevents_data.h: include/utils/stopevents_defs.h
 include/utils/stopevents_defs.h: stopevents.txt scripts/dev/stopevents_gen.py
 	python3 scripts/dev/stopevents_gen.py
 
+
+# pg_upgrade library, loaded by "pg_upgrade -e pg_upgrade_orioledb".  It uses
+# pg_upgrade's own symbols, like pg_rewind libraries do.  Built only if
+# pg_upgrade supports -e.
+ifdef USE_PGXS
+PG_UPGRADE_EXT_INCLUDE = $(includedir)
+PG_UPGRADE_BIN = $(bindir)/pg_upgrade
+PG_UPGRADE_PGPORT = -L$(libdir) -lpgport_shlib
+else
+PG_UPGRADE_EXT_INCLUDE = $(top_srcdir)/src/bin/pg_upgrade
+PG_UPGRADE_BIN = $(top_builddir)/src/bin/pg_upgrade/pg_upgrade
+PG_UPGRADE_PGPORT = -L$(top_builddir)/src/port -lpgport_shlib
+endif
+ifneq ($(wildcard $(PG_UPGRADE_EXT_INCLUDE)/pg_upgrade_ext.h),)
+PG_UPGRADE_MODULE = pg_upgrade_orioledb$(DLSUFFIX)
+
+ifeq ($(PORTNAME), darwin)
+$(PG_UPGRADE_MODULE): PG_UPGRADE_MODULE_LINK = -bundle -bundle_loader $(PG_UPGRADE_BIN)
+else
+$(PG_UPGRADE_MODULE): PG_UPGRADE_MODULE_LINK = -shared
+endif
+
+# libpgport for the CRC code, which pg_upgrade itself doesn't contain
+$(PG_UPGRADE_MODULE): src/pg_upgrade_orioledb.c $(wildcard include/*.h include/*/*.h)
+	$(CC) $(CFLAGS) $(CFLAGS_SL) $(CPPFLAGS) -I$(PG_UPGRADE_EXT_INCLUDE) $< \
+		$(LDFLAGS) $(LDFLAGS_SL) $(PG_UPGRADE_MODULE_LINK) \
+		$(PG_UPGRADE_PGPORT) $(libpq) -o $@
+
+all: $(PG_UPGRADE_MODULE)
+
+install: install-pg-upgrade-module
+install-pg-upgrade-module: $(PG_UPGRADE_MODULE)
+	$(MKDIR_P) '$(DESTDIR)$(pkglibdir)'
+	$(INSTALL_SHLIB) $< '$(DESTDIR)$(pkglibdir)/$(PG_UPGRADE_MODULE)'
+
+uninstall: uninstall-pg-upgrade-module
+uninstall-pg-upgrade-module:
+	rm -f '$(DESTDIR)$(pkglibdir)/$(PG_UPGRADE_MODULE)'
+
+.PHONY: install-pg-upgrade-module uninstall-pg-upgrade-module
+endif
 
 ifndef ORIOLEDB_PATCHSET_VERSION
 ORIOLEDB_PATCHSET_VERSION=1
