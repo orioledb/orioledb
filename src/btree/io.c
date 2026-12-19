@@ -1810,8 +1810,69 @@ write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
  * Load the page where context is pointing from disk to memory, assuming parent
  * page is locked.
  */
+static void load_page_internal(OBTreeFindPageContext *context,
+							   Pointer readImg, uint64 readDownlink,
+							   uint32 readChkpNum);
+
 void
 load_page(OBTreeFindPageContext *context)
+{
+	load_page_internal(context, NULL, 0, 0);
+}
+
+/*
+ * Like load_page(), but takes the page from img, already read from disk by
+ * the caller and verified as read_page_from_disk() does, if the parent still
+ * refers to it by downlink and the extent cannot have been written since.
+ * Otherwise the page is read as usual.
+ *
+ * The same downlink does not mean the same page image: a page written twice
+ * in one checkpoint interval is rewritten in place, and a freed extent can be
+ * handed out again.  chkpNum is a checkpoint the caller holds since before
+ * it copied the parent image it took downlink from, as a seq scan does, so
+ * that extents freed after it are not reused while no later checkpoint is
+ * complete.
+ */
+void
+load_page_from_image(OBTreeFindPageContext *context, Pointer img,
+					 uint64 downlink, uint32 chkpNum)
+{
+	load_page_internal(context, img, downlink, chkpNum);
+}
+
+/*
+ * Whether the image read from the page's extent is still what the extent
+ * holds, see load_page_from_image().  Called with the parent's downlink
+ * marked as IO in progress, so the page can no longer be written.
+ */
+static bool
+read_image_is_current(BTreeDescr *desc, Pointer img, uint32 chkpNum)
+{
+	uint32		lastChkpNum;
+
+	if (desc->storageType != BTreeStoragePersistence &&
+		desc->storageType != BTreeStorageUnlogged)
+		return false;
+
+	/*
+	 * A page is rewritten in place only by a write numbered at most its own
+	 * checkpoint number, and every write after the caller took chkpNum is
+	 * numbered above it.  An eviction may have taken its number earlier, but
+	 * then the page was in memory, and the parent image the caller took the
+	 * on-disk downlink from was copied after that.
+	 */
+	if (O_PAGE_HEADER(img)->checkpointNum > chkpNum)
+		return false;
+
+	/* An extent freed after chkpNum is not reused until a later checkpoint */
+	pg_read_barrier();
+	lastChkpNum = checkpoint_state->lastCheckpointNumber;
+	return lastChkpNum <= chkpNum;
+}
+
+static void
+load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
+				   uint64 readDownlink, uint32 readChkpNum)
 {
 	OrioleDBPageDesc *page_desc;
 	BTreeDescr *desc = context->desc;
@@ -1876,8 +1937,19 @@ load_page(OBTreeFindPageContext *context)
 	page_desc->flags = 0;
 
 	/* Read page data and put it to the page */
-	read_result = read_page_from_disk(desc, buf, downlink,
-									  &page_desc->fileExtent);
+	if (readImg != NULL && downlink == readDownlink &&
+		read_image_is_current(desc, readImg, readChkpNum))
+	{
+		page_desc->fileExtent.off = DOWNLINK_GET_DISK_OFF(downlink);
+		page_desc->fileExtent.len = DOWNLINK_GET_DISK_LEN(downlink);
+		read_result = OReadPageResultOk;
+	}
+	else
+	{
+		readImg = buf;
+		read_result = read_page_from_disk(desc, buf, downlink,
+										  &page_desc->fileExtent);
+	}
 	if (read_result != OReadPageResultOk)
 	{
 		/* the cleanup below must not change what %m reports */
@@ -1918,7 +1990,7 @@ load_page(OBTreeFindPageContext *context)
 		}
 	}
 
-	put_page_image(blkno, buf);
+	put_page_image(blkno, readImg);
 	ppool_ucm_init(desc->ppool, blkno);
 
 	/*
