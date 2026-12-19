@@ -49,6 +49,7 @@
 #include "btree/btree.h"
 #include "btree/find.h"
 #include "btree/io.h"
+#include "btree/io_aio.h"
 #include "btree/iterator.h"
 #include "btree/page_chunks.h"
 #include "btree/scan.h"
@@ -90,7 +91,9 @@ struct BTreeSeqScan
 {
 	BTreeDescr *desc;
 
-	char		pg_attribute_aligned(sizeof(uint32)) leafImg[ORIOLEDB_BLCKSZ];
+	/* the current leaf: leafImgBuf, or a prefetched page the ring holds */
+	Pointer		leafImg;
+	char		pg_attribute_aligned(sizeof(uint32)) leafImgBuf[ORIOLEDB_BLCKSZ];
 	char		histImg[ORIOLEDB_BLCKSZ];
 
 	/*
@@ -274,6 +277,15 @@ struct BTreeSeqScan
 
 	/* Ensures scan cleanup on transaction abort or resource owner release */
 	ResourceOwner resowner;
+
+#if PG_VERSION_NUM >= 180000
+
+	/*
+	 * Prefetch ring buffer that overlaps async reads of on-disk leaf pages
+	 * with their consumption by the scan.  NULL when disabled by GUC.
+	 */
+	BTreePrefetchRing *prefetchRing;
+#endif
 };
 
 static dlist_head listOfScans = DLIST_STATIC_INIT(listOfScans);
@@ -743,6 +755,7 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 	else
 	{
 		Assert(PAGE_GET_LEVEL(page) == 0);
+		scan->leafImg = scan->leafImgBuf;
 		memcpy(scan->leafImg, page, ORIOLEDB_BLCKSZ);
 		/* A whole-page leaf: no partial-read state must leak into it. */
 		scan->leafPartial.isPartial = false;
@@ -1849,21 +1862,26 @@ seq_scan_past_range(BTreeSeqScan *scan)
 }
 
 /*
- * Read one on-disk leaf page into scan->leafImg and apply undo down to the
- * scan snapshot's CSN.  Shared by the deferred, physically-sorted disk phase
- * (load_next_disk_leaf_page) and the inline ordered path (iterate_internal_
- * page): both need the exact same physical read + undo replay.
+ * Validate, apply undo down to the scan snapshot's CSN, and fire the scan
+ * stopevent for an on-disk leaf page just read into scan->leafImg.  The page
+ * comes either from read_disk_leaf_into_img() or from the prefetch ring.
  */
 static void
-read_disk_leaf_into_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn)
+finish_disk_leaf_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn,
+					 OReadPageResult read_result)
 {
-	FileExtent	extent;
-	OReadPageResult read_result;
-	BTreePageHeader *header;
+	BTreePageHeader *header = (BTreePageHeader *) scan->leafImg;
 
-	read_result = read_page_from_disk(scan->desc, scan->leafImg, downlinkLoc,
-									  &extent);
-	header = (BTreePageHeader *) scan->leafImg;
+	if (read_result != OReadPageResultOk)
+	{
+		if (read_result == OReadPageResultChecksumFailed)
+			ereport(ERROR,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("invalid leaf page with file offset " UINT64_FORMAT " read from disk",
+							DOWNLINK_GET_DISK_OFF(downlinkLoc))));
+		else
+			elog(ERROR, "can not read leaf page from disk");
+	}
 
 	/*
 	 * Only a normal csn asks for a historical image.  COMMITSEQNO_INPROGRESS
@@ -1878,17 +1896,24 @@ read_disk_leaf_into_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn)
 
 	STOPEVENT(STOPEVENT_SCAN_DISK_PAGE,
 			  btree_page_stopevent_params(scan->desc, scan->leafImg));
+}
 
-	if (read_result != OReadPageResultOk)
-	{
-		if (read_result == OReadPageResultChecksumFailed)
-			ereport(ERROR,
-					(errcode(ERRCODE_DATA_CORRUPTED),
-					 errmsg("invalid leaf page with file offset " UINT64_FORMAT " read from disk",
-							DOWNLINK_GET_DISK_OFF(downlinkLoc))));
-		else
-			elog(ERROR, "can not read leaf page from disk");
-	}
+/*
+ * Read one on-disk leaf page into scan->leafImg and apply undo down to the
+ * scan snapshot's CSN.  Shared by the deferred, physically-sorted disk phase
+ * (load_next_disk_leaf_page) and the inline ordered path (iterate_internal_
+ * page): both need the exact same physical read + undo replay.
+ */
+static void
+read_disk_leaf_into_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn)
+{
+	FileExtent	extent;
+	OReadPageResult read_result;
+
+	scan->leafImg = scan->leafImgBuf;
+	read_result = read_page_from_disk(scan->desc, scan->leafImg, downlinkLoc,
+									  &extent);
+	finish_disk_leaf_img(scan, downlinkLoc, csn, read_result);
 }
 
 /*
@@ -2368,6 +2393,7 @@ iterate_internal_page(BTreeSeqScan *scan)
 					leafPartial = &scan->leafPartial;
 				}
 
+				scan->leafImg = scan->leafImgBuf;
 				result = o_btree_try_read_page(scan->desc,
 											   DOWNLINK_GET_IN_MEMORY_BLKNO(downlink),
 											   DOWNLINK_GET_IN_MEMORY_CHANGECOUNT(downlink),
@@ -2457,11 +2483,92 @@ iterate_internal_page(BTreeSeqScan *scan)
 	return false;
 }
 
+/*
+ * Claim the next on-disk downlink from either the serial scan's local array
+ * or the parallel scan's shared atomic counter.  Returns false when there are
+ * no more downlinks to process.
+ */
+static bool
+claim_next_disk_downlink(BTreeSeqScan *scan, BTreeSeqScanDiskDownlink *out)
+{
+	ParallelOScanDesc poscan = scan->poscan;
+
+	if (!poscan)
+	{
+		if (scan->downlinkIndex >= scan->downlinksCount)
+			return false;
+		*out = scan->diskDownlinks[scan->downlinkIndex++];
+	}
+	else
+	{
+		uint64		index;
+
+		/* The shared array is gone: nothing is left to read. */
+		if (scan->dsmSeg == NULL)
+			return false;
+
+		index = pg_atomic_fetch_add_u64(&poscan->downlinkIndex, 1);
+
+		if (index >= pg_atomic_read_u64(&poscan->downlinksCount))
+		{
+			if (scan->dsmSeg)
+			{
+				dsm_detach(scan->dsmSeg);
+				scan->dsmSeg = NULL;
+			}
+			return false;
+		}
+		*out = ((BTreeSeqScanDiskDownlink *) dsm_segment_address(scan->dsmSeg))[index];
+	}
+	return true;
+}
+
+#if PG_VERSION_NUM >= 180000
+/*
+ * Point scan->leafImg at the next disk leaf in the prefetch ring, first
+ * topping the ring up to its depth.  The ring holds the page until the next
+ * one is taken, which saves copying it.  Returns false when there are no
+ * more downlinks to process.
+ */
+static bool
+consume_prefetched_disk_leaf(BTreeSeqScan *scan,
+							 BTreeSeqScanDiskDownlink *downlink)
+{
+	BTreePrefetchRing *ring = scan->prefetchRing;
+	int			depth = btree_prefetch_ring_depth(ring);
+	OReadPageResult read_result;
+
+	if (btree_prefetch_ring_needs_refill(ring))
+	{
+		while (btree_prefetch_ring_inflight(ring) < depth)
+		{
+			BTreeSeqScanDiskDownlink claimed;
+
+			if (!claim_next_disk_downlink(scan, &claimed))
+				break;
+			(void) btree_prefetch_ring_submit(ring, scan->desc,
+											  claimed.downlink, claimed.csn,
+											  claimed.fullyInRange);
+		}
+	}
+
+	if (!btree_prefetch_ring_consume_ref(ring, scan->desc, &scan->leafImg,
+										 &downlink->downlink, &downlink->csn,
+										 &downlink->fullyInRange, &read_result))
+	{
+		scan->leafImg = scan->leafImgBuf;
+		return false;
+	}
+
+	finish_disk_leaf_img(scan, downlink->downlink, downlink->csn, read_result);
+	return true;
+}
+#endif
+
 static bool
 load_next_disk_leaf_page(BTreeSeqScan *scan)
 {
 	BTreeSeqScanDiskDownlink downlink;
-	ParallelOScanDesc poscan = scan->poscan;
 
 	/*
 	 * Loop to skip disk pages that are entirely before the scan range. Each
@@ -2470,38 +2577,19 @@ load_next_disk_leaf_page(BTreeSeqScan *scan)
 	 */
 	do
 	{
-		if (!poscan)
+#if PG_VERSION_NUM >= 180000
+		if (scan->prefetchRing)
 		{
-			if (scan->downlinkIndex >= scan->downlinksCount)
+			if (!consume_prefetched_disk_leaf(scan, &downlink))
 				return false;
-
-			downlink = scan->diskDownlinks[scan->downlinkIndex];
 		}
 		else
+#endif
 		{
-			uint64		index;
-
-			/* The shared array is gone: nothing is left to read. */
-			if (scan->dsmSeg == NULL)
+			if (!claim_next_disk_downlink(scan, &downlink))
 				return false;
-
-			index = pg_atomic_fetch_add_u64(&poscan->downlinkIndex, 1);
-
-			if (index >= pg_atomic_read_u64(&poscan->downlinksCount))
-			{
-				if (scan->dsmSeg)
-				{
-					dsm_detach(scan->dsmSeg);
-					scan->dsmSeg = NULL;
-				}
-				return false;
-			}
-			downlink = ((BTreeSeqScanDiskDownlink *) dsm_segment_address(scan->dsmSeg))[index];
+			read_disk_leaf_into_img(scan, downlink.downlink, downlink.csn);
 		}
-
-		read_disk_leaf_into_img(scan, downlink.downlink, downlink.csn);
-
-		scan->downlinkIndex++;
 
 		/*
 		 * If a scan range filter is active, check whether this disk page's
@@ -2530,10 +2618,9 @@ load_next_disk_leaf_page(BTreeSeqScan *scan)
 	} while (true);
 
 	/*
-	 * A disk leaf is read whole into the private leafImg, so any partial-read
-	 * state left over from a previous in-memory leaf must not leak into it
-	 * (it would make seq_leaf_partial_ensure() re-read chunks from a stale
-	 * source).
+	 * A disk leaf image is always whole, so any partial-read state left over
+	 * from a previous in-memory leaf must not leak into it (it would make
+	 * seq_leaf_partial_ensure() re-read chunks from a stale source).
 	 */
 	scan->leafPartial.isPartial = false;
 	scan->haveLastLeafKey = false;
@@ -2815,6 +2902,7 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 
 	scan->poscan = poscan;
 	scan->desc = desc;
+	scan->leafImg = scan->leafImgBuf;
 	scan->descrPinned = !IS_SYS_TREE_OIDS(desc->oids);
 	if (scan->descrPinned)
 		((OIndexDescr *) desc->arg)->refcnt++;
@@ -2864,6 +2952,14 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 	scan->scanDir = ForwardScanDirection;
 #ifdef USE_ASSERT_CHECKING
 	scan->haveOrderedPrev = false;
+#endif
+
+#if PG_VERSION_NUM >= 180000
+	if (btree_prefetch_depth > 0)
+		scan->prefetchRing = btree_prefetch_ring_create(btree_prefetch_depth,
+														btree_seqscan_context);
+	else
+		scan->prefetchRing = NULL;
 #endif
 
 	dlist_push_tail(&listOfScans, &scan->listNode);
@@ -3636,10 +3732,28 @@ btree_seq_scans_reregister(BTreeDescr *desc)
  * and completes deferred meta page free if this was the last scan.  Called
  * from both the normal free path and the resource owner release callback.
  */
+/*
+ * Waits for the scan's reads in flight and frees its prefetch ring.  This
+ * may sleep or fail, so not in a critical section.
+ */
+static void
+seq_scan_free_prefetch(BTreeSeqScan *scan)
+{
+#if PG_VERSION_NUM >= 180000
+	if (scan->prefetchRing)
+	{
+		btree_prefetch_ring_destroy(scan->prefetchRing);
+		scan->prefetchRing = NULL;
+	}
+#endif
+}
+
 static void
 free_btree_seq_scan_internal(BTreeSeqScan *scan, bool fromResowner)
 {
 	BTreeDescr *desc = scan->desc;
+
+	seq_scan_free_prefetch(scan);
 
 	START_CRIT_SECTION();
 
@@ -3772,6 +3886,12 @@ btree_seq_scan_set_ordered(BTreeSeqScan *scan, bool ordered,
 void
 seq_scans_cleanup(void)
 {
+	dlist_iter	iter;
+
+	dlist_foreach(iter, &listOfScans)
+		seq_scan_free_prefetch(dlist_container(BTreeSeqScan, listNode,
+											   iter.cur));
+
 	START_CRIT_SECTION();
 	while (!dlist_is_empty(&listOfScans))
 	{

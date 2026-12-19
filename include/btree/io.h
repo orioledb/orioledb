@@ -42,6 +42,7 @@ extern int	OFileRead(File file, char *buffer, int amount, off_t offset,
 extern int	OFileWrite(File file, char *buffer, int amount, off_t offset,
 					   uint32 wait_event_info);
 extern void btree_init_smgr(BTreeDescr *descr);
+extern File btree_smgr_segment_file(BTreeDescr *desc, int segno);
 extern void btree_open_smgr(BTreeDescr *descr);
 extern void btree_close_smgr(BTreeDescr *descr);
 extern char *btree_filename(OIndexKey key, int segno, uint32 chkpNum);
@@ -70,6 +71,9 @@ typedef enum
 
 extern void forget_stale_tree_incarnation(BTreeDescr *desc);
 extern OReadPageResult read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink, FileExtent *extent);
+extern OReadPageResult btree_finish_plain_page_read(Pointer img,
+													bool checksumVerified);
+extern bool btree_plain_page_checksum_ok(Pointer img);
 extern void load_page(OBTreeFindPageContext *context);
 extern uint64 perform_page_io(BTreeDescr *desc, OInMemoryBlkno blkno,
 							  Page img, uint32 checkpoint_number,

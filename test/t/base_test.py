@@ -621,6 +621,15 @@ class BaseTest(unittest.TestCase):
 		return False
 
 	@staticmethod
+	def pg_with_liburing():
+		with open(os.path.join(get_pg_config()["INCLUDEDIR"],
+		                       'pg_config.h')) as file:
+			for line in file:
+				if re.match(r'#define USE_LIBURING 1.*', line):
+					return True
+		return False
+
+	@staticmethod
 	def extension_installed(name: str) -> bool:
 		if sys.platform.startswith("win") or sys.platform.startswith("cygwin"):
 			dlsuffix = 'dll'
