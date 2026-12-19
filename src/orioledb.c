@@ -158,7 +158,7 @@ double		o_checkpoint_completion_ratio;
 int			bgwriter_num_workers = 1;
 int			max_io_concurrency = 0;
 int			btree_prefetch_depth = 0;
-int			btree_prefetch_buffers = 256;
+int			btree_prefetch_buffers = 1024;
 ODBProcData *oProcData;
 int			default_compress = InvalidOCompress;
 int			default_primary_compress = InvalidOCompress;
@@ -1177,7 +1177,7 @@ _PG_init(void)
 							"An io worker can only read into shared memory.  "
 							"With other io methods no buffers are allocated.",
 							&btree_prefetch_buffers,
-							256,
+							1024,
 							0,
 							65536,
 							PGC_POSTMASTER,

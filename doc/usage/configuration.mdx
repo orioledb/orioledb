@@ -226,9 +226,9 @@ PostgreSQL 18 only. Number of leaf pages a sequential scan reads ahead from disk
 
 |             |         |
 | ----------- | ------- |
-| **Default** | 256     |
+| **Default** | 1024    |
 
-PostgreSQL 18 only. Number of shared buffers, 8 KB each, into which IO workers read prefetched leaf pages when `io_method = worker`; no buffers are allocated with other IO methods. When all of them are in use, or when set to 0, a scan reads its next pages synchronously. Requires a restart to change.
+PostgreSQL 18 only. Number of shared buffers, 8 KB each, into which IO workers read prefetched leaf pages when `io_method = worker`; no buffers are allocated with other IO methods. A scan uses up to `orioledb.btree_prefetch_depth` of them, so concurrent scans need about that many each. When all of them are in use, or when set to 0, a scan reads its next pages synchronously. Requires a restart to change.
 
 ### `orioledb.device_filename`
 
