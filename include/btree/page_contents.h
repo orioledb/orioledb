@@ -44,6 +44,13 @@ typedef struct
 	pg_atomic_uint32 leafPagesNum;
 
 	/*
+	 * Leaf merges of pages the running checkpoint has already written.  Its
+	 * image still holds both pages, so this is added back to leafPagesNum for
+	 * the map file header.  Protected by copyBlknoLock.
+	 */
+	pg_atomic_uint32 leafPagesMergedBehindChkp;
+
+	/*
 	 * Bumped whenever a page takes or gives back a file extent, or free
 	 * extents move between the free stream's files and trees.  Lets
 	 * check_btree() tell a tree that is not sound from one it read in motion.

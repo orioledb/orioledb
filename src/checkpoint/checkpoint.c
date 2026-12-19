@@ -3615,7 +3615,9 @@ checkpoint_ix(int flags, BTreeDescr *descr)
 		header.datafileLength = pg_atomic_read_u64(&meta_page->datafileLength[chkpNum % 2]);
 	else
 		header.datafileLength = pg_atomic_read_u64(&meta_page->datafileLength[0]);
-	header.leafPagesNum = pg_atomic_read_u32(&meta_page->leafPagesNum);
+	/* The image holds the leaves merged after we wrote them, too */
+	header.leafPagesNum = pg_atomic_read_u32(&meta_page->leafPagesNum) +
+		pg_atomic_exchange_u32(&meta_page->leafPagesMergedBehindChkp, 0);
 	header.ctid = pg_atomic_read_u64(&meta_page->ctid);
 	header.bridgeCtid = pg_atomic_read_u64(&meta_page->bridge_ctid);
 
