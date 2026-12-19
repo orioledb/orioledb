@@ -126,6 +126,27 @@ typedef struct
 	uint8		tablespace[sizeof(Oid)];
 } WALRecRelation;
 
+/* WAL_REC_RELATION without the fields only logical decoding needs */
+typedef struct
+{
+	uint8		recType;
+	uint8		treeType;
+	uint8		datoid[sizeof(Oid)];
+	uint8		reloid[sizeof(Oid)];
+	uint8		relnode[sizeof(Oid)];
+	uint8		tablespace[sizeof(Oid)];
+} WALRecRelationShort;
+
+/*
+ * WAL_REC_XID without the logical and heap xids, written below
+ * wal_level = logical when the transaction has no heap xid.
+ */
+typedef struct
+{
+	uint8		recType;
+	uint8		oxid[sizeof(OXid)];
+} WALRecXidShort;
+
 typedef struct
 {
 	uint8		recType;
