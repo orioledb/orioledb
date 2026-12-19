@@ -1174,6 +1174,12 @@ lazy_scan_bridge_index(LVRelState *vacrel)
 					firstDead = false;
 				}
 			}
+			else if (tupHdr->deleted != BTreeLeafTupleNonDeleted &&
+					 XACT_INFO_IS_FINISHED(tupHdr->xactInfo))
+			{
+				/* Like HEAPTUPLE_RECENTLY_DEAD: gone, but not yet removable */
+				vacrel->recently_dead_tuples++;
+			}
 			else
 			{
 				vacrel->live_tuples++;
@@ -1193,9 +1199,8 @@ lazy_scan_bridge_index(LVRelState *vacrel)
 	vacrel->new_live_tuples = vacrel->live_tuples;
 
 	/*
-	 * Also compute the total number of surviving heap entries.  This reaches
-	 * the primary index's amvacuumcleanup, which stores it as reltuples of
-	 * the table, so it must be the real live count, not the initial 0.
+	 * Also compute the total number of surviving heap entries, recently dead
+	 * included.  This is what index cleanup gets as num_heap_tuples.
 	 */
 	vacrel->new_live_tuples = vacrel->live_tuples;
 	vacrel->new_rel_tuples =
@@ -1425,7 +1430,7 @@ orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
 		curpages = RelationGetNumberOfBlocks(rel);
 		vac_update_relstats(rel,
 							curpages,
-							vacrel->new_rel_tuples,
+							vacrel->new_live_tuples,
 							curpages,
 #if PG_VERSION_NUM >= 180000
 							0,

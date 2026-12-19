@@ -105,6 +105,54 @@ class VacuumTest(BaseTest):
 		con.close()
 		node.stop()
 
+	def test_vacuum_bridged_recently_dead(self):
+		"""
+		Rows deleted after the oldest snapshot can't be removed yet, but
+		they must not be counted into reltuples.  Any background snapshot,
+		e.g. an autovacuum worker's, holds the horizon like this.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test_gin (
+				id bigint PRIMARY KEY,
+				body text
+			) USING orioledb;
+			INSERT INTO o_test_gin
+				SELECT i, 'hello world number ' || i
+				FROM generate_series(1, 10000) i;
+			CREATE INDEX o_test_gin_body_idx ON o_test_gin
+				USING gin (to_tsvector('english', body));
+		""")
+
+		def reltuples():
+			return con.execute("SELECT reltuples FROM pg_class "
+			                   "WHERE relname = 'o_test_gin';")[0][0]
+
+		con = node.connect(autocommit=True)
+		con.execute("VACUUM o_test_gin;")
+		self.assertEqual(reltuples(), 10000)
+
+		old = node.connect()
+		old.begin("repeatable read")
+		self.assertEqual(
+		    old.execute("SELECT count(*) FROM o_test_gin;")[0][0], 10000)
+		con.execute("DELETE FROM o_test_gin WHERE id > 4000;")
+		con.execute("VACUUM o_test_gin;")
+		self.assertEqual(reltuples(), 4000)
+		self.assertEqual(
+		    old.execute("SELECT count(*) FROM o_test_gin;")[0][0], 10000)
+		old.commit()
+		old.close()
+
+		con.execute("VACUUM o_test_gin;")
+		self.assertEqual(reltuples(), 4000)
+		self.assertEqual(
+		    con.execute("SELECT count(*) FROM o_test_gin;")[0][0], 4000)
+		con.close()
+		node.stop()
+
 	def test_vacuum_disable_page_skipping(self):
 		node = self.node
 		node.start()
