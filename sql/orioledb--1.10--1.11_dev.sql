@@ -7,3 +7,8 @@ CREATE FUNCTION orioledb_test_corrupt_toast(relid oid, mode text)
 RETURNS int4
 AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
+
+CREATE FUNCTION orioledb_test_s3_queue_wraparound()
+RETURNS int4
+AS 'MODULE_PATHNAME'
+VOLATILE LANGUAGE C;
