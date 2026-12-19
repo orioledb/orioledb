@@ -105,24 +105,13 @@ extern bool btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 									   bool fullyInRange);
 
 /*
- * Consume the oldest queued page into dest, waiting for its read.  Returns
- * false if the ring is empty.  On success, *downlink_out, *csn_out and
- * *fullyInRange_out are the values passed to submit, and *result_out tells
- * whether the page read and verified as read_page_from_disk() would report
- * it.  A failed async read raises an error.
- */
-extern bool btree_prefetch_ring_consume(BTreePrefetchRing *ring,
-										BTreeDescr *desc,
-										Pointer dest,
-										uint64 *downlink_out,
-										CommitSeqNo *csn_out,
-										bool *fullyInRange_out,
-										OReadPageResult *result_out);
-
-/*
- * Like btree_prefetch_ring_consume(), but hands out the page where it was
- * read instead of copying it.  *img_out stays valid until the next consume
- * from the ring or its destruction.
+ * Consume the oldest queued page, waiting for its read, and hand it out where
+ * it was read instead of copying it.  *img_out stays valid until the next
+ * consume from the ring or its destruction.  Returns false if the ring is
+ * empty.  On success, *downlink_out, *csn_out and *fullyInRange_out are the
+ * values passed to submit, and *result_out tells whether the page read and
+ * verified as read_page_from_disk() would report it.  A failed async read
+ * raises an error.
  */
 extern bool btree_prefetch_ring_consume_ref(BTreePrefetchRing *ring,
 											BTreeDescr *desc,

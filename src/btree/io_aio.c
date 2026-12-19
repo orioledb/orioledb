@@ -863,29 +863,6 @@ prefetch_ring_take(BTreePrefetchRing *ring, BTreeDescr *desc, Pointer dest,
 }
 
 bool
-btree_prefetch_ring_consume(BTreePrefetchRing *ring,
-							BTreeDescr *desc,
-							Pointer dest,
-							uint64 *downlink_out,
-							CommitSeqNo *csn_out,
-							bool *fullyInRange_out,
-							OReadPageResult *result_out)
-{
-	Pointer		img;
-
-	prefetch_ring_release_held(ring);
-	if (ring->inflight == 0)
-		return false;
-
-	img = prefetch_ring_take(ring, desc, dest, downlink_out, csn_out,
-							 fullyInRange_out, result_out);
-	if (img != dest)
-		memcpy(dest, img, ORIOLEDB_BLCKSZ);
-	prefetch_ring_release_held(ring);
-	return true;
-}
-
-bool
 btree_prefetch_ring_consume_ref(BTreePrefetchRing *ring,
 								BTreeDescr *desc,
 								Pointer *img_out,

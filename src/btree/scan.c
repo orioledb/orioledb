@@ -91,7 +91,9 @@ struct BTreeSeqScan
 {
 	BTreeDescr *desc;
 
-	char		pg_attribute_aligned(sizeof(uint32)) leafImg[ORIOLEDB_BLCKSZ];
+	/* the current leaf: leafImgBuf, or a prefetched page the ring holds */
+	Pointer		leafImg;
+	char		pg_attribute_aligned(sizeof(uint32)) leafImgBuf[ORIOLEDB_BLCKSZ];
 	char		histImg[ORIOLEDB_BLCKSZ];
 
 	/*
@@ -782,6 +784,7 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 	else
 	{
 		Assert(PAGE_GET_LEVEL(page) == 0);
+		scan->leafImg = scan->leafImgBuf;
 		memcpy(scan->leafImg, page, ORIOLEDB_BLCKSZ);
 		/* A whole-page leaf: no partial-read state must leak into it. */
 		scan->leafPartial.isPartial = false;
@@ -1893,6 +1896,7 @@ seq_scan_load_leaf_under_parent(BTreeSeqScan *scan, OBTreeFindPageContext *ctx,
 		break;
 	}
 
+	scan->leafImg = scan->leafImgBuf;
 	if (o_btree_try_read_page(scan->desc, blkno, changeCount, scan->leafImg,
 							  scan->context.imgReadCsn, NULL, BTreeKeyNone,
 							  NULL, true, NULL) != ReadPageResultOK)
@@ -1937,6 +1941,7 @@ seq_scan_load_disk_leaf(BTreeSeqScan *scan, uint64 downlink)
 		else
 			findResult = find_page(ctx, &low, BTreeKeyNonLeafKey, 0);
 		Assert(findResult == OFindPageResultSuccess);
+		scan->leafImg = scan->leafImgBuf;
 		memcpy(scan->leafImg, ctx->img, ORIOLEDB_BLCKSZ);
 		scan->hint.blkno = ctx->items[ctx->index].blkno;
 		scan->hint.pageChangeCount = ctx->items[ctx->index].pageChangeCount;
@@ -2225,6 +2230,7 @@ read_disk_leaf_into_img(BTreeSeqScan *scan, uint64 downlinkLoc, CommitSeqNo csn)
 	FileExtent	extent;
 	OReadPageResult read_result;
 
+	scan->leafImg = scan->leafImgBuf;
 	read_result = read_page_from_disk(scan->desc, scan->leafImg, downlinkLoc,
 									  &extent);
 	finish_disk_leaf_img(scan, downlinkLoc, csn, read_result);
@@ -2715,6 +2721,7 @@ iterate_internal_page(BTreeSeqScan *scan)
 					leafPartial = &scan->leafPartial;
 				}
 
+				scan->leafImg = scan->leafImgBuf;
 				result = o_btree_try_read_page(scan->desc,
 											   DOWNLINK_GET_IN_MEMORY_BLKNO(downlink),
 											   DOWNLINK_GET_IN_MEMORY_CHANGECOUNT(downlink),
@@ -2846,9 +2853,10 @@ claim_next_disk_downlink(BTreeSeqScan *scan, BTreeSeqScanDiskDownlink *out)
 
 #if PG_VERSION_NUM >= 180000
 /*
- * Take the next disk leaf from the prefetch ring into scan->leafImg, first
- * topping the ring up to its depth.  Returns false when there are no more
- * downlinks to process.
+ * Point scan->leafImg at the next disk leaf in the prefetch ring, first
+ * topping the ring up to its depth.  The ring holds the page until the next
+ * one is taken, which saves copying it.  Returns false when there are no
+ * more downlinks to process.
  */
 static bool
 consume_prefetched_disk_leaf(BTreeSeqScan *scan,
@@ -2872,10 +2880,13 @@ consume_prefetched_disk_leaf(BTreeSeqScan *scan,
 		}
 	}
 
-	if (!btree_prefetch_ring_consume(ring, scan->desc, scan->leafImg,
-									 &downlink->downlink, &downlink->csn,
-									 &downlink->fullyInRange, &read_result))
+	if (!btree_prefetch_ring_consume_ref(ring, scan->desc, &scan->leafImg,
+										 &downlink->downlink, &downlink->csn,
+										 &downlink->fullyInRange, &read_result))
+	{
+		scan->leafImg = scan->leafImgBuf;
 		return false;
+	}
 
 	finish_disk_leaf_img(scan, downlink->downlink, downlink->csn, read_result);
 	return true;
@@ -2935,10 +2946,9 @@ load_next_disk_leaf_page(BTreeSeqScan *scan)
 	} while (true);
 
 	/*
-	 * A disk leaf is read whole into the private leafImg, so any partial-read
-	 * state left over from a previous in-memory leaf must not leak into it
-	 * (it would make seq_leaf_partial_ensure() re-read chunks from a stale
-	 * source).
+	 * A disk leaf image is always whole, so any partial-read state left over
+	 * from a previous in-memory leaf must not leak into it (it would make
+	 * seq_leaf_partial_ensure() re-read chunks from a stale source).
 	 */
 	scan->leafPartial.isPartial = false;
 	scan->haveLastLeafKey = false;
@@ -3241,6 +3251,7 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 
 	scan->poscan = poscan;
 	scan->desc = desc;
+	scan->leafImg = scan->leafImgBuf;
 	scan->descrPinned = !IS_SYS_TREE_OIDS(desc->oids);
 	if (scan->descrPinned)
 		((OIndexDescr *) desc->arg)->refcnt++;
