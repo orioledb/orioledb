@@ -401,10 +401,10 @@ btree_open_smgr_file(BTreeDescr *desc, uint32 num, uint32 chkpNum,
  * load.
  */
 File
-btree_smgr_segment_file(BTreeDescr *desc, int segno, uint32 chkpNum)
+btree_smgr_segment_file(BTreeDescr *desc, int segno)
 {
 	Assert(!orioledb_s3_mode);
-	return btree_open_smgr_file(desc, segno, chkpNum, 0);
+	return btree_open_smgr_file(desc, segno, 0, 0);
 }
 
 void

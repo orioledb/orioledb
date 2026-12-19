@@ -1732,8 +1732,7 @@ seq_scan_prefetch_leaves(BTreeSeqScan *scan)
 			int			tail = (scan->leafQueueHead + scan->leafQueueLen) % depth;
 
 			if (!btree_prefetch_ring_submit(ring, scan->desc, hdr->downlink,
-											scan->context.imgReadCsn, false,
-											scan->checkpointNumber))
+											scan->context.imgReadCsn, false))
 				break;
 			scan->leafQueue[tail].intPageGen = scan->intPageGen;
 			scan->leafQueue[tail].offset =
@@ -2869,8 +2868,7 @@ consume_prefetched_disk_leaf(BTreeSeqScan *scan,
 				break;
 			(void) btree_prefetch_ring_submit(ring, scan->desc,
 											  claimed.downlink, claimed.csn,
-											  claimed.fullyInRange,
-											  scan->checkpointNumber);
+											  claimed.fullyInRange);
 		}
 	}
 

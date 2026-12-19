@@ -55,7 +55,6 @@ typedef struct OrioleBtreeAioTargetData
 	Oid			reloid;
 	Oid			relnode;
 	Oid			tablespace;
-	uint32		chkpNum;
 	uint16		segno;			/* segment file index */
 	uint8		index_type;		/* OIndexType */
 	uint8		nblocks;		/* pages the read covers */
@@ -94,18 +93,16 @@ extern bool btree_prefetch_ring_needs_refill(const BTreePrefetchRing *ring);
 
 /*
  * Queue a read of the page referenced by `downlink` (raw form from
- * BTreeSeqScanDiskDownlink) belonging to checkpoint `chkpNum`.  Pages queued
- * one after another and adjacent on disk are read together by one async
- * read, submitted when the group ends or a page is consumed; when no async
- * read is possible, the page is read synchronously when consumed.  Returns
- * false only when the ring is full.
+ * BTreeSeqScanDiskDownlink).  Pages queued one after another and adjacent
+ * on disk are read together by one async read, submitted when the group ends
+ * or a page is consumed; when no async read is possible, the page is read
+ * synchronously when consumed.  Returns false only when the ring is full.
  */
 extern bool btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 									   BTreeDescr *desc,
 									   uint64 downlink,
 									   CommitSeqNo csn,
-									   bool fullyInRange,
-									   uint32 chkpNum);
+									   bool fullyInRange);
 
 /*
  * Consume the oldest queued page into dest, waiting for its read.  Returns

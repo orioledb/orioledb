@@ -94,7 +94,7 @@ btree_aio_segment_path(const OrioleBtreeAioTargetData *otd)
 	key.oids.relnode = otd->relnode;
 	key.oids.spcoid = otd->tablespace;
 
-	return btree_filename(key, otd->segno, otd->chkpNum);
+	return btree_filename(key, otd->segno, 0);
 }
 
 /*
@@ -135,9 +135,9 @@ btree_aio_describe_identity(const PgAioTargetData *td)
 	const OrioleBtreeAioTargetData *otd =
 		(const OrioleBtreeAioTargetData *) td->extension_bytes;
 
-	return psprintf(_("orioledb segment db=%u rel=%u relnode=%u seg=%u chkp=%u blocks=%u"),
+	return psprintf(_("orioledb segment db=%u rel=%u relnode=%u seg=%u blocks=%u"),
 					otd->datoid, otd->reloid, otd->relnode,
-					(uint32) otd->segno, otd->chkpNum, (uint32) otd->nblocks);
+					(uint32) otd->segno, (uint32) otd->nblocks);
 }
 
 /*
@@ -242,7 +242,6 @@ btree_aio_possible(BTreeDescr *desc)
  */
 static bool
 orioledb_aio_submit_btree_read(BTreeDescr *desc,
-							   uint32 chkpNum,
 							   off_t byteOffset,
 							   char **dests,
 							   int nblocks,
@@ -272,7 +271,7 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 	 * would first wait for the read.  fd.c waits likewise if it closes the
 	 * file to stay under its open-file limit.
 	 */
-	file = btree_smgr_segment_file(desc, segno, chkpNum);
+	file = btree_smgr_segment_file(desc, segno);
 
 	/*
 	 * No resource owner: the ring that owns *ret waits for every read it
@@ -304,7 +303,6 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 	otd->reloid = desc->oids.reloid;
 	otd->relnode = desc->oids.relnode;
 	otd->tablespace = desc->oids.spcoid;
-	otd->chkpNum = chkpNum;
 	otd->segno = (uint16) segno;
 	otd->index_type = (uint8) desc->type;
 	otd->nblocks = (uint8) nblocks;
@@ -505,7 +503,6 @@ typedef struct PrefetchSlot
 	uint64		downlink;
 	CommitSeqNo csn;
 	bool		fullyInRange;
-	uint32		chkpNum;
 	PrefetchSlotState state;
 	int			poolBuffer;		/* pool buffer read into, or -1 */
 	bool		verified;		/* checksum verified at the read's completion */
@@ -652,7 +649,6 @@ prefetch_ring_flush(BTreePrefetchRing *ring)
 		dests[n] = prefetch_slot_buffer(ring, i);
 
 	submitted = orioledb_aio_submit_btree_read(ring->pendingDesc,
-											   first->chkpNum,
 											   (off_t) DOWNLINK_GET_DISK_OFF(first->downlink) * ORIOLEDB_BLCKSZ,
 											   dests, n, !ring->usePool,
 											   &first->wref, &first->ret);
@@ -734,8 +730,7 @@ btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 						   BTreeDescr *desc,
 						   uint64 downlink,
 						   CommitSeqNo csn,
-						   bool fullyInRange,
-						   uint32 chkpNum)
+						   bool fullyInRange)
 {
 	PrefetchSlot *slot;
 	uint64		block = DOWNLINK_GET_DISK_OFF(downlink);
@@ -752,7 +747,6 @@ btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 	slot->downlink = downlink;
 	slot->csn = csn;
 	slot->fullyInRange = fullyInRange;
-	slot->chkpNum = chkpNum;
 	slot->groupSize = 0;
 	pgaio_wref_clear(&slot->wref);
 	ring->head = RING_NEXT(ring, idx);
@@ -780,7 +774,6 @@ btree_prefetch_ring_submit(BTreePrefetchRing *ring,
 	if (ring->pendingCount > 0 &&
 		(block != ring->pendingNextBlock ||
 		 ring->pendingCount >= ring->combineLimit ||
-		 ring->slots[ring->pendingFirst].chkpNum != chkpNum ||
 		 (block * ORIOLEDB_BLCKSZ) / ORIOLEDB_SEGMENT_SIZE !=
 		 (DOWNLINK_GET_DISK_OFF(ring->slots[ring->pendingFirst].downlink) *
 		  ORIOLEDB_BLCKSZ) / ORIOLEDB_SEGMENT_SIZE))
