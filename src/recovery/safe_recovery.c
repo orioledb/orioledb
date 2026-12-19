@@ -65,6 +65,8 @@
 #include "utils/hsearch.h"
 #include "utils/memutils.h"
 
+#include <unistd.h>
+
 #define SAFE_RECOVERY_DIR	ORIOLEDB_DATA_DIR "/safe_recovery"
 #define SAFE_RECOVERY_FILE_FMT	SAFE_RECOVERY_DIR "/oxid_" UINT64_FORMAT ".buf"
 
