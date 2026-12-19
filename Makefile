@@ -20,6 +20,7 @@ EXTRA_CLEAN = include/utils/stopevents_defs.h \
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
+	   src/btree/checksum.o \
 	   src/btree/fastpath.o \
 	   src/btree/find.o \
 	   src/btree/insert.o \
@@ -481,6 +482,9 @@ ifeq ($(strip $(COMMIT_HASH)),)
 	COMMIT_HASH := 0000000000000000000000000000000000000000
 endif
 override CFLAGS_SL += -DCOMMIT_HASH=$(COMMIT_HASH)
+
+# The flags PostgreSQL builds its checksum.c with, see src/btree/checksum.c
+src/btree/checksum.o: CFLAGS += $(CFLAGS_UNROLL_LOOPS) $(CFLAGS_VECTORIZE)
 
 ifdef VALGRIND
 # Only the server runs under Valgrind (see scripts/dev/valgrind_bin.sh):
