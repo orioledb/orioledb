@@ -1866,7 +1866,8 @@ seq_scan_load_leaf_under_parent(BTreeSeqScan *scan, OBTreeFindPageContext *ctx,
 		{
 			/* Leaves the parent locked again, at the loaded downlink */
 			if (readImg)
-				load_page_from_image(ctx, readImg, downlink);
+				load_page_from_image(ctx, readImg, downlink,
+									 scan->checkpointNumber);
 			else
 				load_page(ctx);
 			item = &ctx->items[ctx->index];
