@@ -26,6 +26,7 @@ typedef enum OWalkPageResult
 	OWalkPageMerged,
 } OWalkPageResult;
 
+extern uint32 oriole_checksum_block(const void *page, uint32 size);
 extern Size btree_io_shmem_needs(void);
 extern void btree_io_shmem_init(Pointer buf, bool found);
 extern void btree_io_error_cleanup(void);
