@@ -214,8 +214,10 @@ jobs:
       fail-fast: false
       matrix: ${{ fromJson(needs.matrix.outputs.matrix) }}
 
-    # Select runner based on CPU architecture
-    runs-on: ${{ matrix.cpu == 'arm64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'blacksmith-8vcpu-ubuntu-2404' }}
+    # Select runner based on CPU architecture.  The arm64 valgrind jobs are
+    # CPU-bound for most of their run and take about twice as long as on
+    # amd64, so they get twice the cores; check.sh runs make -j$(nproc).
+    runs-on: ${{ matrix.cpu == 'arm64' && (startsWith(matrix.check_type, 'valgrind_') && 'blacksmith-16vcpu-ubuntu-2404-arm' || 'blacksmith-8vcpu-ubuntu-2404-arm') || 'blacksmith-8vcpu-ubuntu-2404' }}
     env:
       LLVM_VER: 18
       CPU: ${{ matrix.cpu }}
