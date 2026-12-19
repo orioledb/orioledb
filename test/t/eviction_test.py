@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import os
 import re
 import time
 import unittest
@@ -14,6 +15,10 @@ from .base_test import wait_checkpointer_stopevent
 from .base_test import wait_bgwriter_stopevent
 
 INDEX_NOT_LOADED_TMPLT = "Index {relname}_pkey: not loaded"
+
+# Under Valgrind, tests that fill main_buffers to evict a table use smaller
+# buffers and proportionally less data.
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
 
 # 400-byte keys fit ~19 entries to a page, so the index below reaches three
 # levels (leaves, one internal level, root) while the data stays small.  The
@@ -627,11 +632,17 @@ class EvictionTest(BaseTest):
 		node.stop()
 
 	def test_eviction_tree(self):
+		if VALGRIND:
+			n = 31250
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 1MB\n")
+		else:
+			n = 250000
+			buffers = "orioledb.main_buffers = 8MB\n"
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
-		    "orioledb.main_buffers = 8MB\n"
-		    "checkpoint_timeout = 86400\n"
+		    'postgresql.conf', "shared_preload_libraries = orioledb\n" +
+		    buffers + "checkpoint_timeout = 86400\n"
 		    "max_wal_size = 1GB\n"
 		    "orioledb.debug_disable_bgwriter = true\n")
 		node.start()
@@ -659,7 +670,6 @@ class EvictionTest(BaseTest):
 		self.assertEqual(
 		    con1.execute("SELECT count(*) FROM o_evicted;")[0][0], 500)
 
-		n = 250000
 		step = 1000
 		for i in range(1, n, step):
 			con1.execute(
@@ -1006,11 +1016,18 @@ class EvictionTest(BaseTest):
 		self.eviction_concurrent_checkpoint_base(True)
 
 	def test_eviction_concurrent_drop(self):
+		# Loading o_test evicts about half of o_evicted before the drop.
+		if VALGRIND:
+			n = 37500
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 2MB\n")
+		else:
+			n = 150000
+			buffers = "orioledb.main_buffers = 8MB\n"
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
-		    "orioledb.main_buffers = 8MB\n"
-		    "bgwriter_delay = 200\n"
+		    'postgresql.conf', "shared_preload_libraries = orioledb\n" +
+		    buffers + "bgwriter_delay = 200\n"
 		    "orioledb.enable_stopevents = true\n"
 		    "checkpoint_timeout = 86400\n"
 		    "max_wal_size = 1GB\n")
@@ -1035,7 +1052,6 @@ class EvictionTest(BaseTest):
 		    "SELECT pg_stopevent_set('after_write_page', '$backendType == \"orioledb background writer\"');"
 		)
 
-		n = 150000
 		con1.execute(
 		    "INSERT INTO o_evicted (id, val)\n"
 		    "  (SELECT id, id + 1 FROM generate_series(%s, %s, 1) id);\n" %
@@ -1043,7 +1059,6 @@ class EvictionTest(BaseTest):
 		con1.commit()
 		wait_bgwriter_stopevent(node)
 
-		n = 150000
 		con1.execute(
 		    "INSERT INTO o_test (id, val)\n"
 		    "  (SELECT id, id + 1 FROM generate_series(%s, %s, 1) id);\n" %

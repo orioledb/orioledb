@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import os
 import random
 
 from .base_test import BaseTest
 from .base_test import ThreadQueryExecutor
 from .base_test import wait_checkpointer_stopevent
+
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
 
 
 class CheckpointUpdateBaseTest(BaseTest):
@@ -16,10 +19,20 @@ class CheckpointUpdateBaseTest(BaseTest):
 	                                    is_chkp_after_insert,
 	                                    loops_count,
 	                                    is_loop_update=True):
+		# o_test fills main_buffers while the checkpoint is stopped.  Under
+		# Valgrind a quarter of the rows into a quarter of the buffers does the
+		# same in a fraction of the time, still without evicting o_evicted.
+		if VALGRIND:
+			n = 50000
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 2MB\n")
+		else:
+			n = 200000
+			buffers = "orioledb.main_buffers = 8MB\n"
+
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
-		    "checkpoint_timeout = 1900\n"
+		    'postgresql.conf', buffers + "checkpoint_timeout = 1900\n"
 		    "max_wal_size = 1GB\n"
 		    "orioledb.debug_disable_bgwriter = true\n"
 		    "orioledb.enable_stopevents = true\n"
@@ -71,7 +84,6 @@ class CheckpointUpdateBaseTest(BaseTest):
 		    'postgres',
 		    "UPDATE o_evicted SET val = val + 1 WHERE id % 10 = 0;")
 
-		n = 200000
 		con2.execute("INSERT INTO o_test (val)\n"
 		             "	(SELECT val FROM generate_series(%s, %s, 1) val);\n" %
 		             (str(1), str(n)))

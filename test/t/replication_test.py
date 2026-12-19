@@ -11,6 +11,10 @@ from testgres import NodeStatus
 
 from .base_test import BaseTest, ThreadQueryExecutor, wait_checkpointer_stopevent, wait_stopevent
 
+# Under Valgrind, the eviction tests below use smaller buffers and
+# proportionally less data.
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
+
 CHECKPOINT_REPLICA_ROW_COUNT = 2000
 CHECKPOINT_REPLICA_VALUE_LENGTH = 200
 
@@ -610,9 +614,18 @@ class ReplicationTest(BaseTest):
 						                 "Empty on replica:" + test[1])
 
 	def test_replication_non_root_eviction(self):
+		# The data is eight times the default 64MB of main_buffers.  Under
+		# Valgrind it is eight times 8MB: less leaves too few pages for the 50
+		# recovery workers, and they fail on an exhausted pool.
+		if VALGRIND:
+			n = 62500
+			buffers = "orioledb.main_buffers = 8MB\n"
+		else:
+			n = 500000
+			buffers = ""
 		with self.node as master:
 			self.node.append_conf(
-			    'postgresql.conf', "log_min_messages = notice\n"
+			    'postgresql.conf', buffers + "log_min_messages = notice\n"
 			    "max_worker_processes = 64\n"
 			    "orioledb.undo_buffers = 256MB\n"
 			    "orioledb.recovery_pool_size = 50\n")
@@ -629,7 +642,6 @@ class ReplicationTest(BaseTest):
 				    "	PRIMARY KEY (key)\n"
 				    ") USING orioledb;\n")
 
-				n = 500000
 				con = master.connect()
 				con.begin()
 				con.execute(
@@ -644,17 +656,23 @@ class ReplicationTest(BaseTest):
 				replica.poll_query_until(
 				    "SELECT orioledb_has_retained_undo();", expected=False)
 				self.assertEqual(
-				    500000,
+				    n,
 				    replica.execute(
 				        "SELECT count(*) FROM (SELECT * FROM o_test ORDER BY key) x;"
 				    )[0][0])
 
 	def test_replication_root_eviction(self):
 		INDEX_NOT_LOADED = "Index o_evicted_pkey: not loaded"
+		if VALGRIND:
+			n = 50000
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 1MB\n")
+		else:
+			n = 400000
+			buffers = "orioledb.main_buffers = 8MB\n"
 		with self.node as master:
 			master.append_conf(
-			    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
-			    "checkpoint_timeout = 86400\n"
+			    'postgresql.conf', buffers + "checkpoint_timeout = 86400\n"
 			    "max_wal_size = 1GB\n"
 			    "enable_seqscan = off\n"
 			    "max_parallel_workers_per_gather = 0\n"
@@ -686,7 +704,6 @@ class ReplicationTest(BaseTest):
 				    500,
 				    master.execute("SELECT count(*) FROM o_evicted;")[0][0])
 
-				n = 400000
 				step = 1000
 
 				self.assertNotEqual(
