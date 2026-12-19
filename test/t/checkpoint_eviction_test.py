@@ -10,6 +10,8 @@ from .base_test import wait_checkpointer_stopevent
 import time
 import os
 
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
+
 
 class CheckpointEvictionTest(BaseTest):
 
@@ -66,10 +68,21 @@ class CheckpointEvictionTest(BaseTest):
 			node.safe_psql("CHECKPOINT;")
 
 	def concurrent_eviction_base(self, compressed, bp_value):
+		# o_test is loaded to push o_evicted out of main_buffers while the
+		# checkpoint is stopped.  Under Valgrind a quarter of the rows into a
+		# quarter of the buffers does the same in a fraction of the time: most
+		# of o_evicted is evicted and some of its leaves stay in memory.
+		if VALGRIND:
+			n = 25000
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 2MB\n")
+		else:
+			n = 100000
+			buffers = "orioledb.main_buffers = 8MB\n"
+
 		node = self.node
-		node.append_conf(
-		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
-		    "orioledb.enable_stopevents = true\n")
+		node.append_conf('postgresql.conf',
+		                 buffers + "orioledb.enable_stopevents = true\n")
 		node.start()  # start PostgreSQL
 		node.safe_psql(
 		    'postgres', """
@@ -109,7 +122,6 @@ class CheckpointEvictionTest(BaseTest):
 		)
 		con2.commit()
 
-		n = 100000
 		con2.execute("INSERT INTO o_test (val)\n"
 		             "	(SELECT val FROM generate_series(%s, %s, 1) val);\n" %
 		             (str(1), str(n)))

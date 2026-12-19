@@ -2,7 +2,7 @@
 # coding: utf-8
 
 from .base_test import BaseTest
-from .eviction_test import INDEX_NOT_LOADED_TMPLT, wait_eviction
+from .eviction_test import INDEX_NOT_LOADED_TMPLT, VALGRIND, wait_eviction
 
 
 # Split from eviction_test.py: under Valgrind these two tests take about 20
@@ -91,8 +91,7 @@ class EvictionTempUnloggedTest(BaseTest):
 			    (i * step + 1, (i + 1) * step))
 			con1.commit()
 			i += 1
-			# Check every 100 iterations to avoid overhead
-			if i % 100 == 0:
+			if i % 10 == 0:
 				evicted = is_evicted('o_evicted') and is_evicted(
 				    'o_evicted_empty')
 
@@ -131,7 +130,7 @@ class EvictionTempUnloggedTest(BaseTest):
 				    (i * step + 1, (i + 1) * step))
 				con1.commit()
 				i += 1
-				if i % 100 == 0:
+				if i % 10 == 0:
 					evicted = is_evicted('o_evicted') and is_evicted(
 					    'o_evicted_empty')
 
@@ -142,11 +141,17 @@ class EvictionTempUnloggedTest(BaseTest):
 			con1.close()
 
 	def test_evict_unlogged_table(self):
+		if VALGRIND:
+			n = 31250
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 1MB\n")
+		else:
+			n = 250000
+			buffers = "orioledb.main_buffers = 8MB\n"
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
-		    "orioledb.main_buffers = 8MB\n"
-		    "checkpoint_timeout = 86400\n"
+		    'postgresql.conf', "shared_preload_libraries = orioledb\n" +
+		    buffers + "checkpoint_timeout = 86400\n"
 		    "max_wal_size = 1GB\n"
 		    "orioledb.debug_disable_bgwriter = true\n")
 		node.start()
@@ -188,7 +193,6 @@ class EvictionTempUnloggedTest(BaseTest):
 		self.assertEqual(
 		    con1.execute("SELECT count(*) FROM o_evicted_empty;")[0][0], 0)
 
-		n = 250000
 		step = 1000
 		for i in range(1, n, step):
 			con1.execute(

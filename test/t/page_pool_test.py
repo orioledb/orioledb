@@ -1,8 +1,20 @@
 #!/usr/bin/env python3
 
+import os
 import unittest
 
 from .base_test import BaseTest, ThreadQueryExecutor
+
+# A table takes about 7.5 pages of the pool, so 1500 tables exhaust the default
+# 64MB, while 750 fit.  Under Valgrind the same proportions to 2MB take a
+# fraction of the time.
+if os.environ.get('USE_VALGRIND', '') == '1':
+	POOL_CONF = ("orioledb.debug_disable_pools_limit = true\n"
+	             "orioledb.main_buffers = 2MB\n")
+	NTABLES = 48
+else:
+	POOL_CONF = ""
+	NTABLES = 1500
 
 
 class PagePoolTest(BaseTest):
@@ -19,16 +31,17 @@ class PagePoolTest(BaseTest):
         algorithm must detect the situation and error out.
         """
 		node = self.node
+		node.append_conf(POOL_CONF)
 		node.start()
 
 		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
 
-		# Create 1500 tables — this alone should succeed.
-		node.safe_psql("""
+		# Create the tables — this alone should succeed.
+		node.safe_psql(f"""
 			DO $$
 			DECLARE i int;
 			BEGIN
-				FOR i IN 1..1500 LOOP
+				FOR i IN 1..{NTABLES} LOOP
 					EXECUTE format(
 						'CREATE TABLE t%s (id int PRIMARY KEY, payload text) USING orioledb', i);
 				END LOOP;
@@ -39,11 +52,11 @@ class PagePoolTest(BaseTest):
 		# This should either succeed (if pool is large enough) or raise
 		# a clean error — but must NOT hang.
 		try:
-			node.safe_psql("""
+			node.safe_psql(f"""
 				DO $$
 				DECLARE i int;
 				BEGIN
-					FOR i IN 1..1500 LOOP
+					FOR i IN 1..{NTABLES} LOOP
 						EXECUTE format('INSERT INTO t%s(id) VALUES(0)', i);
 					END LOOP;
 				END $$;
@@ -62,11 +75,11 @@ class PagePoolTest(BaseTest):
 		self.assertEqual(result, [(1, )])
 
 		# Clean up tables so the node shuts down cleanly.
-		node.safe_psql("""
+		node.safe_psql(f"""
 			DO $$
 			DECLARE i int;
 			BEGIN
-				FOR i IN 1..1500 LOOP
+				FOR i IN 1..{NTABLES} LOOP
 					EXECUTE format('DROP TABLE IF EXISTS t%s', i);
 				END LOOP;
 			END $$;
@@ -89,11 +102,12 @@ class PagePoolTest(BaseTest):
         Neither must hang.
         """
 		node = self.node
+		node.append_conf(POOL_CONF)
 		node.start()
 
 		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
 
-		n = 750
+		n = NTABLES // 2
 
 		# Pre-create tables outside transactions so both can see them.
 		for prefix in ("a", "b"):

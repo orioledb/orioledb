@@ -10,6 +10,8 @@ import unittest
 
 from .base_test import BaseTest
 
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
+
 
 class EvictionBGWriterTest(BaseTest):
 
@@ -83,13 +85,20 @@ class EvictionBGWriterTest(BaseTest):
 		     'CREATE TYPE bgw_ctype AS (a int, b text);'),
 		]
 		# Enough rows that the index spills past main_buffers and the bgwriter
-		# has to walk the tree, comparing keys of the type under test.
-		n = 600000
+		# has to walk the tree, comparing keys of the type under test.  Loading
+		# 600000 rows five times takes most of an hour under Valgrind, so there
+		# shrink the buffers and the rows alike.
+		if VALGRIND:
+			n = 75000
+			buffers = ("orioledb.debug_disable_pools_limit = true\n"
+			           "orioledb.main_buffers = 1MB\n")
+		else:
+			n = 600000
+			buffers = "orioledb.main_buffers = 8MB\n"
 
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
-		    "orioledb.bgwriter_num_workers = 1\n"
+		    'postgresql.conf', buffers + "orioledb.bgwriter_num_workers = 1\n"
 		    "autovacuum = off\n")
 		node.start()
 		node.safe_psql('postgres',
