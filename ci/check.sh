@@ -31,8 +31,9 @@ if [ $CHECK_TYPE = "valgrind_1" ] || [ $CHECK_TYPE = "valgrind_2" ]; then
 	# would run on alone long after the rest have finished.
 	if [ $CHECK_TYPE = "valgrind_1" ]; then
 		targets="regresscheck_part_2 regresscheck_part_1 isolationcheck
-			test/t/eviction_test.py test/t/recovery_test.py
-			test/t/replication_test.py test/t/replication_hot_read_test.py
+			test/t/replication_hot_read_test.py test/t/recovery_test.py
+			test/t/replication_test.py test/t/replication_2_test.py
+			test/t/eviction_test.py test/t/recovery_2_test.py
 			test/t/eviction_2_test.py
 			test/t/rewind_xid_evict_large_test.py test/t/index_bridging_test.py
 			test/t/files_test.py test/t/eviction_bgwriter_test.py
@@ -294,7 +295,7 @@ elif [ $CHECK_TYPE = "dm_log_writes" ]; then
 	# block device before the mark survive, discarding OS-buffered data.
 	for pass in $(seq 1 "$REPEATS"); do
 		pass_banner dm_log_writes "$pass"
-	make USE_PGXS=1 IS_DEV=1 USE_DM_LOG_WRITES=1 test/t/recovery_test.py || status=$?
+	make USE_PGXS=1 IS_DEV=1 USE_DM_LOG_WRITES=1 test/t/recovery_test.py test/t/recovery_2_test.py || status=$?
 	done
 else
 	for pass in $(seq 1 "$REPEATS"); do

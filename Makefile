@@ -238,6 +238,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/o_tables_test.py \
 						test/t/o_tables_2_test.py \
 						test/t/recovery_test.py \
+						test/t/recovery_2_test.py \
 						test/t/recovery_collation_test.py \
 						test/t/recovery_opclass_test.py \
 						test/t/recovery_stop_midrecord_test.py \
@@ -248,6 +249,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/concurrent_index_stopevents_test.py \
 						test/t/safe_recovery_test.py \
 						test/t/replication_test.py \
+						test/t/replication_2_test.py \
 						test/t/replication_hot_read_test.py \
 						test/t/replident_full_physical_test.py \
 						test/t/fuzzy_checkpoint_test.py \

@@ -1,15 +1,28 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import os
+
 from .base_test import BaseTest, ThreadQueryExecutor
 
+# The replica replays the insert while it reads, with three times more data
+# than fits in main_buffers.  Under Valgrind an eighth of the rows into an
+# eighth of the buffers keeps that.
+if os.environ.get('USE_VALGRIND', '') == '1':
+	BUFFERS = "orioledb.main_buffers = 8MB\n"
+	NROWS = 625000
+else:
+	BUFFERS = ""
+	NROWS = 5000000
 
-# Kept apart from replication_test.py: under Valgrind this test alone takes
-# about half an hour, and in its own file it runs in parallel with the rest.
+
+# Kept apart from replication_test.py: under Valgrind this test is one of the
+# longest, and in its own file it runs in parallel with the rest.
 class ReplicationHotReadTest(BaseTest):
 
 	def test_replication_hot_read(self):
 		with self.node as master:
+			master.append_conf(BUFFERS)
 			master.start()
 
 			# create a backup
@@ -42,7 +55,7 @@ class ReplicationHotReadTest(BaseTest):
 
 				t_master = ThreadQueryExecutor(
 				    con_master,
-				    "INSERT INTO o_test SELECT x from generate_series(2, 5000000) x;",
+				    f"INSERT INTO o_test SELECT x from generate_series(2, {NROWS}) x;",
 				)
 				t_repl = ThreadQueryExecutor(con_repl, "SELECT test_repl();")
 
@@ -61,8 +74,8 @@ class ReplicationHotReadTest(BaseTest):
 
 				self.assertEqual(
 				    master.execute("SELECT COUNT(*) FROM o_test;")[0][0],
-				    5000000, "master check")
+				    NROWS, "master check")
 
 				self.assertEqual(
 				    replica.execute("SELECT COUNT(*) FROM o_test;")[0][0],
-				    5000000, "replica check")
+				    NROWS, "replica check")
