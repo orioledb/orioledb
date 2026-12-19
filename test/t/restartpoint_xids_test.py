@@ -338,8 +338,10 @@ class RestartpointXidsTest(BaseTest):
 
 				if crash_restart:
 					since = os.path.getsize(replica.pg_log_file)
-					pid = replica.execute("SELECT pg_backend_pid();")[0][0]
-					os.kill(pid, signal.SIGKILL)
+					# Kill a backend whose connection is still open: one that
+					# has already exited on disconnect is not a crash.
+					with replica.connect() as victim:
+						os.kill(victim.pid, signal.SIGKILL)
 					# Poll the log, not SELECT 1: a connection can succeed
 					# before the postmaster has reaped the dead child (see
 					# recovery_collation_test._crash_a_backend).
