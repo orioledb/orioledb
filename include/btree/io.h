@@ -42,6 +42,8 @@ extern int	OFileRead(File file, char *buffer, int amount, off_t offset,
 extern int	OFileWrite(File file, char *buffer, int amount, off_t offset,
 					   uint32 wait_event_info);
 extern void btree_init_smgr(BTreeDescr *descr);
+extern File btree_smgr_segment_file(BTreeDescr *desc, int segno,
+									uint32 chkpNum);
 extern void btree_open_smgr(BTreeDescr *descr);
 extern void btree_close_smgr(BTreeDescr *descr);
 extern char *btree_filename(OIndexKey key, int segno, uint32 chkpNum);

@@ -395,6 +395,18 @@ btree_open_smgr_file(BTreeDescr *desc, uint32 num, uint32 chkpNum,
 	}
 }
 
+/*
+ * The segment file a tree's page reads go to, kept open by the tree like the
+ * one btree_smgr_read() uses.  Not for S3 mode, where files depend on the
+ * load.
+ */
+File
+btree_smgr_segment_file(BTreeDescr *desc, int segno, uint32 chkpNum)
+{
+	Assert(!orioledb_s3_mode);
+	return btree_open_smgr_file(desc, segno, chkpNum, 0);
+}
+
 void
 btree_init_smgr(BTreeDescr *descr)
 {

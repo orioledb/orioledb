@@ -41,6 +41,7 @@
 #include "storage/procnumber.h"
 #include "utils/memutils.h"
 #include "utils/resowner.h"
+#include "utils/wait_event.h"
 
 #include <fcntl.h>
 #include <unistd.h>
@@ -141,8 +142,8 @@ btree_aio_describe_identity(const PgAioTargetData *td)
 
 /*
  * Completion in the executing process.  Close the file descriptor we opened
- * in btree_aio_reopen(), if any; the submitter's transient fd (used for the
- * synchronous fallback path) is closed by the submitter, not here.
+ * in btree_aio_reopen(), if any; the submitter's belongs to the tree's open
+ * segment file.
  */
 static PgAioResult
 btree_aio_readv_complete_shared(PgAioHandle *ioh,
@@ -255,8 +256,7 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 	struct iovec *iov;
 	off_t		segOffset;
 	int			segno;
-	int			fd;
-	char	   *path;
+	File		file;
 
 	pgaio_wref_clear(wref_out);
 
@@ -267,15 +267,12 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 	segOffset = byteOffset % ORIOLEDB_SEGMENT_SIZE;
 	Assert(segOffset + (off_t) nblocks * ORIOLEDB_BLCKSZ <= ORIOLEDB_SEGMENT_SIZE);
 
-	{
-		OIndexKey	key = {.oids = desc->oids};
-
-		path = btree_filename(key, segno, chkpNum);
-	}
-	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
-	pfree(path);
-	if (fd < 0)
-		return false;
+	/*
+	 * The file stays open until the read is done: with io_uring, closing it
+	 * would first wait for the read.  fd.c waits likewise if it closes the
+	 * file to stay under its open-file limit.
+	 */
+	file = btree_smgr_segment_file(desc, segno, chkpNum);
 
 	/*
 	 * No resource owner: the ring that owns *ret waits for every read it
@@ -332,17 +329,17 @@ orioledb_aio_submit_btree_read(BTreeDescr *desc,
 		pgaio_io_set_handle_data_64(ioh, bufs, (uint8) nblocks);
 	}
 
-	pgaio_io_start_readv(ioh, fd, nblocks, segOffset);
+	if (FileStartReadV(ioh, file, nblocks, segOffset,
+					   WAIT_EVENT_DATA_FILE_READ) != 0)
+	{
+		/* the file could not be reopened: read synchronously instead */
+		pgaio_io_release(ioh);
+		pgaio_wref_clear(wref_out);
+		RESUME_INTERRUPTS();
+		return false;
+	}
 
 	RESUME_INTERRUPTS();
-
-	/*
-	 * The submitter-side transient fd is no longer needed once the IO has
-	 * been started: an io worker, if used, reopens the file in its own
-	 * process, and CloseTransientFile() submits a read still staged on this
-	 * fd before closing it.
-	 */
-	CloseTransientFile(fd);
 
 	return true;
 }
