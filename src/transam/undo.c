@@ -1277,6 +1277,52 @@ clear_my_snapshot_retain_location(UndoLogType undoType)
 						InvalidUndoLocation);
 }
 
+/*
+ * The location from which our snapshot retain location keeps undo now.  The
+ * location itself may lag behind minProcRetainLocation: a retry in
+ * set_my_snapshot_retain_location() doesn't raise it, and the minimum never
+ * goes backwards.  But the minimum stays put while the location is set.
+ */
+UndoLocation
+get_my_snapshot_retain_location(UndoLogType undoType)
+{
+	ODBProcData *curProcData = GET_CUR_PROCDATA();
+	UndoMeta   *meta = get_undo_meta_by_type(undoType);
+	UndoLocation location;
+
+	location = pg_atomic_read_u64(&curProcData->undoRetainLocations[undoType].snapshotRetainUndoLocation);
+	Assert(UndoLocationIsValid(location));
+
+	return Max(location, pg_atomic_read_u64(&meta->minProcRetainLocation));
+}
+
+/*
+ * Retain undo from a location another process retains now, so we keep it
+ * after that process lets go.  Returns false if undo cleanup has already
+ * passed the location.
+ */
+bool
+adopt_snapshot_retain_location(UndoLogType undoType, UndoLocation location)
+{
+	ODBProcData *curProcData = GET_CUR_PROCDATA();
+	UndoMeta   *meta = get_undo_meta_by_type(undoType);
+
+	Assert(UndoLocationIsValid(location));
+	pg_atomic_write_u64(&curProcData->undoRetainLocations[undoType].snapshotRetainUndoLocation,
+						location);
+
+	pg_memory_barrier();
+
+	wait_for_even_min_undo_locations_changecount(meta);
+
+	if (pg_atomic_read_u64(&meta->minProcRetainLocation) > location)
+	{
+		clear_my_snapshot_retain_location(undoType);
+		return false;
+	}
+	return true;
+}
+
 static void
 wait_for_reserved_location(UndoLogType undoType,
 						   UndoLocation undoLocationToWait)

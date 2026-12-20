@@ -565,6 +565,13 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 						{
 							ErrorData  *edata;
 
+							/*
+							 * The build may raise while sleeping on a
+							 * condition variable in its DSM segment, which
+							 * the release of try_owner below unmaps.
+							 */
+							ConditionVariableCancelSleep();
+
 							MemoryContextSwitchTo(saved_mctx);
 							edata = CopyErrorData();
 							FlushErrorState();
@@ -725,6 +732,9 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 					 * where the leader has already given up.
 					 */
 					o_index_parallel_report_participant_failure(toc);
+
+					for (int i = 0; i < (int) UndoLogsCount; i++)
+						clear_my_snapshot_retain_location((UndoLogType) i);
 
 					ereport(LOG,
 							(errmsg("orioledb recovery worker %d: parallel index "
