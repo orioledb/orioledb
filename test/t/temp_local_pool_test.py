@@ -320,6 +320,54 @@ class TempLocalPoolTest(BaseTest):
 		con.close()
 		node.stop()
 
+	def test_checkpoint_frees_extents_under_seq_scan(self):
+		"""
+		After a checkpoint, writing a page of a temporary tree moves it and
+		frees its old extent.  A seq scan that has found that extent in a
+		parent page and reads it later must not get another page written
+		there in between.
+		"""
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
+		    "orioledb.temp_buffers = 8MB\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION orioledb;")
+		rows = 200000
+		con = node.connect()
+		con.execute(f"""
+			CREATE TEMP TABLE o_temp (id int PRIMARY KEY, v text NOT NULL)
+				USING orioledb;
+			INSERT INTO o_temp SELECT i, repeat(md5(i::text), 4)
+				FROM generate_series(1, {rows}) i;
+		""")
+		con.commit()
+
+		con.execute("DECLARE c CURSOR FOR SELECT id FROM o_temp;")
+		# past the leaves in memory: the scan reads the rest from disk later
+		got = con.execute("FETCH 100000 FROM c;")
+		# pages merged after the rollbacks leave extents to reuse
+		for _ in range(2):
+			con.execute("SAVEPOINT s;")
+			con.execute(f"""
+				INSERT INTO o_temp SELECT i, repeat('z', 200)
+					FROM generate_series({rows * 5}, {rows * 5 + 150000}) i;
+			""")
+			con.execute("ROLLBACK TO SAVEPOINT s;")
+		node.safe_psql("CHECKPOINT;")
+		con.execute("UPDATE o_temp SET v = v WHERE id %% 3 = 0;")
+		con.execute(f"""
+			INSERT INTO o_temp SELECT i, repeat('y', 120)
+				FROM generate_series({rows + 1}, {rows * 3}) i;
+		""")
+		got += con.execute("FETCH ALL FROM c;")
+		ids = [r[0] for r in got]
+		self.assertEqual((len(ids), len(set(ids)), sum(ids)),
+		                 (rows, rows, rows * (rows + 1) // 2))
+		con.rollback()
+		con.close()
+		node.stop()
+
 	def test_evict_temp_table_secondary_index(self):
 		"""
 		Eviction from local pool with a multi-index temp table.  After the
