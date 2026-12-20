@@ -130,6 +130,10 @@ class VacuumTest(BaseTest):
 			return con.execute("SELECT reltuples FROM pg_class "
 			                   "WHERE relname = 'o_test_gin';")[0][0]
 
+		def dead_tuples():
+			return con.execute("SELECT n_dead_tup FROM pg_stat_user_tables "
+			                   "WHERE relname = 'o_test_gin';")[0][0]
+
 		con = node.connect(autocommit=True)
 		con.execute("VACUUM o_test_gin;")
 		self.assertEqual(reltuples(), 10000)
@@ -141,6 +145,8 @@ class VacuumTest(BaseTest):
 		con.execute("DELETE FROM o_test_gin WHERE id > 4000;")
 		con.execute("VACUUM o_test_gin;")
 		self.assertEqual(reltuples(), 4000)
+		# left for a later vacuum, which autovacuum learns from the stats
+		self.assertEqual(dead_tuples(), 6000)
 		self.assertEqual(
 		    old.execute("SELECT count(*) FROM o_test_gin;")[0][0], 10000)
 		old.commit()
@@ -148,6 +154,7 @@ class VacuumTest(BaseTest):
 
 		con.execute("VACUUM o_test_gin;")
 		self.assertEqual(reltuples(), 4000)
+		self.assertEqual(dead_tuples(), 0)
 		self.assertEqual(
 		    con.execute("SELECT count(*) FROM o_test_gin;")[0][0], 4000)
 		con.close()
