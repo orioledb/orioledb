@@ -115,7 +115,7 @@ index_btree_desc_init(BTreeDescr *desc, OCompress compress, int fillfactor,
 	desc->nextChkp[0].file = -1;
 	desc->nextChkp[1].file = -1;
 	desc->tmpBuf[0].file = -1;
-	desc->tmpBuf[0].file = -1;
+	desc->tmpBuf[1].file = -1;
 	desc->ppool = get_ppool(OPagePoolMain);
 	if (persistence == RELPERSISTENCE_TEMP)
 	{
