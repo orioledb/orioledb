@@ -2555,7 +2555,7 @@ append_file_contents(File target, char *source_filename, uint64 offset)
 	char		buf[ORIOLEDB_BLCKSZ];
 	File		source;
 	uint64		len = 0;
-	uint32		block_len;
+	int			block_len;
 	uint64		target_offset = FileSize(target);
 
 	source = PathNameOpenFile(source_filename, O_RDONLY | PG_BINARY);
@@ -2567,6 +2567,10 @@ append_file_contents(File target, char *source_filename, uint64 offset)
 	do
 	{
 		block_len = OFileRead(source, buf, ORIOLEDB_BLCKSZ, offset, WAIT_EVENT_DATA_FILE_READ);
+		if (block_len < 0)
+			ereport(FATAL,
+					(errcode_for_file_access(),
+					 errmsg("could not read data for finalize checkpoint map %s: %m", source_filename)));
 		if (OFileWrite(target, buf, block_len, target_offset, WAIT_EVENT_DATA_FILE_WRITE) != block_len)
 			ereport(FATAL,
 					(errcode_for_file_access(),

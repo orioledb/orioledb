@@ -4126,8 +4126,8 @@ try_to_punch_holes(BTreeDescr *desc)
 	char	   *filename,
 				buf[ORIOLEDB_BLCKSZ];
 	uint64		len = 0,
-				i,
-				buf_len;
+				i;
+	int			buf_len;
 	uint32		chkp_num;
 	LWLock	   *metaLock;
 	LWLock	   *punchHolesLock;
