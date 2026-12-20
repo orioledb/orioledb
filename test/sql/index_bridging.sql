@@ -719,7 +719,6 @@ EXPLAIN (COSTS OFF) SELECT * FROM tbl_with_pkey_bridged_toast
 		-- ;
 		OR
 		i4 BETWEEN 13 AND 17
-		;
 	ORDER BY i2;
 SELECT * FROM tbl_with_pkey_bridged_toast
 	WHERE
@@ -733,7 +732,6 @@ SELECT * FROM tbl_with_pkey_bridged_toast
 		-- ;
 		OR
 		i4 BETWEEN 13 AND 17
-		;
 	ORDER BY i2;
 COMMIT;
 
