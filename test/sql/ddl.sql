@@ -1144,6 +1144,11 @@ SHOW orioledb.nonexistent_setting;
 SET pg_stat_statements.track = 'none';
 SHOW pg_stat_statements.track;
 
+-- orioledb.s3_num_workers counts processes, so it has no unit
+SHOW orioledb.s3_num_workers;
+SELECT unit IS NULL AS no_unit FROM pg_settings
+	WHERE name = 'orioledb.s3_num_workers';
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA ddl CASCADE;
 RESET search_path;

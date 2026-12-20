@@ -1208,7 +1208,7 @@ _PG_init(void)
 							1,
 							MAX_BACKENDS,
 							PGC_POSTMASTER,
-							GUC_UNIT_KB,
+							0,
 							NULL,
 							NULL,
 							NULL);

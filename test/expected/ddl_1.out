@@ -2378,6 +2378,20 @@ SHOW pg_stat_statements.track;
  none
 (1 row)
 
+-- orioledb.s3_num_workers counts processes, so it has no unit
+SHOW orioledb.s3_num_workers;
+ orioledb.s3_num_workers 
+-------------------------
+ 3
+(1 row)
+
+SELECT unit IS NULL AS no_unit FROM pg_settings
+	WHERE name = 'orioledb.s3_num_workers';
+ no_unit 
+---------
+ t
+(1 row)
+
 DROP EXTENSION orioledb CASCADE;
 NOTICE:  drop cascades to 32 other objects
 DETAIL:  drop cascades to table o_ddl_missing
