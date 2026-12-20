@@ -2308,19 +2308,19 @@ index_type_to_str(OIndexType type)
 }
 
 static OIndexType
-index_type_from_str(const char *s, int len)
+index_type_from_str(const char *s)
 {
-	if (!strncmp(s, "toast", len))
+	if (!strcmp(s, "toast"))
 		return oIndexToast;
-	else if (!strncmp(s, "primary", len))
+	else if (!strcmp(s, "primary"))
 		return oIndexPrimary;
-	else if (!strncmp(s, "unique", len))
+	else if (!strcmp(s, "unique"))
 		return oIndexUnique;
-	else if (!strncmp(s, "regular", len))
+	else if (!strcmp(s, "regular"))
 		return oIndexRegular;
-	else if (!strncmp(s, "bridge", len))
+	else if (!strcmp(s, "bridge"))
 		return oIndexBridge;
-	else if (!strncmp(s, "exclusion", len))
+	else if (!strcmp(s, "exclusion"))
 		return oIndexExclusion;
 	else
 		return oIndexInvalid;
@@ -2492,8 +2492,7 @@ orioledb_index_description(PG_FUNCTION_ARGS)
 	if (get_call_result_type(fcinfo, NULL, &tupdesc) != TYPEFUNC_COMPOSITE)
 		elog(ERROR, "return type must be a row type");
 
-	indexType = index_type_from_str(VARDATA_ANY(indexTypeText),
-									VARSIZE_ANY_EXHDR(indexTypeText));
+	indexType = index_type_from_str(text_to_cstring(indexTypeText));
 	oids.datoid = PG_GETARG_OID(0);
 	oids.reloid = PG_GETARG_OID(1);
 	oids.relnode = PG_GETARG_OID(2);
