@@ -1908,7 +1908,7 @@ get_current_oxid(void)
 														   COMMITSEQNO_STATUS_IN_PROGRESS);
 			XLogRecPtr	initPtr = XLOG_PTR_MAKE_SPECIAL(MYPROCNUMBER,
 														nestingLevel,
-														COMMITSEQNO_STATUS_IN_PROGRESS);
+														XLOG_PTR_IN_PROGRESS);
 
 			/*
 			 * The slot holds COMMITSEQNO_FROZEN until we set the csn below,
