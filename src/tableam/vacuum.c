@@ -1202,7 +1202,6 @@ lazy_scan_bridge_index(LVRelState *vacrel)
 	 * Also compute the total number of surviving heap entries, recently dead
 	 * included.  This is what index cleanup gets as num_heap_tuples.
 	 */
-	vacrel->new_live_tuples = vacrel->live_tuples;
 	vacrel->new_rel_tuples =
 		Max(vacrel->new_live_tuples, 0) + vacrel->recently_dead_tuples +
 		vacrel->missed_dead_tuples;
@@ -1466,14 +1465,16 @@ orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
 	 * Not calling vac_update_relstats here, because we only analyze bridged
 	 * index;
 	 */
-	/* Reporting to pgstat of this info should not break anything */
+	/* Like heap, report as dead what is left for a later vacuum to remove */
 	pgstat_report_vacuum(RelationGetRelid(rel),
 						 rel->rd_rel->relisshared,
-						 vacrel->live_tuples,
+						 vacrel->new_live_tuples,
 #if PG_VERSION_NUM >= 180000
-						 vacrel->lpdead_items, starttime);
+						 vacrel->recently_dead_tuples +
+						 vacrel->missed_dead_tuples, starttime);
 #else
-						 vacrel->lpdead_items);
+						 vacrel->recently_dead_tuples +
+						 vacrel->missed_dead_tuples);
 #endif
 
 	pgstat_progress_end_command();
