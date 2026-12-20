@@ -1947,6 +1947,7 @@ build_secondary_index_worker_sort(oIdxSpool *btspool, void *bt_shared, Sharedsor
 	ParallelOScanDesc poscan = &btshared->poscan;
 	OTable	   *o_table;
 	OIndexDescr *idx;
+	int			nparticipantsdone;
 
 	indtuples = palloc0(sizeof(double));
 	/* Initialize local tuplesort coordination state */
@@ -1987,11 +1988,12 @@ build_secondary_index_worker_sort(oIdxSpool *btspool, void *bt_shared, Sharedsor
 	 */
 	SpinLockAcquire(&btshared->mutex);
 	btshared->nparticipantsdone++;
-	elog(DEBUG3, "Worker %d finished scan and local sort", btshared->nparticipantsdone);
+	nparticipantsdone = btshared->nparticipantsdone;
 
 	btshared->reltuples += heaptuples;
 	o_index_shared_indtuples(btshared)[0] += indtuples[0];
 	SpinLockRelease(&btshared->mutex);
+	elog(DEBUG3, "Worker %d finished scan and local sort", nparticipantsdone);
 
 	/* Notify leader */
 	ConditionVariableSignal(&btshared->workersdonecv);
@@ -2386,6 +2388,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	int			nIndices = btspool->descr->nIndices;
 	int			nallindices = nIndices;
 	int			sortstate_sortmem;	/* Memory per sort state */
+	int			nparticipantsdone;
 
 	if (btspool->descr->toast)
 		nallindices++;
@@ -2448,7 +2451,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	/* Done, record statistics. */
 	SpinLockAcquire(&btshared->mutex);
 	btshared->nparticipantsdone++;
-	elog(DEBUG3, "Worker %d finished scan and local sort", btshared->nparticipantsdone);
+	nparticipantsdone = btshared->nparticipantsdone;
 
 	btshared->reltuples += heaptuples;
 	for (i = PrimaryIndexNumber; i < nIndices; i++)
@@ -2456,6 +2459,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 		o_index_shared_indtuples(btshared)[i] += indtuples[i];
 	}
 	SpinLockRelease(&btshared->mutex);
+	elog(DEBUG3, "Worker %d finished scan and local sort", nparticipantsdone);
 
 	/* Notify leader */
 	ConditionVariableSignal(&btshared->workersdonecv);
