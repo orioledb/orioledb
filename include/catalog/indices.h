@@ -103,6 +103,13 @@ typedef struct oIdxShared
 	bool		participantfailed;
 	int			nrecoveryworkersjoined;
 
+	/*
+	 * The leader's snapshot retain locations.  A recovery participant retains
+	 * the same undo itself: on error the leader stops retaining without
+	 * waiting for the participants.
+	 */
+	UndoLocation retainUndoLocations[UndoLogsCount];
+
 	double		reltuples;
 
 	/* Oriole-specific */

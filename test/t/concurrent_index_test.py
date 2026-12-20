@@ -724,6 +724,107 @@ class ConcurrentIndexTest(BaseTest):
 			except Exception:
 				pass
 
+	def test_cic_streaming_replica_leader_fails_participants_retain(self):
+		"""
+		The replica's build leader fails on the bad row while the other
+		participants have yet to scan.  The leader stops retaining undo
+		without waiting for them, so they must retain it themselves: they
+		read leaves at the leader's image CSN of the internal page.
+		"""
+		master = self.node
+		master.append_conf('orioledb.enable_stopevents = true\n')
+		master.start()
+		try:
+			with self.getReplica().start() as replica:
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_cic_lead (id int PRIMARY KEY, a int, b int,
+											 pad text) USING orioledb;
+					INSERT INTO o_cic_lead VALUES (1, 1, 0, '');
+					INSERT INTO o_cic_lead
+						SELECT i, i, 1, repeat('x', 100)
+						FROM generate_series(2, 20000) i;
+				""")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('seq_scan_parallel_join', 'true')"
+				)
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('index_build_leader_participate', "
+				    "'true')")
+
+				_, _, err = master.psql(
+				    "CREATE INDEX CONCURRENTLY o_cic_lead_idx "
+				    "ON o_cic_lead ((a/b));")
+				self.assertIn(b"division by zero", err)
+
+				nparticipants = int(
+				    replica.execute("SHOW orioledb.recovery_idx_pool_size")[0]
+				    [0]) - 1
+				self.assertGreater(nparticipants, 0)
+
+				def waiters(event):
+					return replica.execute(
+					    "SELECT waiter_pids FROM pg_stopevents() "
+					    f"WHERE stopevent = '{event}'")[0][0]
+
+				deadline = time.time() + 60
+				while (len(waiters('index_build_leader_participate')) == 0 or
+				       len(waiters('seq_scan_parallel_join')) < nparticipants):
+					self.assertLess(time.time(), deadline)
+					time.sleep(0.1)
+				leader_pid = waiters('index_build_leader_participate')[0]
+
+				# Let only the leader into the scan: it loads the internal
+				# page, takes the first leaf and fails on its bad row.
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('seq_scan_parallel_join', "
+				    f"'$pid != {leader_pid}')")
+				replica.safe_psql(
+				    "SELECT pg_stopevent_reset('index_build_leader_participate')"
+				)
+				while True:
+					with open(replica.pg_log_file) as f:
+						if "CIC replay: build of BUILDING secondary" in f.read(
+						):
+							break
+					self.assertLess(time.time(), deadline)
+					time.sleep(0.1)
+
+				undo_sql = ("SELECT lastUsedLocation, minProcRetainLocation "
+				            "FROM orioledb_get_undo_meta() "
+				            "WHERE undo_type = 'row';")
+				used_before = replica.execute(undo_sql)[0][0]
+				for _ in range(5):
+					master.safe_psql(
+					    "UPDATE o_cic_lead SET a = a + 1 WHERE id > 1;")
+				self.catchup_orioledb(replica)
+				self.assertLessEqual(
+				    replica.execute(undo_sql)[0][1], used_before)
+
+				replica.safe_psql(
+				    "SELECT pg_stopevent_reset('seq_scan_parallel_join')")
+
+				# The participants finish and release the undo.
+				used_before = replica.execute(undo_sql)[0][0]
+				deadline = time.time() + 60
+				while True:
+					master.safe_psql(
+					    "UPDATE o_cic_lead SET a = a + 1 WHERE id > 1;")
+					self.catchup_orioledb(replica)
+					if replica.execute(undo_sql)[0][1] > used_before:
+						break
+					self.assertLess(time.time(), deadline)
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_cic_lead;")[0][0],
+				    20000)
+		finally:
+			try:
+				master.stop()
+			except Exception:
+				pass
+
 	def test_cic_streaming_replica_failing_expr(self):
 		"""
 		CIC on the primary may fail at validate-scan when the index

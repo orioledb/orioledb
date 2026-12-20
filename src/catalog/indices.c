@@ -1452,6 +1452,8 @@ _o_index_begin_parallel(oIdxBuildState *buildstate, bool isconcurrent, int reque
 	btshared->nrecoveryworkersjoined = 0;
 	btshared->nparticipantsdone = 0;
 	btshared->participantfailed = false;
+	for (i = 0; i < (int) UndoLogsCount; i++)
+		btshared->retainUndoLocations[i] = get_my_snapshot_retain_location((UndoLogType) i);
 	btshared->reltuples = 0.0;
 	memset(o_index_shared_indtuples(btshared), 0,
 		   sizeof(double) * btspool->descr->nIndices);
@@ -1818,6 +1820,7 @@ _o_index_parallel_build_inner(dsm_segment *seg, shm_toc *toc,
 	int			worker_sortmem;
 	int			i;
 	int			nallindices;
+	bool		in_recovery = is_recovery_in_progress();
 
 #ifdef BTREE_BUILD_STATS
 	if (log_btree_build_stats)
@@ -1891,10 +1894,33 @@ _o_index_parallel_build_inner(dsm_segment *seg, shm_toc *toc,
 	/* Prepare to track buffer usage during parallel execution */
 	InstrStartParallelQuery();
 
+	/*
+	 * Outside recovery the leader waits for its workers even when it fails. A
+	 * recovery leader doesn't, so retain its undo ourselves.  The caller
+	 * clears the retain if we raise.
+	 */
+	if (in_recovery)
+	{
+		for (i = 0; i < (int) UndoLogsCount; i++)
+		{
+			if (!adopt_snapshot_retain_location((UndoLogType) i,
+												btshared->retainUndoLocations[i]))
+				ereport(ERROR,
+						(errcode(ERRCODE_INTERNAL_ERROR),
+						 errmsg("parallel index build leader has released undo the scan needs")));
+		}
+	}
+
 	/* Perform sorting of spool */
 	worker_sortmem = maintenance_work_mem / btshared->scantuplesortstates;
 	btshared->worker_heap_sort_fn(btspool, btshared, sharedsort,
 								  worker_sortmem, false);
+
+	if (in_recovery)
+	{
+		for (i = 0; i < (int) UndoLogsCount; i++)
+			clear_my_snapshot_retain_location((UndoLogType) i);
+	}
 
 	pfree((void *) sharedsort);
 
