@@ -93,13 +93,55 @@ def _sk_row_violations(pk_by_id, sk_pairs):
 # the error becomes a PANIC with the same text.
 STOP_EVENT_FIRED_RE = re.compile(r'stop event "(\w+)" fired')
 
+# The time and the backend number in the prefix of a line of the primary
+# log, thus `2026-12-15 12:36:32.023 GMT [3576552]`.
+LOG_PREFIX_RE = re.compile(r'^(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d+) '
+                           r'\S+ \[(\d+)\] ')
+# A stop event of a site that the commit path and the abort path share
+# (set_csn, set_xlog_ptr, add_finish_wal, wal_flush) fires again on the
+# abort path.  There the error stack of the backend gets full, and the PANIC
+# has this text, not the text of the stop event.
+ERRORDATA_STACK_EXCEEDED = 'ERRORDATA_STACK_SIZE exceeded'
+# The saved logs show the PANIC 0 to 4 ms after the last ERROR of that stop
+# event in the same backend.  The window gives a margin for a slow runner.
+ERRORDATA_STACK_WINDOW = datetime.timedelta(seconds=1)
 
-def _unexpected_crash_lines(log_lines):
+
+def _log_line_time_backend(line):
+	"""The time and the backend number of the prefix of a log line, or
+	None when the line has no such prefix."""
+	m = LOG_PREFIX_RE.match(line)
+	if m is None:
+		return None
+	t = datetime.datetime.strptime(m.group(1), '%Y-%m-%d %H:%M:%S.%f')
+	return t, m.group(2)
+
+
+def _error_stack_panic_after_stop_event(line, stop_events):
+	"""True for the PANIC of a full error stack that follows a line of a
+	stop event of the same backend within ERRDATA_STACK_WINDOW.
+	`stop_events` has the (time, backend number) pair of each such line."""
+	if ERRORDATA_STACK_EXCEEDED not in line:
+		return False
+	pos = _log_line_time_backend(line)
+	if pos is None:
+		return False
+	t, backend = pos
+	times = [st for st, b in stop_events if b == backend]
+	return any(datetime.timedelta() <= t - st <= ERRORDATA_STACK_WINDOW
+	           for st in times)
+
+
+def _unexpected_crash_lines(log_lines, stop_event_lines=()):
 	"""Crash lines (PANIC or TRAP) that no stop event set.  Only a stop
-	event may crash the primary."""
+	event may crash the primary.  `stop_event_lines` has the lines with the
+	text of a stop event, for the PANIC of a full error stack."""
+	stop_events = list(
+	    filter(None, map(_log_line_time_backend, stop_event_lines)))
 	return [
 	    line for line in log_lines if ('PANIC' in line or 'TRAP:' in line)
 	    and not STOP_EVENT_FIRED_RE.search(line)
+	    and not _error_stack_panic_after_stop_event(line, stop_events)
 	]
 
 
@@ -787,6 +829,7 @@ class RrStressTest(BaseTest):
 		# `PANIC` (ereport-driven) and `TRAP:` (Assert-driven crashes).
 		log_path = os.path.join(node.logs_dir, 'postgresql.log')
 		panic_lines = []
+		stop_event_lines = []
 		fired_counts = {}
 		try:
 			with open(log_path, 'r', errors='replace') as f:
@@ -795,6 +838,7 @@ class RrStressTest(BaseTest):
 						panic_lines.append(line.rstrip())
 					m = STOP_EVENT_FIRED_RE.search(line)
 					if m:
+						stop_event_lines.append(line.rstrip())
 						fired_counts[m.group(1)] = (
 						    fired_counts.get(m.group(1), 0) + 1)
 		except Exception:
@@ -1201,7 +1245,7 @@ class RrStressTest(BaseTest):
 		# single assertEqual against an empty list reports all failures
 		# together.
 		violations = []
-		_unexpected = _unexpected_crash_lines(panic_lines)
+		_unexpected = _unexpected_crash_lines(panic_lines, stop_event_lines)
 		if _unexpected:
 			violations.append(
 			    f'unexpected crash lines that no stop event set: '

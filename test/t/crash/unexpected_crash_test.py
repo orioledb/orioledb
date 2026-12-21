@@ -26,6 +26,38 @@ ERROR_STATEMENT = ('2026-12-18 08:52:41.448 GMT [520950] STATEMENT:  '
                    'WHERE id = 29')
 LOG_STATEMENT = ('2026-12-18 08:52:41.449 GMT [520996] LOG:  statement: '
                  'SELECT min(id), max(id) FROM o_bank_account')
+# The lines of backend 3576552 from line 3274999 to line 3275007 of a saved
+# primary log of 2026-12-15.  The stop event `set_csn` is on the commit path
+# and on the abort path: it fires three times, then the error stack of the
+# backend is full.
+SET_CSN_ERROR = ('2026-12-15 12:36:32.023 GMT [3576552] ERROR:  stop event '
+                 '"set_csn" fired')
+ERRORDATA_PANIC = ('2026-12-15 12:36:32.023 GMT [3576552] PANIC:  '
+                   'ERRORDATA_STACK_SIZE exceeded')
+# Lines 570273 and 570275 of a saved primary log of 2026-12-03: the largest
+# delay of the saved logs, 4 ms.
+SET_CSN_ERROR_4MS = ('2026-12-03 19:18:18.078 GMT [1647109] ERROR:  stop '
+                     'event "set_csn" fired')
+ERRORDATA_PANIC_4MS = ('2026-12-03 19:18:18.082 GMT [1647109] PANIC:  '
+                       'ERRORDATA_STACK_SIZE exceeded')
+# Lines 465148 and 465162 of a saved primary log of 2026-12-09: a stop event
+# ERROR of backend 385193 and the PANIC of backend 385204, in the same
+# millisecond.
+OTHER_BACKEND_STOP_EVENT = ('2026-12-09 13:56:35.265 GMT [385193] ERROR:  '
+                            'stop event "set_csn" fired')
+OTHER_BACKEND_PANIC = ('2026-12-09 13:56:35.265 GMT [385204] PANIC:  '
+                       'ERRORDATA_STACK_SIZE exceeded')
+# Line 3240552 of the log of ERRORDATA_PANIC: a stop event ERROR of the same
+# backend, 2.089 s before the PANIC.
+OLD_STOP_EVENT = ('2026-12-15 12:36:29.934 GMT [3576552] ERROR:  stop event '
+                  '"update_pk_done_pre_sk" fired')
+# SET_CSN_ERROR with a time 4 ms after ERRORDATA_PANIC.  No saved log has a
+# stop event ERROR after the PANIC of its backend: the backend is dead.
+LATER_STOP_EVENT = ('2026-12-15 12:36:32.027 GMT [3576552] ERROR:  stop event '
+                    '"set_csn" fired')
+# UNEXPECTED_PANIC with the prefix of SET_CSN_ERROR.
+PREFIXED_UNEXPECTED_PANIC = ('2026-12-15 12:36:32.023 GMT [3576552] ' +
+                             UNEXPECTED_PANIC)
 
 
 class UnexpectedCrashTest(unittest.TestCase):
@@ -66,3 +98,45 @@ class UnexpectedCrashTest(unittest.TestCase):
 		unexpected = rr_stress_test._unexpected_crash_lines(lines)
 
 		self.assertEqual(unexpected, [])
+
+	def test_error_stack_panic_after_stop_event_gives_no_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines(
+		    [ERRORDATA_PANIC], [SET_CSN_ERROR, SET_CSN_ERROR, SET_CSN_ERROR])
+
+		self.assertEqual(unexpected, [])
+
+	def test_error_stack_panic_4ms_after_stop_event_gives_no_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines(
+		    [ERRORDATA_PANIC_4MS], [SET_CSN_ERROR_4MS])
+
+		self.assertEqual(unexpected, [])
+
+	def test_error_stack_panic_without_stop_event_gives_a_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines([ERRORDATA_PANIC])
+
+		self.assertEqual(unexpected, [ERRORDATA_PANIC])
+
+	def test_error_stack_panic_after_stop_event_of_other_backend_gives_a_violation(
+	        self):
+		unexpected = rr_stress_test._unexpected_crash_lines(
+		    [OTHER_BACKEND_PANIC], [OTHER_BACKEND_STOP_EVENT])
+
+		self.assertEqual(unexpected, [OTHER_BACKEND_PANIC])
+
+	def test_error_stack_panic_after_old_stop_event_gives_a_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines([ERRORDATA_PANIC],
+		                                                    [OLD_STOP_EVENT])
+
+		self.assertEqual(unexpected, [ERRORDATA_PANIC])
+
+	def test_error_stack_panic_before_stop_event_gives_a_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines([ERRORDATA_PANIC],
+		                                                    [LATER_STOP_EVENT])
+
+		self.assertEqual(unexpected, [ERRORDATA_PANIC])
+
+	def test_other_panic_after_stop_event_gives_a_violation(self):
+		unexpected = rr_stress_test._unexpected_crash_lines(
+		    [PREFIXED_UNEXPECTED_PANIC], [SET_CSN_ERROR])
+
+		self.assertEqual(unexpected, [PREFIXED_UNEXPECTED_PANIC])
