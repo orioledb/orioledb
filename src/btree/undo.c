@@ -304,18 +304,23 @@ static uint32 mergeSkipPageChangeCount = 0;
 static LocationIndex mergeSkipOccupied = 0;
 
 /*
- * The same idea as above: another way of merge is refused without even
- * looking at a siblings: no capacity in the page-level undo log for the page
- * image the merge would write. reserve_undo_size_extended() refuses when:
- *	advanceReservedLocation + size > minProcReservedLocation + size_of_the_ring
- * and advanceReservedLocation never goes backwars, so the answer cannot change
- * until minPrtocReservedLocation moves.
- *
- * Here is the idea: remember the frontier we were refused before
- * (by reserve_undo_size_extended) and read it back instead.
+ * The same idea as above: a merge can also be refused without looking at
+ * the siblings, for no room in the page-level undo log for the page images
+ * it would write.  A merge reserves without waiting, and
+ * reserve_undo_size_extended() then refuses when advanceReservedLocation +
+ * size is beyond either minProcReservedLocation or writtenLocation plus the
+ * ring size.  advanceReservedLocation never goes backwards, so the answer
+ * cannot change until one of those two moves.  Remember both for each undo
+ * log that refused, and don't ask that log again until either moves.
  */
-static uint64 mergeSkipUndoFrontier = 0;
-static bool mergeSkipUndoFrontierValid = false;
+typedef struct
+{
+	uint64		minProcReservedLocation;
+	uint64		writtenLocation;
+	bool		valid;
+} MergeUndoRefusal;
+
+static MergeUndoRefusal mergeUndoRefusals[(int) UndoLogsCount];
 
 static void
 undo_merge_forget_refusal(void)
@@ -339,39 +344,54 @@ undo_merge_remember_refusal(OInMemoryBlkno blkno, uint32 pageChangeCount,
 }
 
 static void
-undo_merge_forget_undo_refusal(void)
+undo_merge_forget_undo_refusal(BTreeDescr *desc)
 {
-	mergeSkipUndoFrontierValid = false;
+	if (desc->undoType == UndoLogNone)
+		return;
+
+	mergeUndoRefusals[(int) GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType)].valid = false;
 }
 
 static void
 undo_merge_remember_undo_refusal(BTreeDescr *desc)
 {
+	UndoLogType undoType;
 	UndoMeta   *meta;
+	MergeUndoRefusal *refusal;
 
 	if (desc->undoType == UndoLogNone)
 		return;
 
-	meta = get_undo_meta_by_type(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
-	mergeSkipUndoFrontier = pg_atomic_read_u64(&meta->minProcReservedLocation);
-	mergeSkipUndoFrontierValid = true;
+	undoType = GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType);
+	meta = get_undo_meta_by_type(undoType);
+	refusal = &mergeUndoRefusals[(int) undoType];
+	refusal->minProcReservedLocation = pg_atomic_read_u64(&meta->minProcReservedLocation);
+	refusal->writtenLocation = pg_atomic_read_u64(&meta->writtenLocation);
+	refusal->valid = true;
 }
 
 /*
- * Is the page-level undo log still exactly as full as when it last refused us?
+ * Is the page-level undo log of this tree still as full as when it last
+ * refused us?
  */
 static bool
 undo_merge_is_undo_refused(BTreeDescr *desc)
 {
+	UndoLogType undoType;
 	UndoMeta   *meta;
+	MergeUndoRefusal *refusal;
 
-	if (!mergeSkipUndoFrontierValid || desc->undoType == UndoLogNone)
+	if (desc->undoType == UndoLogNone)
 		return false;
 
-	meta = get_undo_meta_by_type(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType));
+	undoType = GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType);
+	refusal = &mergeUndoRefusals[(int) undoType];
+	if (!refusal->valid)
+		return false;
 
-	return pg_atomic_read_u64(&meta->minProcReservedLocation) ==
-		mergeSkipUndoFrontier;
+	meta = get_undo_meta_by_type(undoType);
+	return pg_atomic_read_u64(&meta->minProcReservedLocation) == refusal->minProcReservedLocation &&
+		pg_atomic_read_u64(&meta->writtenLocation) == refusal->writtenLocation;
 }
 
 /*
@@ -1349,7 +1369,7 @@ retry:
 												&undoSpaceLacking))
 		{
 			undo_merge_forget_refusal();
-			undo_merge_forget_undo_refusal();
+			undo_merge_forget_undo_refusal(desc);
 		}
 		else if (undoSpaceLacking)
 		{
@@ -1357,7 +1377,7 @@ retry:
 		}
 		else
 		{
-			undo_merge_forget_undo_refusal();
+			undo_merge_forget_undo_refusal(desc);
 			undo_merge_remember_refusal(blkno, pageChangeCount, mergeThreshold);
 		}
 		Assert(get_reserved_undo_size(GET_PAGE_LEVEL_UNDO_TYPE(desc->undoType)) == 0);
