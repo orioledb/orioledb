@@ -18,3 +18,15 @@ CREATE FUNCTION orioledb_prefetch_stats(OUT reads bigint, OUT pages bigint,
 RETURNS record
 AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
+
+-- This backend's B-tree page merge attempts and their outcomes
+CREATE FUNCTION orioledb_merge_stats(OUT attempts int8,
+									 OUT merged int8,
+									 OUT no_undo int8,
+									 OUT no_room int8,
+									 OUT other int8,
+									 OUT skipped_hint int8,
+									 OUT skipped_undo int8)
+RETURNS record
+AS 'MODULE_PATHNAME'
+VOLATILE LANGUAGE C;

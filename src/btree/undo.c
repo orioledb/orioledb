@@ -350,8 +350,13 @@ undo_merge_is_undo_refused(BTreeDescr *desc)
 		return false;
 
 	meta = get_undo_meta_by_type(undoType);
-	return pg_atomic_read_u64(&meta->minProcReservedLocation) == refusal->minProcReservedLocation &&
-		pg_atomic_read_u64(&meta->writtenLocation) == refusal->writtenLocation;
+	if (pg_atomic_read_u64(&meta->minProcReservedLocation) == refusal->minProcReservedLocation &&
+		pg_atomic_read_u64(&meta->writtenLocation) == refusal->writtenLocation)
+	{
+		btree_merge_count_skip_undo();
+		return true;
+	}
+	return false;
 }
 
 /*
