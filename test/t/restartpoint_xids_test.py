@@ -300,6 +300,118 @@ class RestartpointXidsTest(BaseTest):
 				    "rows of the rolled-back transaction reappeared on the"
 				    " standby after its crash restart")
 
+	def test_worker_abort_undo_across_restartpoint(self):
+		"""A recovery worker applies an abort's undo across a restartpoint.
+
+		The worker starts the abort before the restartpoint asks for undo
+		stacks, so it doesn't write its stack then.  The restartpoint writes
+		the table with the rows not yet undone, and when the worker answers
+		its request after the undo, the transaction is no longer in
+		progress.  Its ROLLBACK is past the restartpoint's replay start, so
+		a crash restart replays it, and needs the stacks to undo those rows.
+		"""
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = on\n"
+			                   "checkpoint_timeout = '1h'\n")
+			master.start()
+			with self.getReplica() as replica:
+				replica.append_conf("orioledb.enable_stopevents = on\n"
+				                    "checkpoint_timeout = '1h'\n")
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id integer PRIMARY KEY,
+						val text
+					) USING orioledb;""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 20000) id;")
+				# DDL replay waits for the workers to apply the insert.
+				master.safe_psql(
+				    "CREATE TABLE o_sync (id int) USING orioledb;")
+				self.catchup_orioledb(replica)
+
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('before_apply_undo', "
+				    "'$.commit == false && "
+				    "$backendType == \"orioledb recovery worker\"');")
+
+				# The restartpoint's redo point comes before the ROLLBACK.
+				master.safe_psql("SELECT pg_stopevent_set("
+				                 "'checkpoint_before_start', 'true');")
+				t_mckpt = threading.Thread(
+				    target=lambda: master.safe_psql("CHECKPOINT;"))
+				t_mckpt.start()
+				wait_checkpointer_stopevent(master)
+				con1.rollback()
+				con1.close()
+				master.safe_psql("SELECT pg_stopevent_reset("
+				                 "'checkpoint_before_start');")
+				t_mckpt.join()
+
+				# The workers' replay position stays behind while they are
+				# stopped, so wait for the WAL to arrive and the workers to
+				# stop instead of catching up.
+				target = master.execute("SELECT pg_current_wal_lsn();")[0][0]
+				for _ in range(600):
+					received, waiters = replica.execute(
+					    f"SELECT pg_last_wal_receive_lsn() >= '{target}',"
+					    " (SELECT coalesce(array_length(waiter_pids, 1), 0)"
+					    "  FROM pg_stopevents()"
+					    "  WHERE stopevent = 'before_apply_undo');")[0]
+					if received and waiters > 0:
+						break
+					time.sleep(0.1)
+				else:
+					self.fail("the recovery workers never started the undo")
+				time.sleep(0.5)
+
+				ckpt_err = []
+
+				def do_ckpt():
+					try:
+						replica.safe_psql("CHECKPOINT;")
+					except Exception as e:  # noqa: BLE001
+						ckpt_err.append(e)
+
+				# The restartpoint writes the table, then waits for the
+				# workers to answer its request for undo stacks.
+				t_ckpt = threading.Thread(target=do_ckpt)
+				t_ckpt.start()
+				time.sleep(2)
+				self.assertTrue(t_ckpt.is_alive())
+
+				replica.safe_psql("SELECT pg_stopevent_reset("
+				                  "'before_apply_undo');")
+				t_ckpt.join()
+				if ckpt_err:
+					raise ckpt_err[0]
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				# Move the standby's xmin past the aborted transaction: rows
+				# whose undo was never applied then read as committed.
+				master.safe_psql("CREATE TABLE o_other (id int PRIMARY KEY)"
+				                 " USING orioledb;")
+				for i in range(2):
+					master.safe_psql(f"INSERT INTO o_other VALUES ({i});")
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
+				    "rows of the rolled-back transaction reappeared on the"
+				    " standby after its crash restart")
+
 	def _clean_stop_with_transaction_from_xid_file(self, crash_restart):
 		"""Stop a standby cleanly while it knows an open transaction only
 		from the restartpoint xid file, then roll that transaction back.
