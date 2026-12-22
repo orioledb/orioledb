@@ -4,6 +4,7 @@
 [![check status](https://github.com/orioledb/orioledb/actions/workflows/check.yml/badge.svg)](https://github.com/orioledb/orioledb/actions)
 [![Coverage Status](https://coveralls.io/repos/github/orioledb/orioledb/badge.svg?branch=main)](https://coveralls.io/github/orioledb/orioledb?branch=main)
 [![dockerhub](https://github.com/orioledb/orioledb/actions/workflows/docker.yml/badge.svg)](https://hub.docker.com/r/orioledb/orioledb/tags)
+[![Discord](https://img.shields.io/badge/Discord-join%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/aC6andsRK3)
 
 
 OrioleDB is pronounced as _OR-ee-ohl-DEE-BEE_ (IPA _/ˈɔːr.i.oʊl diː biː/_) and
@@ -88,6 +89,13 @@ OrioleDB now has public beta status.  It is recommended for experiments,
 testing, benchmarking, etc., but is not recommended for production usage.
 If you are interested in OrioleDB's benefits in production, please
 [contact us](mailto:sales@orioledb.com).
+
+## Community
+
+Join the [OrioleDB Discord server](https://discord.gg/aC6andsRK3) to ask
+questions and discuss OrioleDB with its developers and users.  Bug reports
+and feature requests go to
+[GitHub issues](https://github.com/orioledb/orioledb/issues).
 
 ## Installation
 
