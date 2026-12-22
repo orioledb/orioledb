@@ -33,6 +33,7 @@
 #include "btree/merge.h"
 #include "btree/modify.h"
 #include "btree/page_chunks.h"
+#include "btree/scan.h"
 #include "catalog/free_extents.h"
 #include "tableam/descr.h"
 #include "utils/stopevent.h"
@@ -737,6 +738,11 @@ local_free_extents_push(BTreeDescr *desc, FileExtent extent)
  * Tries to take an extent of exactly `len` blocks from the backend-local
  * list.  Uses first-fit; if the matching item is longer than requested the
  * remainder is kept in place.  Returns true and fills *extent on success.
+ *
+ * Nothing is taken while a sequential scan of the tree is in progress: such
+ * a scan reads the on-disk leaves it found in the parent pages later, and an
+ * extent freed meanwhile may hold another page by then.  Persistent trees
+ * keep such extents by the scan's checkpoint number instead.
  */
 bool
 local_free_extents_pop(BTreeDescr *desc, uint16 len, FileExtent *extent)
@@ -747,6 +753,9 @@ local_free_extents_pop(BTreeDescr *desc, uint16 len, FileExtent *extent)
 	Assert(btree_desc_is_local_temp(desc));
 
 	if (list == NULL || list->size == 0)
+		return false;
+
+	if (meta_page_get_num_seq_scans(desc->rootInfo.metaPageBlkno) != 0)
 		return false;
 
 	for (i = 0; i < list->size; i++)
