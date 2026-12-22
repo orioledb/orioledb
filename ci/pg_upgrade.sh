@@ -397,6 +397,10 @@ if ! printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'Checking extension library "pg_
 	echo "ERROR: pg_upgrade --check did not run the OrioleDB module"
 	exit 1
 fi
+if printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'does not transfer'; then
+	echo "ERROR: pg_upgrade --check reported untransferred directories"
+	exit 1
+fi
 
 run_pg_upgrade
 if ! printf '%s' "$PG_UPGRADE_OUTPUT" | grep -q 'Transferring files of extension library "pg_upgrade_orioledb"'; then

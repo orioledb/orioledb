@@ -54,8 +54,11 @@ pg_upgrade         -b "$OLD_BIN" -B "$NEW_BIN" -d "$OLD_DATA" -D "$NEW_DATA" --l
 
 Without `-e pg_upgrade_orioledb` the upgrade still completes, but the OrioleDB
 tables in the new cluster are empty; the data stays only in the old data
-directory, so don't delete the old cluster in that case.  The output includes
-OrioleDB's steps:
+directory, so don't delete the old cluster in that case.  `pg_upgrade` warns
+about this, already with `--check`, by listing `orioledb_data` and
+`orioledb_undo` under "Checking for unknown directories in the old cluster".
+With the library, that check passes, and the output includes OrioleDB's
+steps:
 
 ```
 Checking extension library "pg_upgrade_orioledb"              ok

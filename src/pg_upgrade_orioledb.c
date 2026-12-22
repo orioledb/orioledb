@@ -35,6 +35,27 @@
 #include "pg_upgrade_ext.h"
 
 /*
+ * Tell pg_upgrade which old cluster directories _PG_upgrade_transfer()
+ * transfers, so that it doesn't warn about them.
+ */
+static void
+claim_orioledb_dirs(void)
+{
+	char		path[MAXPGPATH];
+
+	snprintf(path, sizeof(path), "%s/%s", old_cluster.pgdata, ORIOLEDB_DATA_DIR);
+	claim_old_cluster_path(path);
+	snprintf(path, sizeof(path), "%s/%s", old_cluster.pgdata, ORIOLEDB_UNDO_DIR);
+	claim_old_cluster_path(path);
+	for (int i = 0; i < os_info.num_old_tablespaces; i++)
+	{
+		snprintf(path, sizeof(path), "%s%s/%s", os_info.old_tablespaces[i],
+				 old_cluster.tablespace_suffix, ORIOLEDB_DATA_DIR);
+		claim_old_cluster_path(path);
+	}
+}
+
+/*
  * Check that the old cluster's OrioleDB files can be used by the new server.
  * Mirrors get_checkpoint_control_data() and check_checkpoint_control().
  */
@@ -46,6 +67,8 @@ _PG_upgrade_check(void)
 	pg_crc32c	crc;
 	int			fd;
 	int			nread;
+
+	claim_orioledb_dirs();
 
 	snprintf(path, sizeof(path), "%s/%s", old_cluster.pgdata, CONTROL_FILENAME);
 	fd = open(path, O_RDONLY | PG_BINARY, 0);

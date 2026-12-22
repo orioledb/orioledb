@@ -70,15 +70,16 @@ class PgUpgradeTest(BaseTest):
 				(SELECT id FROM o_test WHERE val || '_x' = 'v_43_x');
 		""")
 
-	def pg_upgrade(self, old, new, mode, check=False):
+	def pg_upgrade(self, old, new, mode, check=False, module=True):
 		bindir = get_pg_config()["BINDIR"]
 		cmd = [
 		    os.path.join(bindir, 'pg_upgrade'), '-b', bindir, '-B', bindir,
 		    '-d', old.data_dir, '-D', new.data_dir, '-p',
 		    str(old.port), '-P',
-		    str(new.port), f'--{mode}', '-e', 'pg_upgrade_orioledb',
-		    '--socketdir', self.socketdir
+		    str(new.port), f'--{mode}', '--socketdir', self.socketdir
 		]
+		if module:
+			cmd += ['-e', 'pg_upgrade_orioledb']
 		if check:
 			cmd.append('--check')
 		return subprocess.run(cmd,
@@ -106,6 +107,10 @@ class PgUpgradeTest(BaseTest):
 			self.assertEqual(res.returncode, 0, res.stdout)
 			self.assertIn('Checking extension library "pg_upgrade_orioledb"',
 			              res.stdout)
+			# The module claims the OrioleDB directories
+			self.assertRegex(
+			    res.stdout,
+			    r'Checking for unknown directories in the old cluster +ok')
 
 			res = self.pg_upgrade(old, new, mode)
 			self.assertEqual(res.returncode, 0, res.stdout)
@@ -240,3 +245,18 @@ class PgUpgradeTest(BaseTest):
 		self.node.safe_psql("CREATE EXTENSION orioledb VERSION '1.7';",
 		                    dbname='old_ext')
 		self.upgrade('copy')
+
+	def test_check_without_module(self):
+		# A forgotten -e leaves the OrioleDB files behind, so pg_upgrade warns
+		old = self.node
+		old.stop()
+		new = self.initNode(self.getBasePort() + 1, 'new_tgsn')
+		self.restoredNode = new
+		with tempfile.TemporaryDirectory() as self.socketdir:
+			res = self.pg_upgrade(old, new, 'copy', check=True, module=False)
+		self.assertEqual(res.returncode, 0, res.stdout)
+		self.assertRegex(
+		    res.stdout,
+		    r'Checking for unknown directories in the old cluster +warning')
+		for name in ('orioledb_data', 'orioledb_undo'):
+			self.assertIn(os.path.join(old.data_dir, name), res.stdout)
