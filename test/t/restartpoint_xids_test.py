@@ -151,6 +151,54 @@ class RestartpointXidsTest(BaseTest):
 				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
 				    "rolled-back rows are visible on the standby")
 
+	def test_finished_transaction_leaves_restartpoint_xid_file(self):
+		"""A transaction a restarted standby knows from its xid file must not
+		stay in the xid files of later restartpoints once it is over.
+
+		Every recovery worker reads the xid file at startup, but only the
+		data workers are told when a transaction finishes.
+		"""
+		with self.node as master:
+			master.start()
+			with self.getReplica() as replica:
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id integer NOT NULL,
+						val text
+					) USING orioledb;""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				oxid = con1.execute(
+				    "SELECT orioledb_get_current_oxid();")[0][0]
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.safe_psql("CHECKPOINT;")
+				self.assertIn(oxid, self.xid_file(replica)[2])
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				con1.rollback()
+				con1.close()
+				self.catchup_orioledb(replica)
+
+				for _ in range(2):
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				fname, count, oxids, size = self.xid_file(replica)
+				self.assertNotIn(
+				    oxid, oxids, f"the standby's restartpoint {fname} still"
+				    f" lists the rolled-back transaction {oxid}")
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+
 	def test_promote_with_a_transaction_open_across_restartpoints(self):
 		"""Promotion is where the standby has to roll the transaction back.
 
