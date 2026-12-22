@@ -1696,7 +1696,7 @@ retry:
  * of its key: read the leaf as find_page() reads it at the end of the descent,
  * fast path included.  False whenever that is not plainly possible -- the
  * page changed, it has to come from undo, or the key may lie past it -- and
- * the caller then descends with find_page().
+ * the caller then goes on with refind_page().
  */
 bool
 refind_leaf_for_item(OBTreeFindPageContext *context, void *key,
@@ -1718,14 +1718,19 @@ refind_leaf_for_item(OBTreeFindPageContext *context, void *key,
 		   !BTREE_PAGE_FIND_IS(context, KEEP_LOKEY));
 
 	if (O_PAGE_IS_LOCAL(blkno) || blkno >= orioledb_buffers_count ||
+		pageChangeCount == InvalidOPageChangeCount ||
 		orioledb_debug_disable_downlink_fastpath)
 		return false;
 
-	/* As refind_page(): the hint names a page of the tree's incarnation */
+	/*
+	 * As refind_page(): the hint names a page of the tree's incarnation.
+	 * Descend here, as the load has just hidden the change from the caller's
+	 * refind_page().
+	 */
 	o_btree_load_shmem(desc);
 	if (desc->rootInfo.rootPageBlkno != rootBlkno ||
 		desc->rootInfo.rootPageChangeCount != rootPageChangeCount)
-		return false;
+		return find_page(context, key, keyType, 0) == OFindPageResultSuccess;
 
 	if (meta == NULL)
 	{

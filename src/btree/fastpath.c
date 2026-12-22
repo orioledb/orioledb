@@ -28,6 +28,7 @@
 #include "postgres_ext.h"
 #include "storage/itemptr.h"
 #include "tableam/key_range.h"
+#include "utils/stopevent.h"
 
 #include "catalog/pg_opclass_d.h"
 #include "commands/defrem.h"
@@ -392,9 +393,10 @@ prefetch_lines(Pointer p, int n)
  * prefetched while the level above was searched for every key.  Last, each
  * leaf's high keys tell the chunk of its key, which gets prefetched too.
  *
- * Nothing read here is validated: it only decides what to prefetch, and the
- * downlink to each leaf becomes the hint its lookup starts from, which the
- * lookup validates.  A hint stays invalid where the fast path cannot tell the
+ * Each page is checked to be the one its downlink named, as find_page()
+ * checks it, so the downlink to a leaf is a hint for its key.  The lookup can
+ * only tell that a hinted leaf is not to the left of the key, and never asks
+ * whose leaf it is.  A hint stays invalid where the fast path cannot tell the
  * leaf.
  */
 void
@@ -403,6 +405,7 @@ fastpath_prefetch_leaves(BTreeDescr *desc, int n,
 						 BTreeLocationHint *hints)
 {
 	OInMemoryBlkno blknos[FASTPATH_PREFETCH_MAX];
+	uint32		changeCounts[FASTPATH_PREFETCH_MAX];
 	bool		live[FASTPATH_PREFETCH_MAX];
 	OInMemoryBlkno root;
 	bool		any;
@@ -420,12 +423,17 @@ fastpath_prefetch_leaves(BTreeDescr *desc, int n,
 		hints[i].blkno = OInvalidInMemoryBlkno;
 		hints[i].pageChangeCount = InvalidOPageChangeCount;
 		blknos[i] = root;
+		changeCounts[i] = desc->rootInfo.rootPageChangeCount;
 		live[i] = metas[i].enabled && !O_PAGE_IS_LOCAL(root);
 		any = any || live[i];
 	}
 
 	for (depth = 0; any && depth < ORIOLEDB_MAX_DEPTH; depth++)
 	{
+		/* Between levels nothing is held, so the pages may be evicted */
+		if (depth > 0)
+			STOPEVENT(STOPEVENT_PREFETCH_LEAVES_LEVEL, NULL);
+
 		any = false;
 		for (i = 0; i < n; i++)
 		{
@@ -445,7 +453,8 @@ fastpath_prefetch_leaves(BTreeDescr *desc, int n,
 				   offsetof(BTreePageHeader, chunkDesc));
 			pg_read_barrier();
 			level = PAGE_GET_LEVEL(&hdr);
-			if (level == 0 ||
+			if (O_PAGE_GET_CHANGE_COUNT(&hdr) != changeCounts[i] ||
+				level == 0 ||
 				fastpath_find_downlink((Pointer) &hdr, blknos[i], &metas[i],
 									   &loc, &tuphdr) != OBTreeFastPathFindOK)
 				continue;
@@ -462,11 +471,11 @@ fastpath_prefetch_leaves(BTreeDescr *desc, int n,
 			/* The header and the high keys */
 			prefetch_lines(O_GET_IN_MEMORY_PAGE(child), 4);
 			blknos[i] = child;
+			changeCounts[i] = DOWNLINK_GET_IN_MEMORY_CHANGECOUNT(downlink);
 			if (level == 1)
 			{
 				hints[i].blkno = child;
-				hints[i].pageChangeCount =
-					DOWNLINK_GET_IN_MEMORY_CHANGECOUNT(downlink);
+				hints[i].pageChangeCount = changeCounts[i];
 			}
 			else
 			{
