@@ -160,7 +160,11 @@ typedef struct
 	uint32		completedCheckpointNumber;
 	uint32		recoveryMainCompletedCheckpointNumber;
 	slock_t		exitLock;
-	/* The startup process saved its state to a file when it exited */
+
+	/*
+	 * The startup process saved its state to a file: it exited, or it waits
+	 * for a checkpoint
+	 */
 	pg_atomic_flag mainHasTempFile;
 } RecoveryUndoLocFlush;
 
