@@ -119,6 +119,7 @@ REGRESSCHECKS = btree_sys_check \
 				exclude \
 				explain \
 				fastpath_desc \
+				fastpath_types \
 				native_si_scan \
 				fillfactor \
 				fixed_key_len \
