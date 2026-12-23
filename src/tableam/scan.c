@@ -1172,13 +1172,15 @@ o_rescan_custom_scan(CustomScanState *node)
 			ix_plan_state->ostate.iterator = NULL;
 		}
 
+		ix_plan_state->ostate.batch.count = 0;
 		ix_plan_state->ostate.rangeEndsWithBatch = false;
+		ix_plan_state->ostate.primaryHintsCount = 0;
+		ix_plan_state->ostate.primaryHintsPos = 0;
 
 		/*
 		 * The slot's by-reference values may point into the batch's page
 		 * image, which was freed with the iterator.
 		 */
-		ix_plan_state->ostate.batch.count = 0;
 		ExecClearTuple(node->ss.ss_ScanTupleSlot);
 		if (node->ss.ps.chgParam != NULL)
 		{
