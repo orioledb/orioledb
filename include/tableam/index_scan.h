@@ -22,6 +22,21 @@
 #include "btree/iterator.h"
 #include "btree/scan.h"
 
+#define O_SCAN_PRIMARY_PREFETCH FASTPATH_PREFETCH_MAX
+
+/*
+ * The next rows of a batch that are looked up in the primary index, see
+ * o_exec_prefetch_primary().
+ */
+typedef struct OScanPrimaryPrefetch
+{
+	/* primary leaves of the rows, being loaded into cache */
+	BTreeLocationHint hints[O_SCAN_PRIMARY_PREFETCH];
+	/* their keys and fast-path searches, ready for the lookups */
+	OBTreeKeyBound bounds[O_SCAN_PRIMARY_PREFETCH];
+	FastpathFindDownlinkMeta metas[O_SCAN_PRIMARY_PREFETCH];
+} OScanPrimaryPrefetch;
+
 typedef struct OScanState
 {
 	IndexScanDescData scandesc;
@@ -68,6 +83,10 @@ typedef struct OScanState
 	BTreeIterator *iterator;
 	/* rows from o_btree_iterator_fetch_batch() */
 	BTreeIteratorBatch batch;
+	/* the batch's next rows to look up in the primary; allocated on first use */
+	OScanPrimaryPrefetch *primaryPrefetch;
+	int			primaryHintsCount;
+	int			primaryHintsPos;
 
 	/*
 	 * Set by o_exec_fetch() to have o_iterate_index() stop once it starts a

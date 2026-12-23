@@ -16,6 +16,7 @@
 #include "orioledb.h"
 
 #include "btree/io.h"
+#include "btree/fastpath.h"
 #include "btree/iterator.h"
 #include "tableam/bitmap_scan.h"
 #include "tableam/index_scan.h"
@@ -1584,6 +1585,42 @@ o_exec_fetch_next_batch(OTableDescr *descr, OScanState *ostate, ScanState *ss)
 }
 
 /*
+ * Take the batch's next rows into a window, their primary leaves found
+ * together and prefetched, for o_exec_fetch_batch_primary() to look them up
+ * from.
+ */
+static void
+o_exec_prefetch_primary(OTableDescr *descr, OScanState *ostate)
+{
+	OIndexDescr *primary = GET_PRIMARY(descr);
+	BTreeIteratorBatch *batch = &ostate->batch;
+	OScanPrimaryPrefetch *window = ostate->primaryPrefetch;
+	int			n = 0;
+
+	/*
+	 * A bound's by-reference values point into the batch's tuples, which stay
+	 * put until the next batch is fetched, so the bounds and the metas may be
+	 * kept for the lookups: that waits for the window to be used up.
+	 */
+	while (n < O_SCAN_PRIMARY_PREFETCH && batch->count > 0)
+	{
+		o_fill_pindex_tuple_key_bound(&descr->indices[ostate->ixNum]->desc,
+									  o_btree_iterator_batch_tuple(batch),
+									  &window->bounds[n]);
+		(void) fastpath_prepare_prefetch(&primary->desc,
+										 (Pointer) &window->bounds[n],
+										 BTreeKeyBound,
+										 &window->metas[n]);
+		o_btree_iterator_batch_next(batch);
+		n++;
+	}
+	fastpath_prefetch_leaves(&primary->desc, n, window->metas,
+							 window->hints);
+	ostate->primaryHintsCount = n;
+	ostate->primaryHintsPos = 0;
+}
+
+/*
  * The next row of a batch of a scan that is not index-only: looked up in the
  * primary index, as o_index_scan_getnext() looks a secondary row up.
  */
@@ -1593,25 +1630,43 @@ o_exec_fetch_batch_primary(OTableDescr *descr, OScanState *ostate,
 {
 	OIndexDescr *primary = GET_PRIMARY(descr);
 
-	while (ostate->batch.count > 0 ||
+	while (ostate->primaryHintsPos < ostate->primaryHintsCount ||
+		   ostate->batch.count > 0 ||
 		   o_exec_fetch_next_batch(descr, ostate, ss))
 	{
 		OTuple		tuple;
-		OBTreeKeyBound bound;
 		CommitSeqNo tupleCsn;
-		BTreeLocationHint hint = {OInvalidInMemoryBlkno, 0};
+		OScanPrimaryPrefetch *window;
+		BTreeLocationHint hint;
+		int			pos;
 
-		tuple = o_btree_iterator_batch_tuple(&ostate->batch);
-		o_btree_iterator_batch_next(&ostate->batch);
+		/*
+		 * Look the leaves of the next rows up together, so that waiting for
+		 * them overlaps.  A window never outlives its batch: a new batch
+		 * comes only once the window is used up.
+		 */
+		if (ostate->primaryHintsPos >= ostate->primaryHintsCount)
+		{
+			/* Only a scan that gets here needs the window */
+			if (ostate->primaryPrefetch == NULL)
+				ostate->primaryPrefetch = (OScanPrimaryPrefetch *)
+					MemoryContextAlloc(ss->ps.state->es_query_cxt,
+									   sizeof(OScanPrimaryPrefetch));
+			o_exec_prefetch_primary(descr, ostate);
+		}
+		window = ostate->primaryPrefetch;
+		pos = ostate->primaryHintsPos++;
+		hint = window->hints[pos];
 
-		o_fill_pindex_tuple_key_bound(&descr->indices[ostate->ixNum]->desc,
-									  tuple, &bound);
 		descr->noInvalidation = true;
-		tuple = o_btree_find_tuple_by_key(&primary->desc, (Pointer) &bound,
-										  BTreeKeyBound, &ostate->oSnapshot,
-										  &tupleCsn,
-										  ss->ss_ScanTupleSlot->tts_mcxt,
-										  &hint);
+		tuple = o_btree_find_tuple_by_key_meta(&primary->desc,
+											   (Pointer) &window->bounds[pos],
+											   BTreeKeyBound, &ostate->oSnapshot,
+											   &tupleCsn,
+											   ss->ss_ScanTupleSlot->tts_mcxt,
+											   &hint,
+											   window->metas[pos].enabled ?
+											   &window->metas[pos] : NULL);
 		descr->noInvalidation = false;
 
 		/* Deleted or updated concurrently: go on to the next one */
