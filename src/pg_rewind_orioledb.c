@@ -36,7 +36,7 @@ typedef struct OrioledbKey
 	uint8		tupleFormatFlags;
 	uint32		dataLength;
 	char		data[FLEXIBLE_ARRAY_MEMBER];
-}			OrioledbKey;
+} OrioledbKey;
 
 typedef struct
 {
@@ -45,7 +45,7 @@ typedef struct
 	Oid			reloid;
 	Oid			relnode;
 	Oid			spcoid;
-}			OrioledbTreeKey;
+} OrioledbTreeKey;
 
 typedef struct OrioledbTree
 {
@@ -53,7 +53,7 @@ typedef struct OrioledbTree
 	uint32		nkeys;
 	int			allocated;
 	OrioledbKey **keys;
-}			OrioledbTree;
+} OrioledbTree;
 
 typedef struct OrioledbKeyMap
 {
@@ -117,16 +117,16 @@ typedef struct OrioledbKeyMap
 	OIndexChunkKey *deleted_indices;
 	int			ndeleted_indices;
 	int			deleted_indices_allocated;
-}			OrioledbKeyMap;
+} OrioledbKeyMap;
 
-static void orioledb_tree_add(OrioledbTree * tree, OrioledbKey * key);
-static bool is_o_indices_tree(OrioledbTreeKey * tree_key);
-static void mark_target_indices(OrioledbKeyMap * map);
-static void remember_deleted_index(OrioledbKeyMap * map, char *data,
+static void orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key);
+static bool is_o_indices_tree(OrioledbTreeKey *tree_key);
+static void mark_target_indices(OrioledbKeyMap *map);
+static void remember_deleted_index(OrioledbKeyMap *map, char *data,
 								   uint32 len);
-static void remember_created_tree(OrioledbKeyMap * map, char *data,
+static void remember_created_tree(OrioledbKeyMap *map, char *data,
 								  uint32 len);
-static void mark_target_created(OrioledbKeyMap * map);
+static void mark_target_created(OrioledbKeyMap *map);
 
 /* pg_rewind's --dry-run */
 extern bool dry_run;
@@ -174,7 +174,7 @@ create_orioledb_key_map(void)
 }
 
 static void
-fill_orioledb_tree(OrioledbTree * tree, OrioledbTreeKey tree_key)
+fill_orioledb_tree(OrioledbTree *tree, OrioledbTreeKey tree_key)
 {
 	tree->tree_key = tree_key;
 	tree->allocated = 8;
@@ -196,7 +196,7 @@ create_orioledb_key(uint8 flags, size_t dataLength, char data[],
 }
 
 static void
-free_orioledb_key_map(OrioledbKeyMap * map)
+free_orioledb_key_map(OrioledbKeyMap *map)
 {
 	int			i;
 
@@ -249,7 +249,7 @@ typedef struct
 	int			(*const compar) (const void *, const void *);
 	void	   *last_visited;
 	int			last_compar_result;
-}			bsearch_insertion_state;
+} bsearch_insertion_state;
 
 static int
 bsearch_insertion_compare(const void *a, const void *b)
@@ -262,7 +262,7 @@ bsearch_insertion_compare(const void *a, const void *b)
 }
 
 static void
-orioledb_key_map_add_tree(OrioledbKeyMap * map, OrioledbTreeKey tree_key)
+orioledb_key_map_add_tree(OrioledbKeyMap *map, OrioledbTreeKey tree_key)
 {
 	int			insert_index = 0;
 
@@ -295,7 +295,7 @@ orioledb_key_map_add_tree(OrioledbKeyMap * map, OrioledbTreeKey tree_key)
 }
 
 static void
-orioledb_key_map_add_key(OrioledbKeyMap * map, OrioledbKey * key)
+orioledb_key_map_add_key(OrioledbKeyMap *map, OrioledbKey *key)
 {
 	void	   *result = bsearch(&map->tree_key, map->trees, map->ntrees,
 								 sizeof(OrioledbTree), orioledb_key_cmp);
@@ -305,7 +305,7 @@ orioledb_key_map_add_key(OrioledbKeyMap * map, OrioledbKey * key)
 }
 
 static void
-orioledb_key_map_print(OrioledbKeyMap * map)
+orioledb_key_map_print(OrioledbKeyMap *map)
 {
 	int			i;
 
@@ -320,7 +320,7 @@ orioledb_key_map_print(OrioledbKeyMap * map)
 }
 
 static void
-orioledb_tree_add(OrioledbTree * tree, OrioledbKey * key)
+orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
 {
 	tree->keys[tree->nkeys] = key;
 	tree->nkeys++;
@@ -360,7 +360,7 @@ appendOidStringInfo(StringInfo str, Oid oid)
  * the number of keys and the keys.
  */
 static void
-send_key_row(PGconn * connection, OrioledbTreeKey * tree_key, uint32 nkeys,
+send_key_row(PGconn *connection, OrioledbTreeKey *tree_key, uint32 nkeys,
 			 StringInfo keys)
 {
 	StringInfoData row;
@@ -389,7 +389,7 @@ send_key_row(PGconn * connection, OrioledbTreeKey * tree_key, uint32 nkeys,
  * bytea.  The source takes consecutive rows of a tree as one.
  */
 static void
-send_tree(PGconn * connection, OrioledbTree * tree)
+send_tree(PGconn *connection, OrioledbTree *tree)
 {
 	StringInfoData keys;
 	uint32		nkeys = 0;
@@ -431,7 +431,7 @@ send_tree(PGconn * connection, OrioledbTree * tree)
  * In the event of a failure, exit immediately.
  */
 static void
-run_simple_command(PGconn * connection, const char *sql)
+run_simple_command(PGconn *connection, const char *sql)
 {
 	PGresult   *res;
 
@@ -450,7 +450,7 @@ run_simple_command(PGconn * connection, const char *sql)
  * with the heap API.
  */
 static void
-libpq_send_key_map(PGconn * connection, OrioledbKeyMap * map)
+libpq_send_key_map(PGconn *connection, OrioledbKeyMap *map)
 {
 	PGresult   *res;
 	int			flag = 0;
@@ -531,7 +531,7 @@ write_rewind_file(int fd, const char *path, const void *buf, size_t nbyte,
  * and the command completed.
  */
 static void
-libpq_copy_out_to_file(PGconn * connection, const char *query, int fd,
+libpq_copy_out_to_file(PGconn *connection, const char *query, int fd,
 					   const char *path, pg_crc32c *crc)
 {
 	const size_t header_size = sizeof(copy_header) + 2 * sizeof(uint32);
@@ -631,7 +631,7 @@ libpq_copy_out_to_file(PGconn * connection, const char *query, int fd,
  * source connection is to.  The functions pg_rewind calls are there.
  */
 static char *
-libpq_orioledb_schema(PGconn * connection)
+libpq_orioledb_schema(PGconn *connection)
 {
 	PGresult   *res;
 	char	   *schema;
@@ -716,8 +716,8 @@ read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
  * pg_rewind_format.h.
  */
 static void
-orioledb_process_row_map(OrioledbKeyMap * orioledb_map, const char *datadir,
-						 PGconn * conn, const char *schema,
+orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
+						 PGconn *conn, const char *schema,
 						 XLogRecPtr chkptrec, XLogRecPtr chkptredo,
 						 OXid lastXid, uint32 checkpointNumber)
 {
@@ -824,7 +824,7 @@ read_ntoh64(char **ptr)
  * rewind_keys_capture()) to the key map.  Returns the number of keys.
  */
 static int
-add_rewind_key_entries(OrioledbKeyMap * map, char *ptr, char *end,
+add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 					   const char *what)
 {
 	int			nkeys = 0;
@@ -885,7 +885,7 @@ add_rewind_key_entries(OrioledbKeyMap * map, char *ptr, char *end,
 }
 
 static void
-reset_rewind_keys(OrioledbKeyMap * map)
+reset_rewind_keys(OrioledbKeyMap *map)
 {
 	int			i;
 
@@ -905,7 +905,7 @@ reset_rewind_keys(OrioledbKeyMap * map)
  * nothing logs it again: the promotion has no keys.
  */
 static void
-extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap * map,
+extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap *map,
 					const char *where)
 {
 	char	   *ptr = XLogRecGetData(record);
@@ -1014,7 +1014,7 @@ typedef struct ArchivePageReadPrivate
 	const char *restoreCommand;
 	int			fd;
 	XLogSegNo	segno;
-}			ArchivePageReadPrivate;
+} ArchivePageReadPrivate;
 
 /*
  * Reads a page of the source's timeline from the archive: restores each
@@ -1079,7 +1079,7 @@ remove_dir(const char *path)
  * same WAL through it.
  */
 static void
-read_rewind_keys_from_archive(OrioledbKeyMap * map, PGconn * conn,
+read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
 							  const char *schema, const char *divergerec,
 							  const char *datadir_target,
 							  const char *restoreCommand)
@@ -1165,7 +1165,7 @@ read_rewind_keys_from_archive(OrioledbKeyMap * map, PGconn * conn,
  * extract_rewind_keys() takes them from the target's WAL then.
  */
 static void
-add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn,
+add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 						   const char *schema, const char *datadir_target,
 						   const char *restoreCommand)
 {
@@ -1247,7 +1247,7 @@ add_divergence_rewind_keys(OrioledbKeyMap * map, PGconn * conn,
 }
 
 static bool
-is_o_indices_tree(OrioledbTreeKey * tree_key)
+is_o_indices_tree(OrioledbTreeKey *tree_key)
 {
 	return tree_key->datoid == SYS_TREES_DATOID &&
 		tree_key->reloid == SYS_TREES_O_INDICES;
@@ -1259,7 +1259,7 @@ is_o_indices_tree(OrioledbTreeKey * tree_key)
  * an entry deletes only the chunks past its new length, never chunk 0.
  */
 static void
-remember_deleted_index(OrioledbKeyMap * map, char *data, uint32 len)
+remember_deleted_index(OrioledbKeyMap *map, char *data, uint32 len)
 {
 	OIndexChunkKey ix_key;
 
@@ -1287,7 +1287,7 @@ remember_deleted_index(OrioledbKeyMap * map, char *data, uint32 len)
  * new version, an update of an index rewrites the chunks of its version.
  */
 static void
-remember_created_tree(OrioledbKeyMap * map, char *data, uint32 len)
+remember_created_tree(OrioledbKeyMap *map, char *data, uint32 len)
 {
 	ORelOids	oids;
 	uint32		chunknum;
@@ -1343,7 +1343,7 @@ remember_created_tree(OrioledbKeyMap * map, char *data, uint32 len)
  * definitions stay keyed, the source deletes or replaces them.
  */
 static void
-mark_target_created(OrioledbKeyMap * map)
+mark_target_created(OrioledbKeyMap *map)
 {
 	int			i;
 
@@ -1383,7 +1383,7 @@ mark_target_created(OrioledbKeyMap * map)
  * written again): the target upserts the source's rows.
  */
 static void
-mark_target_indices(OrioledbKeyMap * map)
+mark_target_indices(OrioledbKeyMap *map)
 {
 	int			i;
 

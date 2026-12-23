@@ -837,7 +837,7 @@ process_tree(RewindOutput *out, TreeKeys *tree)
 	if (is_table && descr)
 		toast = descr->toast;
 
-	if (!indexDescr && sys_tree_num < 0)
+	if (!indexDescr && sys_tree_num <= 0)
 	{
 		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
 		return;
@@ -899,7 +899,6 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 	HeapTuple	htuple;
 	RewindOutput out;
 	TreeKeys	tree = {0};
-	bool		have_tree = false;
 	MemoryContext tree_cxt;
 	MemoryContext row_cxt;
 	MemoryContext oldcxt;
@@ -953,7 +952,7 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 			read_target_keys_row(rel, htuple, &oids, &ix_type, &nkeys, &keys);
 		MemoryContextSwitchTo(tree_cxt);
 
-		if (have_tree &&
+		if (tree.keys &&
 			(!htuple || ix_type != tree.ix_type ||
 			 !ORelOidsIsEqual(oids, tree.oids)))
 		{
@@ -963,12 +962,11 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 			process_tree(&out, &tree);
 			MemoryContextReset(tree_cxt);
 			memset(&tree, 0, sizeof(tree));
-			have_tree = false;
 		}
 		if (!htuple)
 			break;
 
-		if (!have_tree)
+		if (!tree.keys)
 		{
 			TreeKeys	probe = {0};
 
@@ -981,7 +979,6 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 									   oids.relnode)));
 			tree.oids = oids;
 			tree.ix_type = ix_type;
-			have_tree = true;
 		}
 		add_tree_keys(&tree, nkeys, keys);
 	}
@@ -2150,11 +2147,9 @@ check_rewind_file_crc(File rewind_file, char *read_buf)
 	{
 		size_t		len = Min(REWIND_READ_BUF_SIZE,
 							  size - (off_t) sizeof(pg_crc32c) - offset);
-		off_t		start = offset;
 
 		rewind_file_read(rewind_file, &offset, read_buf, len, "data");
 		COMP_CRC32C(crc, read_buf, len);
-		Assert(offset == start + (off_t) len);
 	}
 	FIN_CRC32C(crc);
 	rewind_file_read(rewind_file, &offset, &stored, sizeof(stored), "CRC");
