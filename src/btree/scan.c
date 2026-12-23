@@ -147,7 +147,6 @@ struct BTreeSeqScan
 	bool		haveLastLeafKey;
 	OFixedKey	lastLeafKey;
 	bool		iterSkipKey;
-	OFixedKey	iterSkipKeyVal;
 
 	bool		initialized;
 	bool		checkpointNumberSet;
@@ -230,7 +229,7 @@ struct BTreeSeqScan
 	 * returned.  The iterator outlives scan_make_iterator()'s stack frame, so
 	 * the start key must live in the scan struct, not on that frame.
 	 */
-	OFixedKey	iterKeyLow;
+	OFixedKey	iterStart;
 	bool		firstPageIsLoaded;
 
 	/* Parallel index scan range filter */
@@ -279,7 +278,7 @@ struct BTreeSeqScan
 static dlist_head listOfScans = DLIST_STATIC_INIT(listOfScans);
 
 static void release_seq_scan_registration(BTreeSeqScan *scan);
-static void scan_make_iterator(BTreeSeqScan *scan, OTuple startKey, OTuple keyRangeHigh);
+static void scan_make_iterator(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple keyRangeHigh);
 static bool get_prev_downlink_parallel(BTreeSeqScan *scan, uint64 *downlink,
 									   OFixedKey *keyRangeLow, OFixedKey *keyRangeHigh);
 static void get_next_key(BTreeSeqScan *scan, BTreePageItemLocator *intLoc, OFixedKey *nextKey, Page page);
@@ -937,14 +936,19 @@ switch_to_disk_scan(BTreeSeqScan *scan)
 }
 
 /*
- * Make an interator to read the key range from `startKey` to the next
- * downlink or hikey of internal page hikey if we're considering the last
- * downlink.
+ * Read the downlink's [low, high) interval in scan order.  Iterator starts
+ * are inclusive, so a backward scan must skip an exact match on high and
+ * include low at the other end.
  */
 static void
 scan_make_iterator(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple keyRangeHigh)
 {
 	MemoryContext mctx;
+	bool		backward = scan->scanDir == BackwardScanDirection;
+	OTuple		start = backward ? keyRangeHigh : keyRangeLow;
+
+	if (backward)
+		scan->iterSkipKey = !O_TUPLE_IS_NULL(start);
 
 	/*
 	 * The iterator has to live as long as the scan does, so it goes into the
@@ -955,28 +959,25 @@ scan_make_iterator(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple keyRangeHigh)
 	 * context, where the scan's caller expects them.
 	 */
 	mctx = MemoryContextSwitchTo(btree_seqscan_context);
-	if (!O_TUPLE_IS_NULL(keyRangeLow))
+	if (!O_TUPLE_IS_NULL(start))
 	{
 		/*
-		 * keyRangeLow is a by-value parameter on our stack, but the iterator
-		 * keeps the start-key pointer for its whole lifetime (see
-		 * iterKeyLow). Persist it in the scan struct and hand the iterator
-		 * that durable copy.
+		 * The iterator retains the start-key pointer across calls.
 		 */
-		copy_fixed_key(scan->desc, &scan->iterKeyLow, keyRangeLow);
-		scan->iter = o_btree_iterator_create(scan->desc, &scan->iterKeyLow.tuple,
+		copy_fixed_key(scan->desc, &scan->iterStart, start);
+		scan->iter = o_btree_iterator_create(scan->desc, &scan->iterStart.tuple,
 											 BTreeKeyNonLeafKey,
-											 &scan->oSnapshot, ForwardScanDirection);
+											 &scan->oSnapshot, scan->scanDir);
 	}
 	else
 		scan->iter = o_btree_iterator_create(scan->desc, NULL, BTreeKeyNone,
-											 &scan->oSnapshot, ForwardScanDirection);
+											 &scan->oSnapshot, scan->scanDir);
 	MemoryContextSwitchTo(mctx);
 	o_btree_iterator_set_tuple_ctx(scan->iter, scan->mctx);
 
 	BTREE_PAGE_LOCATOR_SET_INVALID(&scan->leafLoc);
 	scan->haveHistImg = false;
-	scan->iterEnd = keyRangeHigh;
+	scan->iterEnd = backward ? keyRangeLow : keyRangeHigh;
 
 	/*
 	 * The iterator produces tuples directly; the partial leaf image (if any)
@@ -2856,34 +2857,38 @@ btree_seq_scan_get_tuple_from_iterator(BTreeSeqScan *scan,
 									   BTreeLocationHint *hint)
 {
 	OTuple		result;
+	bool		backward = scan->scanDir == BackwardScanDirection;
 
 	while (true)
 	{
 		if (!O_TUPLE_IS_NULL(scan->iterEnd))
 			result = o_btree_iterator_fetch(scan->iter, tupleCsn,
 											&scan->iterEnd, BTreeKeyNonLeafKey,
-											false, hint);
+											backward, hint);
 		else
 			result = o_btree_iterator_fetch(scan->iter, tupleCsn,
 											NULL, BTreeKeyNone,
 											false, hint);
 
-		/*
-		 * When a partial-read fallback resumed the scan at (inclusive) the
-		 * last already-emitted key, drop that leading duplicate so count/rows
-		 * aren't doubled.
-		 */
-		if (scan->iterSkipKey && !O_TUPLE_IS_NULL(result) &&
-			o_btree_cmp(scan->desc, &result, BTreeKeyLeafTuple,
-						&scan->iterSkipKeyVal.tuple, BTreeKeyNonLeafKey) <= 0)
-			continue;
+		/* Skip the backward high key or the partial-read resume key. */
+		if (scan->iterSkipKey && !O_TUPLE_IS_NULL(result))
+		{
+			int			cmp = o_btree_cmp(scan->desc, &result, BTreeKeyLeafTuple,
+										  &scan->iterStart.tuple, BTreeKeyNonLeafKey);
+
+			if (backward ? cmp >= 0 : cmp <= 0)
+			{
+				pfree(result.data);
+				continue;
+			}
+		}
 		scan->iterSkipKey = false;
 
 		/*
 		 * The iterator covers the key range of a downlink, which may stick
 		 * out of the scan's qualification range just like a leaf read
-		 * directly.  Skip what is before the range and finish the scan past
-		 * it, as btree_seq_scan_getnext_internal() does for a leaf.
+		 * directly.  An unordered scan may still have qualifying disk pages
+		 * after this iterator passes the range.
 		 */
 		if (!O_TUPLE_IS_NULL(result) &&
 			scan->scanRange && !scan->pageFullyInRange)
@@ -2899,7 +2904,7 @@ btree_seq_scan_get_tuple_from_iterator(BTreeSeqScan *scan,
 			{
 				pfree(result.data);
 				O_TUPLE_SET_NULL(result);
-				scan->status = BTreeSeqScanFinished;
+				(void) seq_scan_past_range(scan);
 			}
 		}
 		break;
@@ -3236,8 +3241,6 @@ btree_seq_scan_getnext_internal(BTreeSeqScan *scan, MemoryContext mctx,
 			if (scan->haveLastLeafKey)
 			{
 				resumeLow = scan->lastLeafKey.tuple;
-				copy_fixed_key(scan->desc, &scan->iterSkipKeyVal,
-							   scan->lastLeafKey.tuple);
 				scan->iterSkipKey = true;
 			}
 			else
