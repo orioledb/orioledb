@@ -156,6 +156,50 @@ class ParallelOrderedScanTest(BaseTest):
 		                 "SELECT orioledb_tbl_check('o_ord'::regclass)")[0][0],
 		    True)
 
+	def test_iterator_range_after_eviction(self):
+		# Keep the parallel plan but let the leader do all the work.  Another
+		# worker could otherwise consume the disk pages left by the leader.
+		node = self.node
+		node.stop()
+		node.append_conf(
+		    'postgresql.conf', "max_parallel_workers = 0\n"
+		    "orioledb.debug_disable_pools_limit = true\n"
+		    "orioledb.main_buffers = 2MB\n")
+		node.start()
+		self._load()
+		for desc, event, warm in [(False, 'step_down', HI),
+		                          (True, 'scan_disk_page', LO)]:
+			with self.subTest(
+			    desc=desc), node.connect() as con, node.connect() as ctl:
+				self._scan_setup(con)
+				query = (
+				    f"SELECT id FROM o_ord WHERE id BETWEEN {LO} AND {HI} "
+				    f"AND {FILTER}")
+				if desc:
+					query += " ORDER BY id DESC"
+				plan = "\n".join(r[0] for r in con.execute("EXPLAIN " + query))
+				self.assertIn("Parallel Custom Scan", plan)
+				self.assertEqual("Gather Merge" in plan, desc)
+
+				# Warm only the last leaf in scan order.  Evict it after the
+				# scan copies its downlink so it must use the iterator there.
+				self._evict()
+				node.execute('postgres',
+				             f"SELECT id FROM o_ord WHERE id = {warm}")
+				ctl.execute(f"SELECT pg_stopevent_set('{event}', 'true')")
+				scan = ThreadQueryExecutor(con, query)
+				scan.start()
+				try:
+					self._wait_any_parked(ctl, event)
+					self._evict()
+				finally:
+					ctl.execute(f"SELECT pg_stopevent_reset('{event}')")
+				rows = [r[0] for r in scan.join()]
+				if desc:
+					self.assertEqual(rows, list(range(HI, LO - 1, -1)))
+				else:
+					self.assertEqual(sorted(rows), list(range(LO, HI + 1)))
+
 	# --- scenarios ----------------------------------------------------------
 
 	# Backward scan parked on the first on-disk leaf; concurrent inserts into the
