@@ -68,6 +68,16 @@ typedef struct OScanState
 	BTreeIterator *iterator;
 	/* rows from o_btree_iterator_fetch_batch() */
 	BTreeIteratorBatch batch;
+
+	/*
+	 * Set by o_exec_fetch() to have o_iterate_index() stop once it starts a
+	 * new key range, before fetching from it, so that the range's rows can
+	 * come as a batch; rangeStarted says it did.
+	 */
+	bool		rangeStartOnly;
+	bool		rangeStarted;
+	/* The rows of the current key range end with the batch */
+	bool		rangeEndsWithBatch;
 	List	   *indexQuals;
 	/* used only by direct modify functions */
 	CmdType		cmd;
