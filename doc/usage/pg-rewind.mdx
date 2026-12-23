@@ -1,0 +1,63 @@
+---
+id: pg-rewind
+sidebar_label: Resynchronizing with pg_rewind
+---
+
+# Resynchronizing a former primary with `pg_rewind`
+
+After a failover, the old primary may have written changes the new primary
+never received.  `pg_rewind` turns it into a standby of the new primary
+without copying the whole cluster.  For heap tables it copies the blocks the
+old primary changed.  For OrioleDB tables, whose data lives in
+`orioledb_data/`, the `pg_rewind_orioledb` plugin does the same at the row
+level: it collects the keys of the rows the old primary changed after the
+last common checkpoint, asks the new primary for its version of those rows,
+and the rewound server applies them when it starts.
+
+## Requirements
+
+* The patched PostgreSQL `pg_rewind`, which loads plugins with
+  `-e`/`--extension`.
+* The old primary (the target) is shut down cleanly.
+* The new primary (the source) is running, and `pg_rewind` connects to a
+  database where `CREATE EXTENSION orioledb` was run: put `dbname=` in the
+  connection string.  With `--source-pgdata` instead of `--source-server` the
+  OrioleDB files are copied in full.
+* The role `pg_rewind` connects as can run `pg_rewind` (see the PostgreSQL
+  documentation) and, in addition, can create a temporary table and execute
+  `orioledb_pg_rewind_new_row_versions(oid)`,
+  `orioledb_pg_rewind_divergence_keys(pg_lsn)` and
+  `orioledb_pg_rewind_divergence_timeline(pg_lsn)`.  These functions are
+  revoked from `PUBLIC`; grant `EXECUTE` on them to a non-superuser role.
+* The rewound server can read the source's WAL from the last common
+  checkpoint, through streaming or `restore_command`, as with heap tables.
+
+## Running it
+
+```bash
+pg_rewind --extension pg_rewind_orioledb.so \
+    --target-pgdata "$PGDATA" \
+    --source-server "host=new-primary dbname=postgres user=rewind"
+```
+
+Then configure the target as a standby of the source and start it.  It applies
+the source's rows before it replays WAL; the log shows `orioledb rewind
+started` and `orioledb rewind ended`.  `--dry-run` reads the target's WAL and
+checks the keys described below, but neither asks the source for rows nor
+writes anything to the target.
+
+## Transactions in progress at the failover
+
+A promotion rolls back the transactions still in progress, which the old
+primary may have committed afterwards.  The promoted server logs the keys of
+the rows it rolled back to WAL, and `pg_rewind` reads them from the source,
+or from the archive with `--restore-target-wal` if the source no longer has
+that WAL.  If they are missing (the promoted server crashed before it logged
+them, or could not write them, which it reports with a warning),
+`pg_rewind` refuses to rewind: make a fresh copy of the source instead.
+
+## Upgrading
+
+Every promotion writes an OrioleDB WAL record that older OrioleDB versions do
+not know.  Upgrade the standbys before the primary, as for any change of the
+WAL format, so that no standby receives the record from a newer primary.

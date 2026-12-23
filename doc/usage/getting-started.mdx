@@ -290,7 +290,7 @@ CREATE INDEX blog_post_title_idx ON blog_post USING btree(title) with (orioledb_
 
 OrioleDB is currently in the development stage. Therefore it has the following temporary limitations.
 
-1.  `pg_rewind` copies OrioleDB tables completely. Shortly OrioleDB will implement incremental copying of OrioleDB tables using `pg_rewind`.
+1.  `pg_rewind` needs the `pg_rewind_orioledb` plugin to resynchronize OrioleDB tables, see [Resynchronizing with pg_rewind](./pg-rewind.mdx).
 2.  OrioleDB supports parallel sequential scan, parallel index scan and parallel bitmap heap scan, but not other types of scan.
 3.  OrioleDB doesn't support prepared transactions.
 4.  OrioleDB support of non-btree indexes is experimental yet.

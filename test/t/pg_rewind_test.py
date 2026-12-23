@@ -799,3 +799,187 @@ class PgRewindTest(PgRewindBase):
 					    master.execute("""
                             SELECT * FROM test_table WHERE x = %d
                         """ % (i + 1))[0], replica_rows[i - 20])
+
+	def test_pg_rewind_source_default_am_orioledb(self):
+		"""
+        default_table_access_method = orioledb on the source must not turn the
+        table of the target's keys into an OrioleDB table, which the source
+        cannot read them from.
+        """
+		replica_sql, master_sql = self.divergence_sql('o_test')
+		replica_sql += [
+		    "ALTER SYSTEM SET default_table_access_method = 'orioledb'",
+		    "SELECT pg_reload_conf()"
+		]
+		self.check_diverged_rows(self.create_table_sql('o_test', 1000),
+		                         replica_sql, master_sql)
+
+	def test_pg_rewind_source_error(self):
+		"""
+        An error of the source fails pg_rewind instead of leaving the target
+        with its own rows: here the source cannot lock a table it reads.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 100))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				master.safe_psql("UPDATE o_test SET val = 'master'")
+				replica.safe_psql("ALTER SYSTEM SET lock_timeout = '100ms'")
+				replica.safe_psql("SELECT pg_reload_conf()")
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				with replica.connect() as con:
+					con.begin()
+					con.execute("LOCK TABLE o_test IN ACCESS EXCLUSIVE MODE")
+					_, _, err = self.pg_rewind_master(master,
+					                                  replica.port,
+					                                  'origin',
+					                                  expect_error=True)
+					con.rollback()
+				self.assertIn('lock timeout', err.decode())
+				self.assertFalse(
+				    os.path.exists(
+				        os.path.join(master.data_dir, 'orioledb_data',
+				                     'rewind')))
+
+	def test_pg_rewind_non_leading_primary_key(self):
+		"""
+        The primary key is not the leading columns of the table: the source
+        makes the keys of the target's tuples.
+        """
+		setup = """
+            CREATE TABLE o_test (val text, pad text, a int, b text,
+                                 PRIMARY KEY (b, a)) USING orioledb;
+            INSERT INTO o_test SELECT 'orig', repeat('x', 60), i, 'k' || i
+                FROM generate_series(1, 1000) i;
+        """
+		self.check_diverged_rows(
+		    setup, ["UPDATE o_test SET val = 'replica' WHERE a % 100 = 0"], [
+		        "UPDATE o_test SET val = 'master', pad = 'p' "
+		        "WHERE a % 100 = 1", "DELETE FROM o_test WHERE a % 100 = 2",
+		        "INSERT INTO o_test SELECT 'new', 'p', i, 'k' || i "
+		        "FROM generate_series(2001, 2010) i"
+		    ])
+
+	def test_pg_rewind_bridged_index(self):
+		"""
+        A table with a bridged index: its tuples start with the bridge ctid.
+        VACUUM on the target erases bridge entries the source still has.
+        """
+		setup = """
+            CREATE TABLE o_test (id int PRIMARY KEY, val text, arr int[])
+                USING orioledb WITH (index_bridging = true);
+            CREATE INDEX o_test_gin ON o_test USING gin (arr);
+            INSERT INTO o_test SELECT i, 'orig', ARRAY[i, i + 1]
+                FROM generate_series(1, 1000) i;
+        """
+		self.check_diverged_rows(
+		    setup, ["UPDATE o_test SET val = 'replica' WHERE id % 100 = 0"], [
+		        "UPDATE o_test SET val = 'master' WHERE id % 100 = 1",
+		        "DELETE FROM o_test WHERE id % 10 = 0", "VACUUM o_test"
+		    ])
+
+	def test_pg_rewind_primary_key_update(self):
+		"""
+        An update of the primary key is logged as a reinsert with the old
+        key: the row under the old key comes back.
+        """
+		replica_sql, _ = self.divergence_sql('o_test')
+		self.check_diverged_rows(
+		    self.create_table_sql('o_test', 1000), replica_sql,
+		    ["UPDATE o_test SET id = id + 100000 WHERE id % 100 = 5"])
+
+	def test_pg_rewind_replica_identity_full(self):
+		"""
+        Updates and deletes of a REPLICA IDENTITY FULL table carry whole old
+        tuples.
+        """
+		replica_sql, _ = self.divergence_sql('o_test')
+		self.check_diverged_rows(
+		    self.create_table_sql('o_test', 1000) +
+		    "ALTER TABLE o_test REPLICA IDENTITY FULL;",
+		    replica_sql, [
+		        "UPDATE o_test SET val = 'master' WHERE id % 100 = 1",
+		        "UPDATE o_test SET id = id + 100000 WHERE id % 100 = 3",
+		        "DELETE FROM o_test WHERE id % 100 = 2"
+		    ],
+		    conf={'wal_level': 'logical'})
+
+	def test_pg_rewind_extension_in_other_database(self):
+		"""
+        The extension is not in the database pg_rewind connects to: a clear
+        error.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('replica')")
+				master.safe_psql("CREATE DATABASE db2")
+				master.safe_psql("CREATE EXTENSION orioledb", dbname='db2')
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				master.stop()
+				_, _, err = self.pg_rewind_master(master,
+				                                  replica.port,
+				                                  'origin',
+				                                  expect_error=True)
+				self.assertIn(
+				    'the OrioleDB extension is not installed in database '
+				    '"postgres"', err.decode())
+
+	def test_pg_rewind_dry_run(self):
+		"""
+        --dry-run neither asks the source for rows nor writes the rewind file.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica_sql, master_sql = self.divergence_sql('o_test')
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 100))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				self.run_sql(replica, replica_sql)
+				self.run_sql(master, master_sql)
+				master.stop()
+				params = [
+				    get_bin_path("pg_rewind"), "-e",
+				    f"pg_rewind_orioledb.{self.dlsuffix()}", "--dry-run",
+				    "--target-pgdata", master.data_dir, "--source-server",
+				    f"port={replica.port} dbname={default_dbname()}"
+				]
+				p = subprocess.run(params, capture_output=True)
+				self.assertEqual(p.returncode, 0, p.stderr.decode())
+				self.assertFalse(
+				    os.path.exists(
+				        os.path.join(master.data_dir, 'orioledb_data',
+				                     'rewind')))
+				with open(replica.pg_log_file) as f:
+					self.assertNotIn('target_keys', f.read())

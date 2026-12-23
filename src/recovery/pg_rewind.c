@@ -1,12 +1,12 @@
 /*-------------------------------------------------------------------------
  *
- * rewind.c
+ * pg_rewind.c
  *		Routines for pg_rewind support.
  *
- * Copyright (c) 2017-2021, Oriole DB Inc.
+ * Copyright (c) 2026, Oriole DB Inc.
  *
  * IDENTIFICATION
- *	  contrib/orioledb/src/pg_rewind.c
+ *	  contrib/orioledb/src/recovery/pg_rewind.c
  *
  *-------------------------------------------------------------------------
  */
@@ -20,12 +20,15 @@
 
 #include "btree/io.h"
 #include "btree/iterator.h"
+#include "catalog/o_tables.h"
 #include "catalog/sys_trees.h"
 #include "checkpoint/control.h"
 #include "recovery/internal.h"
+#include "recovery/pg_rewind_format.h"
 #include "recovery/recovery.h"
 #include "recovery/wal.h"
 #include "tableam/descr.h"
+#include "tuple/format.h"
 #include "tuple/toast.h"
 
 #include "access/heapam.h"
@@ -35,6 +38,7 @@
 #include "access/xloginsert.h"
 #include "access/xlogrecovery.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_am_d.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -42,8 +46,10 @@
 #include "port/pg_bswap.h"
 #include "port/pg_crc32c.h"
 #include "storage/fd.h"
+#include "utils/memutils.h"
 #include "utils/pg_lsn.h"
 #include "utils/stopevent.h"
+#include "utils/tuplestore.h"
 
 #define O_REWIND_FOUND '\1'
 #define O_REWIND_NOT_FOUND '\0'
@@ -52,27 +58,21 @@ PG_FUNCTION_INFO_V1(orioledb_pg_rewind_new_row_versions);
 
 typedef struct KeyArrayElement
 {
+	uint8		flags;			/* REWIND_KEY_INDEX_GONE only, once made a key */
 	uint8		tupleFormatFlags;
 	uint32		dataLength;
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } KeyArrayElement;
 
-typedef struct IteratorStackItem
-{
-	OXid		oxid;
-	uint8		deleted;
-	uint8		formatFlags;
-	uint32		len;
-	char	   *data;
-}			IteratorStackItem;
-
-typedef struct TableRow
+/* A tree of the target_keys table and its keys */
+typedef struct TreeKeys
 {
 	ORelOids	oids;
 	OIndexType	ix_type;
+	KeyArrayElement **keys;
 	uint32		nkeys;
-	bytea	   *keys;
-} TableRow;
+	uint32		allocated;
+} TreeKeys;
 
 typedef struct KeyIterator
 {
@@ -90,6 +90,17 @@ typedef struct RevivedIndices
 	uint32		nkeys;
 	uint32		allocated;
 } RevivedIndices;
+
+/*
+ * The answer of orioledb_pg_rewind_new_row_versions() goes out as rows of
+ * about REWIND_OUTPUT_CHUNK bytes: a single bytea could not hold it.  The
+ * pieces make one stream.
+ */
+typedef struct RewindOutput
+{
+	StringInfoData buf;
+	ReturnSetInfo *rsinfo;
+} RewindOutput;
 
 static BTreeDescr *cmp_tree_desc;
 
@@ -118,6 +129,26 @@ appendHton64StringInfo(StringInfo str, uint64 data)
 }
 
 static void
+rewind_output_flush(RewindOutput *out, bool force)
+{
+	bytea	   *piece;
+	Datum		value;
+	bool		isnull = false;
+
+	if (out->buf.len == 0 || (!force && out->buf.len < REWIND_OUTPUT_CHUNK))
+		return;
+
+	piece = (bytea *) palloc(VARHDRSZ + out->buf.len);
+	SET_VARSIZE(piece, VARHDRSZ + out->buf.len);
+	memcpy(VARDATA(piece), out->buf.data, out->buf.len);
+	value = PointerGetDatum(piece);
+	tuplestore_putvalues(out->rsinfo->setResult, out->rsinfo->setDesc,
+						 &value, &isnull);
+	pfree(piece);
+	resetStringInfo(&out->buf);
+}
+
+static void
 append_tuple(StringInfo str, uint8 formatFlags, Pointer data,
 			 uint32 tup_len, uint8 *deleted)
 {
@@ -143,43 +174,109 @@ key_array_cmp(const void *p1, const void *p2)
 					   (void *) &key_tup2, BTreeKeyNonLeafKey);
 }
 
-static TableRow *
-table_next_row(Relation rel, TableScanDesc scan)
+static KeyArrayElement *
+make_key_element(uint8 flags, uint8 formatFlags, Pointer data, uint32 len)
 {
-	HeapTuple	htuple;
-	static TableRow row;
-	TableRow   *result = NULL;
+	KeyArrayElement *key = palloc(offsetof(KeyArrayElement, data) + len);
 
-	htuple = heap_getnext(scan, ForwardScanDirection);
-	if (htuple)
+	key->flags = flags;
+	key->tupleFormatFlags = formatFlags;
+	key->dataLength = len;
+	memcpy(key->data, data, len);
+	return key;
+}
+
+/*
+ * Reads a row of the target_keys table the plugin filled, see
+ * libpq_send_key_map() there.  Nothing the plugin sent is trusted.
+ */
+static void
+read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
+					 OIndexType *ix_type, int32 *nkeys, bytea **keys)
+{
+	bool		isnull[7];
+	Datum		values[7];
+	int			i;
+
+	if (RelationGetDescr(rel)->natts != 7)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("the table of the target's keys must have 7 columns")));
+	heap_deform_tuple(htuple, RelationGetDescr(rel), values, isnull);
+	for (i = 0; i < 7; i++)
 	{
-		bool		isnull;
-		Datum		attr;
-
-		result = &row;
-		attr = heap_getattr(htuple, 1, rel->rd_att, &isnull);
-		result->ix_type = DatumGetInt32(attr);
-
-		attr = heap_getattr(htuple, 2, rel->rd_att, &isnull);
-		result->oids.datoid = DatumGetObjectId(attr);
-
-		attr = heap_getattr(htuple, 3, rel->rd_att, &isnull);
-		result->oids.reloid = DatumGetObjectId(attr);
-
-		attr = heap_getattr(htuple, 4, rel->rd_att, &isnull);
-		result->oids.relnode = DatumGetObjectId(attr);
-
-		attr = heap_getattr(htuple, 5, rel->rd_att, &isnull);
-		result->oids.spcoid = DatumGetObjectId(attr);
-
-		attr = heap_getattr(htuple, 6, rel->rd_att, &isnull);
-		result->nkeys = DatumGetUInt32(attr);
-
-		attr = heap_getattr(htuple, 7, rel->rd_att, &isnull);
-		result->keys = DatumGetByteaP(attr);
+		if (isnull[i])
+			ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+							errmsg("column %d of the target's keys is null",
+								   i + 1)));
 	}
+	*ix_type = DatumGetInt32(values[0]);
+	oids->datoid = DatumGetObjectId(values[1]);
+	oids->reloid = DatumGetObjectId(values[2]);
+	oids->relnode = DatumGetObjectId(values[3]);
+	oids->spcoid = DatumGetObjectId(values[4]);
+	*nkeys = DatumGetInt32(values[5]);
+	*keys = DatumGetByteaPP(values[6]);
 
-	return result;
+	if (*ix_type < oIndexInvalid || *ix_type > oIndexExclusion)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid tree type %d in the target's keys",
+							   *ix_type)));
+	if (IS_SYS_TREE_OIDS(*oids) &&
+		(oids->relnode < 1 || oids->relnode > SYS_TREES_NUM ||
+		 sys_tree_get_storage_type(oids->relnode) != BTreeStoragePersistence))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid system tree %u in the target's keys",
+							   oids->relnode)));
+	if (*nkeys <= 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid number of keys %d in the target's keys",
+							   *nkeys)));
+}
+
+/* Appends the nkeys keys of a target_keys row to tree.  */
+static void
+add_tree_keys(TreeKeys *tree, int32 nkeys, bytea *keys)
+{
+	char	   *ptr = VARDATA_ANY(keys);
+	char	   *end = ptr + VARSIZE_ANY_EXHDR(keys);
+	int32		i;
+
+	for (i = 0; i < nkeys; i++)
+	{
+		uint8		flags;
+		uint8		formatFlags;
+		uint32		len;
+
+		if (end - ptr < (ptrdiff_t) REWIND_KEY_HEADER_SIZE)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("the target's keys are truncated")));
+		flags = *(uint8 *) ptr++;
+		formatFlags = *(uint8 *) ptr++;
+		memcpy(&len, ptr, sizeof(len));
+		len = pg_ntoh32(len);
+		ptr += sizeof(len);
+		if ((flags & ~REWIND_KEY_FLAGS_MASK) != 0 || len == 0 ||
+			len > O_BTREE_MAX_TUPLE_SIZE || end - ptr < (ptrdiff_t) len)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("invalid key in the target's keys: flags %u, length %u",
+								   flags, len)));
+
+		if (tree->nkeys == tree->allocated)
+		{
+			tree->allocated = tree->allocated ? tree->allocated * 2 : 64;
+			tree->keys = tree->keys ?
+				repalloc_huge(tree->keys,
+							  sizeof(KeyArrayElement *) * tree->allocated) :
+				palloc_extended(sizeof(KeyArrayElement *) * tree->allocated,
+								MCXT_ALLOC_HUGE);
+		}
+		tree->keys[tree->nkeys++] = make_key_element(flags, formatFlags,
+													 ptr, len);
+		ptr += len;
+	}
+	if (ptr != end)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("the target's keys have trailing bytes")));
 }
 
 static int
@@ -188,12 +285,13 @@ fill_descrs(ORelOids oids, OIndexType ix_type,
 {
 	int			sys_tree_num = -1;
 
+	*descr = NULL;
+	*indexDescr = NULL;
 	if (IS_SYS_TREE_OIDS(oids))
 		sys_tree_num = oids.relnode;
 
 	if (sys_tree_num > 0)
 	{
-		*descr = NULL;
 		Assert(sys_tree_get_storage_type(sys_tree_num) ==
 			   BTreeStoragePersistence);
 	}
@@ -205,7 +303,6 @@ fill_descrs(ORelOids oids, OIndexType ix_type,
 	}
 	else
 	{
-		*descr = NULL;
 		*indexDescr = o_fetch_index_descr(oids, ix_type,
 										  false, NULL);
 	}
@@ -213,45 +310,88 @@ fill_descrs(ORelOids oids, OIndexType ix_type,
 	return sys_tree_num;
 }
 
-static KeyArrayElement **
-create_key_array(uint32 nkeys, size_t extension_size, char **ptr)
+/*
+ * Turns the keys of a tree into keys of the source's tree.  The target's WAL
+ * holds whole tuples for inserts and updates, and only the item pointer for
+ * bridge index erases: make their keys with the source's definition of the
+ * tree.  A tree the target created after the divergence point may have the
+ * same oids as a different tree of the source; the plugin does not send the
+ * keys of such trees, see mark_target_created().  The lengths are checked so
+ * that a key of another definition stops here rather than being compared.
+ */
+static void
+make_tree_keys(TreeKeys *tree, BTreeDescr *td, OIndexDescr *indexDescr)
 {
-	int			i;
-	KeyArrayElement **key_array;
+	uint32		i;
 
-	key_array = palloc0(sizeof(KeyArrayElement *) * nkeys);
-	for (i = 0; i < nkeys; i++)
+	for (i = 0; i < tree->nkeys; i++)
 	{
-		uint32		keyLength;
-		uint8		tupleFormatFlags;
-		uint32		u32data;
+		KeyArrayElement *elem = tree->keys[i];
+		OTuple		tup = {.formatFlags = elem->tupleFormatFlags,
+		.data = elem->data};
+		OTuple		key;
+		bool		allocated = false;
 
-		memcpy(&tupleFormatFlags, *ptr, sizeof(uint8));
-		*ptr += sizeof(uint8);
+		if (elem->flags & REWIND_KEY_BRIDGE_IPTR)
+		{
+			Datum		value;
+			bool		isnull = false;
+			ItemPointerData iptr;
 
-		memcpy(&u32data, *ptr, sizeof(uint32));
-		keyLength = pg_ntoh32(u32data);
-		*ptr += sizeof(uint32);
+			if (indexDescr == NULL || td->type != oIndexBridge ||
+				elem->dataLength != sizeof(ItemPointerData))
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("invalid bridge index key in the target's keys")));
+			memcpy(&iptr, elem->data, sizeof(iptr));
+			value = ItemPointerGetDatum(&iptr);
+			key = o_form_tuple(indexDescr->nonLeafTupdesc,
+							   &indexDescr->nonLeafSpec, 0, &value, &isnull,
+							   NULL);
+			allocated = true;
+		}
+		else
+		{
+			/*
+			 * A delete carries a key, or the whole tuple if the tree logs
+			 * deletes so (REPLICA IDENTITY FULL, deleteLogFullTuple of some
+			 * system trees): the plugin cannot tell them apart.  A key is
+			 * shorter than a tuple of the same row.
+			 */
+			bool		is_tuple = (elem->flags & REWIND_KEY_TUPLE) != 0;
 
-		keyLength += extension_size;
+			if (!is_tuple && o_btree_len(td, tup, OKeyLength) == elem->dataLength)
+			{
+				elem->flags &= REWIND_KEY_INDEX_GONE;
+				continue;
+			}
+			if (o_btree_len(td, tup, OTupleLength) != elem->dataLength)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("key of tree (%u, %u, %u) in the target's keys "
+									   "does not match the source's definition",
+									   td->oids.datoid, td->oids.reloid,
+									   td->oids.relnode),
+								errdetail("The key has %u bytes.",
+										  elem->dataLength)));
+			key = o_btree_tuple_make_key(td, tup, NULL, true, &allocated);
+		}
 
-		key_array[i] = palloc0(offsetof(KeyArrayElement, data) +
-							   keyLength);
-		key_array[i]->tupleFormatFlags = tupleFormatFlags;
-		key_array[i]->dataLength = keyLength;
-		memcpy(&key_array[i]->data, *ptr, keyLength);
-		*ptr += keyLength;
+		tree->keys[i] = make_key_element(elem->flags & REWIND_KEY_INDEX_GONE,
+										 key.formatFlags, key.data,
+										 o_btree_len(td, key, OKeyLength));
+		if (allocated)
+			pfree(key.data);
+		pfree(elem);
 	}
-
-	return key_array;
 }
 
 static uint32
 sort_key_array(KeyArrayElement **key_array, uint32 nkeys)
 {
 	uint32		i,
-				dst,
-				new_nkeys;
+				dst;
+
+	if (nkeys == 0)
+		return 0;
 
 	pg_qsort(key_array, nkeys, sizeof(KeyArrayElement *),
 			 key_array_cmp);
@@ -267,12 +407,12 @@ sort_key_array(KeyArrayElement **key_array, uint32 nkeys)
 		}
 		else
 		{
+			key_array[dst]->flags |= key_array[i]->flags;
 			pfree(key_array[i]);
 		}
 	}
-	new_nkeys = dst + 1;
 
-	return new_nkeys;
+	return dst + 1;
 }
 
 static TupleFetchCallbackResult
@@ -290,17 +430,29 @@ get_tup_oxid_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 	return OTupleFetchMatch;
 }
 
+/*
+ * Appends the whole tree of an index the target may have dropped, if the
+ * source has it.
+ */
 static void
-append_revived_tree(StringInfo str, OIndexChunkKey *ix_key)
+append_revived_tree(RewindOutput *out, OIndexChunkKey *ix_key)
 {
 	OIndexDescr *ix_descr = NULL;
 	BTreeIterator *iter;
 	uint8		deleted = false;
 	OTuple		tup;
-	uint32		ix_nitems;
-	StringInfo	rows_str;
 
+	o_tables_rel_lock(&ix_key->oids, AccessShareLock);
 	ix_descr = o_fetch_index_descr(ix_key->oids, ix_key->type, false, NULL);
+	if (ix_descr == NULL)
+		return;
+
+	appendStringInfoChar(&out->buf, REWIND_LIST_ITEM);
+	appendHton32StringInfo(&out->buf, ix_key->type);
+	appendHton32StringInfo(&out->buf, ix_key->oids.datoid);
+	appendHton32StringInfo(&out->buf, ix_key->oids.reloid);
+	appendHton32StringInfo(&out->buf, ix_key->oids.relnode);
+	appendHton32StringInfo(&out->buf, ix_key->oids.spcoid);
 	o_btree_load_shmem(&ix_descr->desc);
 
 	iter = o_btree_iterator_create(&ix_descr->desc, NULL, BTreeKeyNone,
@@ -308,24 +460,21 @@ append_revived_tree(StringInfo str, OIndexChunkKey *ix_key)
 								   ForwardScanDirection);
 
 	o_btree_iterator_set_callback(iter, get_tup_oxid_callback, &deleted);
-	ix_nitems = 0;
 	tup = o_btree_iterator_fetch(iter, NULL, NULL, BTreeKeyNone, true, NULL);
-	rows_str = makeStringInfo();
 	while (!O_TUPLE_IS_NULL(tup))
 	{
 		int			tup_len = o_btree_len(&ix_descr->desc, tup, OTupleLength);
 
-		ix_nitems++;
-		append_tuple(rows_str, tup.formatFlags, tup.data, tup_len, &deleted);
+		appendStringInfoChar(&out->buf, REWIND_LIST_ITEM);
+		append_tuple(&out->buf, tup.formatFlags, tup.data, tup_len, &deleted);
+		rewind_output_flush(out, false);
 		deleted = false;
+		pfree(tup.data);
 		tup = o_btree_iterator_fetch(iter, NULL, NULL,
 									 BTreeKeyNone, true, NULL);
 	}
-	appendHton32StringInfo(str, ix_nitems);
-	appendBinaryStringInfoNT(str, rows_str->data, rows_str->len);
+	appendStringInfoChar(&out->buf, REWIND_LIST_END);
 	btree_iterator_free(iter);
-	pfree(rows_str->data);
-	pfree(rows_str);
 }
 
 static KeyIterator *
@@ -398,15 +547,16 @@ add_revived_index(RevivedIndices *revived, OIndexChunkKey *ix_key)
 }
 
 /*
- * Appends all the TOAST chunks of a table row the source returns.  The
- * target's WAL has the keys of the chunks the target changed only, so the
- * source's value of a row may have chunks the target lacks, or the target may
- * not have changed the value at all.  The target needs the whole value: it
- * computes the row's secondary index keys from it, see replay_rewind().
+ * Appends all the TOAST chunks of a table row the source returns, right after
+ * the row.  The target's WAL has the keys of the chunks the target changed
+ * only, so the source's value of a row may have chunks the target lacks, or
+ * the target may not have changed the value at all.  The target needs the
+ * whole value: it computes the row's secondary index keys from it, see
+ * replay_rewind().
  */
 static void
-append_row_toast(StringInfo str, uint32 *nrows, BTreeDescr *primary,
-				 OIndexDescr *toast, OTuple row)
+append_row_toast(RewindOutput *out, BTreeDescr *primary, OIndexDescr *toast,
+				 OTuple row)
 {
 	OSnapshot	committed_snapshot = {
 		pg_atomic_read_u64(&TRANSAM_VARIABLES->nextCommitSeqNo),
@@ -438,25 +588,28 @@ append_row_toast(StringInfo str, uint32 *nrows, BTreeDescr *primary,
 									 NULL);
 		if (O_TUPLE_IS_NULL(tup))
 			break;
-		append_tuple(str, tup.formatFlags, tup.data,
+		appendStringInfoChar(&out->buf, REWIND_LIST_ITEM);
+		append_tuple(&out->buf, tup.formatFlags, tup.data,
 					 o_btree_len(&toast->desc, tup, OTupleLength), &deleted);
-		(*nrows)++;
+		rewind_output_flush(out, false);
 		pfree(tup.data);
 	}
+	appendStringInfoChar(&out->buf, REWIND_LIST_END);
 	btree_iterator_free(iter);
 	if (key_allocated)
 		pfree(key.data);
 }
 
 static void
-process_key(StringInfo str, KeyArrayElement *old_key,
+process_key(RewindOutput *out, KeyArrayElement *old_key,
 			KeyIterator *it, BTreeDescr *td, RevivedIndices *revived,
-			OIndexDescr *toast, StringInfo toast_str, uint32 *ntoast)
+			bool is_table, OIndexDescr *toast)
 {
 	bool		found = false;
 	OTuple		old_tup = {.data = old_key->data,
 	.formatFlags = old_key->tupleFormatFlags};
 	int			cmp = -1;
+	StringInfo	str = &out->buf;
 
 	if (O_TUPLE_IS_NULL(it->new_tup))
 		key_iterator_iterate(it);
@@ -477,23 +630,24 @@ process_key(StringInfo str, KeyArrayElement *old_key,
 	if (found)
 	{
 		int			tup_len = o_btree_len(td, it->new_tup, OTupleLength);
+		bool		deleted = it->last_deleted;
 
 		appendStringInfoChar(str, O_REWIND_FOUND);
 		append_tuple(str, it->new_tup.formatFlags, it->new_tup.data, tup_len,
 					 &it->last_deleted);
-		if (toast && !it->last_deleted)
-			append_row_toast(toast_str, ntoast, td, toast, it->new_tup);
-
-		if (IS_SYS_TREE_OIDS(td->oids) &&
-			td->oids.reloid == SYS_TREES_O_INDICES)
+		if (is_table && !deleted)
 		{
-			Pointer		found_ptr = old_key->data + old_key->dataLength -
-				sizeof(uint8);
-			uint8		target_found = *(uint8 *) found_ptr;
-
-			if (!target_found)
-				add_revived_index(revived, (OIndexChunkKey *) old_key->data);
+			if (toast)
+				append_row_toast(out, td, toast, it->new_tup);
+			else
+				appendStringInfoChar(str, REWIND_LIST_END);
 		}
+
+		/* The source has the index, see append_revived_tree() */
+		if (IS_SYS_TREE_OIDS(td->oids) &&
+			td->oids.reloid == SYS_TREES_O_INDICES &&
+			(old_key->flags & REWIND_KEY_INDEX_GONE) && !deleted)
+			add_revived_index(revived, (OIndexChunkKey *) old_key->data);
 		key_iterator_iterate(it);
 	}
 	else
@@ -504,6 +658,7 @@ process_key(StringInfo str, KeyArrayElement *old_key,
 		append_tuple(str, old_key->tupleFormatFlags,
 					 old_key->data, old_key->dataLength, &deleted);
 	}
+	rewind_output_flush(out, false);
 }
 
 /*
@@ -554,19 +709,15 @@ entry_chunknum(int sys_tree_num, Pointer key)
  * it starts, before replaying the source's WAL.  Add the keys of the source's
  * other chunks of every entry that has a key.
  *
- * The keys must be sorted: the chunks of an entry are adjacent.  Returns the
- * new number of keys, they need sorting again.
+ * The keys must be sorted: the chunks of an entry are adjacent.  The new keys
+ * are added at the end, they need sorting again.
  */
-static uint32
-add_entry_chunks(KeyArrayElement ***key_array_ptr, uint32 nkeys,
-				 BTreeDescr *td, int sys_tree_num)
+static void
+add_entry_chunks(TreeKeys *tree, BTreeDescr *td, int sys_tree_num)
 {
-	KeyArrayElement **key_array = *key_array_ptr;
 	size_t		klen = sys_tree_num == SYS_TREES_O_TABLES ?
 		sizeof(OTableChunkKey) : sizeof(OIndexChunkKey);
-	size_t		extra = sys_tree_num == SYS_TREES_O_INDICES ? 1 : 0;
-	uint32		total = nkeys;
-	uint32		allocated = nkeys;
+	uint32		nkeys = tree->nkeys;
 	uint32		i = 0;
 
 	while (i < nkeys)
@@ -582,11 +733,11 @@ add_entry_chunks(KeyArrayElement ***key_array_ptr, uint32 nkeys,
 		OTuple		tup;
 
 		while (end < nkeys &&
-			   same_entry_chunk_key(td, sys_tree_num, key_array[i]->data,
-									key_array[end]->data))
+			   same_entry_chunk_key(td, sys_tree_num, tree->keys[i]->data,
+									tree->keys[end]->data))
 			end++;
 
-		memcpy(&bound, key_array[i]->data, klen);
+		memcpy(&bound, tree->keys[i]->data, klen);
 		if (sys_tree_num == SYS_TREES_O_TABLES)
 			bound.table.chunknum = 0;
 		else
@@ -604,7 +755,7 @@ add_entry_chunks(KeyArrayElement ***key_array_ptr, uint32 nkeys,
 										 true, NULL);
 			if (O_TUPLE_IS_NULL(tup))
 				break;
-			if (!same_entry_chunk_key(td, sys_tree_num, key_array[i]->data,
+			if (!same_entry_chunk_key(td, sys_tree_num, tree->keys[i]->data,
 									  tup.data))
 			{
 				pfree(tup.data);
@@ -614,178 +765,246 @@ add_entry_chunks(KeyArrayElement ***key_array_ptr, uint32 nkeys,
 			chunknum = entry_chunknum(sys_tree_num, tup.data);
 			for (j = i; j < end && !requested; j++)
 				requested = entry_chunknum(sys_tree_num,
-										   key_array[j]->data) == chunknum;
+										   tree->keys[j]->data) == chunknum;
 			if (!requested)
 			{
-				KeyArrayElement *key;
-
-				if (total == allocated)
+				if (tree->nkeys == tree->allocated)
 				{
-					allocated *= 2;
-					key_array = repalloc(key_array,
-										 sizeof(KeyArrayElement *) * allocated);
+					tree->allocated *= 2;
+					tree->keys = repalloc_huge(tree->keys,
+											   sizeof(KeyArrayElement *) *
+											   tree->allocated);
 				}
-				key = palloc0(offsetof(KeyArrayElement, data) + klen + extra);
-				key->tupleFormatFlags = tup.formatFlags;
-				key->dataLength = klen + extra;
-				memcpy(key->data, tup.data, klen);
-
-				/* The same as the keys of the entry, see process_key() */
-				if (extra)
-					key->data[klen] =
-						key_array[i]->data[key_array[i]->dataLength - 1];
-				key_array[total++] = key;
+				/* The same flags as the keys of the entry, see process_key() */
+				tree->keys[tree->nkeys++] =
+					make_key_element(tree->keys[i]->flags, tup.formatFlags,
+									 tup.data, klen);
 			}
 			pfree(tup.data);
 		}
 		btree_iterator_free(iter);
 		i = end;
 	}
-
-	*key_array_ptr = key_array;
-	return total;
 }
 
+/*
+ * Appends the source's version of the rows of a tree that has keys.
+ *
+ *		type and four oids of the tree, found (uint8)
+ *		if found: the number of keys (uint32), then for each key
+ *			found (uint8), deleted (uint8), format flags (uint8), length
+ *			(uint32), the source's row or the target's key if not found;
+ *			a found row of a table tree is followed by the list of its TOAST
+ *			chunks
+ *		for SYS_TREES_O_INDICES: the list of the indexes revived whole, each
+ *			the type and four oids followed by the list of all its rows
+ *
+ * A list is its items, each after REWIND_LIST_ITEM, then REWIND_LIST_END.
+ */
 static void
-process_tree(StringInfo str, TableRow *row)
+process_tree(RewindOutput *out, TreeKeys *tree)
 {
-	int			i;
-	char	   *keys_data_start = VARDATA(row->keys);
-	char	   *ptr = keys_data_start;
-	KeyArrayElement **key_array;
+	uint32		i;
 	KeyIterator *key_iter;
 	BTreeDescr *td;
 	OTableDescr *descr = NULL;
 	OIndexDescr *indexDescr = NULL;
-	int			sys_tree_num = -1;
+	int			sys_tree_num;
 	RevivedIndices revived = {0};
 	OIndexDescr *toast = NULL;
-	StringInfoData toast_str;
-	uint32		ntoast = 0;
+	bool		is_table;
+	StringInfo	str = &out->buf;
 
-	sys_tree_num = fill_descrs(row->oids, row->ix_type,
-							   &descr, &indexDescr);
-	if (sys_tree_num < 0 && row->ix_type == oIndexInvalid && descr)
+	appendHton32StringInfo(str, tree->ix_type);
+	appendHton32StringInfo(str, tree->oids.datoid);
+	appendHton32StringInfo(str, tree->oids.reloid);
+	appendHton32StringInfo(str, tree->oids.relnode);
+	appendHton32StringInfo(str, tree->oids.spcoid);
+
+	/*
+	 * Keep the tree from being dropped or rewritten while it is read.  The
+	 * descriptors are fetched after the lock, which accepts invalidations.
+	 */
+	if (!IS_SYS_TREE_OIDS(tree->oids))
+		o_tables_rel_lock(&tree->oids, AccessShareLock);
+
+	sys_tree_num = fill_descrs(tree->oids, tree->ix_type, &descr, &indexDescr);
+	is_table = sys_tree_num < 0 && tree->ix_type == oIndexInvalid;
+	if (is_table && descr)
 		toast = descr->toast;
-	initStringInfo(&toast_str);
 
-	if (indexDescr || (sys_tree_num > 0))
-	{
-		uint32		nkeys;
-
-		/*
-		 * The last byte of every SYS_TREES_O_INDICES key says whether the
-		 * index may still exist on the target, see process_key().  pg_rewind
-		 * counts it in the key length.
-		 */
-		key_array = create_key_array(row->nkeys, 0, &ptr);
-
-		Assert((ptr - keys_data_start) == (VARSIZE(row->keys) - VARHDRSZ));
-
-		td = sys_tree_num > 0 ? get_sys_tree(sys_tree_num) : &indexDescr->desc;
-
-		/* process_key() walks the tree once, in its key order */
-		cmp_tree_desc = td;
-		nkeys = sort_key_array(key_array, row->nkeys);
-
-		o_btree_load_shmem(td);
-
-		if (sys_tree_num == SYS_TREES_O_TABLES ||
-			sys_tree_num == SYS_TREES_O_INDICES)
-		{
-			nkeys = add_entry_chunks(&key_array, nkeys, td, sys_tree_num);
-			nkeys = sort_key_array(key_array, nkeys);
-		}
-
-		appendStringInfoChar(str, O_REWIND_FOUND);
-		appendHton32StringInfo(str, nkeys);
-
-		key_iter = create_key_iterator(td, key_array[0],
-									   key_array[nkeys - 1]);
-		for (i = 0; i < nkeys; i++)
-		{
-			process_key(str, key_array[i], key_iter, td, &revived,
-						toast, &toast_str, &ntoast);
-			pfree(key_array[i]);
-		}
-		pfree(key_array);
-		free_key_iterator(key_iter);
-
-		/* The TOAST chunks of the table's rows follow its rows */
-		if (sys_tree_num < 0 && row->ix_type == oIndexInvalid)
-		{
-			appendHton32StringInfo(str, ntoast);
-			appendBinaryStringInfoNT(str, toast_str.data, toast_str.len);
-		}
-
-		/*
-		 * The whole trees of the indexes the target may have dropped follow
-		 * all the entries of SYS_TREES_O_INDICES.  The target reads an index
-		 * entry to find its tree, which it can only do when all the chunks of
-		 * the entry are applied.
-		 */
-		if (sys_tree_num == SYS_TREES_O_INDICES)
-		{
-			appendHton32StringInfo(str, revived.nkeys);
-			for (i = 0; i < revived.nkeys; i++)
-			{
-				appendHton32StringInfo(str, revived.keys[i].type);
-				appendHton32StringInfo(str, revived.keys[i].oids.datoid);
-				appendHton32StringInfo(str, revived.keys[i].oids.reloid);
-				appendHton32StringInfo(str, revived.keys[i].oids.relnode);
-				appendHton32StringInfo(str, revived.keys[i].oids.spcoid);
-				append_revived_tree(str, &revived.keys[i]);
-			}
-		}
-	}
-	else
+	if (!indexDescr && sys_tree_num < 0)
 	{
 		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
+		return;
 	}
-	pfree(toast_str.data);
+
+	td = sys_tree_num > 0 ? get_sys_tree(sys_tree_num) : &indexDescr->desc;
+	o_btree_load_shmem(td);
+
+	make_tree_keys(tree, td, indexDescr);
+
+	/* process_key() walks the tree once, in its key order */
+	cmp_tree_desc = td;
+	tree->nkeys = sort_key_array(tree->keys, tree->nkeys);
+
+	if (sys_tree_num == SYS_TREES_O_TABLES ||
+		sys_tree_num == SYS_TREES_O_INDICES)
+	{
+		add_entry_chunks(tree, td, sys_tree_num);
+		tree->nkeys = sort_key_array(tree->keys, tree->nkeys);
+	}
+
+	appendStringInfoChar(str, O_REWIND_FOUND);
+	appendHton32StringInfo(str, tree->nkeys);
+
+	key_iter = create_key_iterator(td, tree->keys[0],
+								   tree->keys[tree->nkeys - 1]);
+	for (i = 0; i < tree->nkeys; i++)
+		process_key(out, tree->keys[i], key_iter, td, &revived,
+					is_table, toast);
+	free_key_iterator(key_iter);
+
+	/*
+	 * The whole trees of the indexes the target may have dropped follow all
+	 * the entries of SYS_TREES_O_INDICES.  The target reads an index entry to
+	 * find its tree, which it can only do when all the chunks of the entry
+	 * are applied.
+	 */
+	if (sys_tree_num == SYS_TREES_O_INDICES)
+	{
+		for (i = 0; i < revived.nkeys; i++)
+			append_revived_tree(out, &revived.keys[i]);
+		appendStringInfoChar(str, REWIND_LIST_END);
+	}
+	rewind_output_flush(out, false);
 }
 
+/*
+ * Returns the source's version of the rows the target's keys name, as pieces
+ * of one stream, see process_tree().  The keys come in a table of
+ * (ix_type, datoid, reloid, relnode, spcoid, nkeys, keys); the keys of a tree
+ * may take several consecutive rows.
+ */
 Datum
 orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 {
-	Oid			reloid = PG_GETARG_OID(0);
+	Oid			reloid;
 	Relation	rel;
 	TableScanDesc scan;
-	TableRow   *row;
-	bytea	   *result;
-	StringInfo	result_str;
+	HeapTuple	htuple;
+	RewindOutput out;
+	TreeKeys	tree = {0};
+	bool		have_tree = false;
+	MemoryContext tree_cxt;
+	MemoryContext row_cxt;
+	MemoryContext oldcxt;
+	HASHCTL		ctl;
+	HTAB	   *done;
+
+	if (PG_ARGISNULL(0))
+		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
+						errmsg("the table of the target's keys is null")));
+	reloid = PG_GETARG_OID(0);
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	out.rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	initStringInfo(&out.buf);
 
 	rel = table_open(reloid, AccessShareLock);
+	if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
+		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
+						errmsg("the table of the target's keys must use the heap access method")));
 	scan = table_beginscan_catalog(rel, 0, NULL);
 
-	result_str = makeStringInfo();
+	/* The trees already processed: the rows of a tree must be consecutive */
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = offsetof(TreeKeys, keys);
+	ctl.entrysize = sizeof(TreeKeys);
+	ctl.hcxt = CurrentMemoryContext;
+	done = hash_create("orioledb rewind trees", 256, &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
 
-	while ((row = table_next_row(rel, scan)) != NULL)
+	tree_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									 "orioledb rewind tree keys",
+									 ALLOCSET_DEFAULT_SIZES);
+	/* The keys of a row are read before the tree before them is processed */
+	row_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									"orioledb rewind keys row",
+									ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(tree_cxt);
+
+	while (true)
 	{
-		Assert(row->nkeys > 0);
+		ORelOids	oids = {0};
+		OIndexType	ix_type = oIndexInvalid;
+		int32		nkeys = 0;
+		bytea	   *keys = NULL;
 
-		appendHton32StringInfo(result_str, row->ix_type);
-		appendHton32StringInfo(result_str, row->oids.datoid);
-		appendHton32StringInfo(result_str, row->oids.reloid);
-		appendHton32StringInfo(result_str, row->oids.relnode);
-		appendHton32StringInfo(result_str, row->oids.spcoid);
+		CHECK_FOR_INTERRUPTS();
+		MemoryContextReset(row_cxt);
+		MemoryContextSwitchTo(row_cxt);
+		htuple = heap_getnext(scan, ForwardScanDirection);
+		if (htuple)
+			read_target_keys_row(rel, htuple, &oids, &ix_type, &nkeys, &keys);
+		MemoryContextSwitchTo(tree_cxt);
 
-		process_tree(result_str, row);
+		if (have_tree &&
+			(!htuple || ix_type != tree.ix_type ||
+			 !ORelOidsIsEqual(oids, tree.oids)))
+		{
+			bool		found;
+
+			(void) hash_search(done, &tree, HASH_ENTER, &found);
+			process_tree(&out, &tree);
+			MemoryContextReset(tree_cxt);
+			memset(&tree, 0, sizeof(tree));
+			have_tree = false;
+		}
+		if (!htuple)
+			break;
+
+		if (!have_tree)
+		{
+			TreeKeys	probe = {0};
+
+			probe.oids = oids;
+			probe.ix_type = ix_type;
+			if (hash_search(done, &probe, HASH_FIND, NULL) != NULL)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("the keys of tree (%u, %u, %u) are not consecutive",
+									   oids.datoid, oids.reloid,
+									   oids.relnode)));
+			tree.oids = oids;
+			tree.ix_type = ix_type;
+			have_tree = true;
+		}
+		add_tree_keys(&tree, nkeys, keys);
 	}
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(tree_cxt);
+	MemoryContextDelete(row_cxt);
+	hash_destroy(done);
+
 	table_endscan(scan);
 	table_close(rel, AccessShareLock);
 
-	result = (bytea *) palloc(VARHDRSZ + result_str->len);
-	SET_VARSIZE(result, VARHDRSZ + result_str->len);
-	memcpy(VARDATA(result), result_str->data, result_str->len);
-	pfree(result_str->data);
-	pfree(result_str);
-	PG_RETURN_BYTEA_P(result);
+	rewind_output_flush(&out, true);
+	pfree(out.buf.data);
+	return (Datum) 0;
 }
 
 #define REWIND_OXID 0
 
+/*
+ * The rows are applied under REWIND_OXID, and the transaction is finished
+ * every so many rows: finishing synchronizes with the recovery workers.  A
+ * crash applies the whole file again, so nothing depends on the batches.
+ */
+#define REWIND_ROWS_PER_OXID 1024
+
 bool		rewind_rows_applying = false;
+static int	rewind_rows_in_oxid = 0;
 
 static void
 start_rewind_oxid(void)
@@ -837,36 +1056,39 @@ apply_rewind_row(OTableDescr *descr, OIndexDescr *indexDescr,
 	}
 }
 
+/* Reads len bytes of the rewind file at *offset, or stops the server */
 static void
-ereport_rewind_error(File rewind_file, OIndexDescr *indexDescr,
-					 int sys_tree_num, char *name)
+rewind_file_read(File rewind_file, off_t *offset, void *buf, size_t len,
+				 const char *what)
 {
-	OIndexType	err_ix_type;
-	ORelOids	err_oids;
+	int			nread = OFileRead(rewind_file, (Pointer) buf, len, *offset,
+								  WAIT_EVENT_DATA_FILE_READ);
 
-	if (indexDescr != NULL)
-	{
-		err_ix_type = indexDescr->desc.type;
-		err_oids = indexDescr->oids;
-	}
-	else
-	{
-		err_ix_type = oIndexPrimary;
-		err_oids.datoid = SYS_TREES_DATOID;
-		err_oids.reloid = sys_tree_num;
-		err_oids.relnode = sys_tree_num;
-	}
-	ereport(FATAL, (errcode_for_file_access(),
-					errmsg("could not read "
-						   "%s for "
-						   "tree (%u %u %u %u) "
-						   "from rewind file %s",
-						   name,
-						   err_ix_type,
-						   err_oids.datoid,
-						   err_oids.reloid,
-						   err_oids.relnode,
-						   FilePathName(rewind_file))));
+	if (nread != (int) len)
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not read %s from rewind file %s at offset "
+							   INT64_FORMAT ": read %d of %zu bytes",
+							   what, FilePathName(rewind_file),
+							   (int64) *offset, nread, len)));
+	*offset += len;
+}
+
+static uint32
+rewind_file_read_u32(File rewind_file, off_t *offset, const char *what)
+{
+	uint32		value;
+
+	rewind_file_read(rewind_file, offset, &value, sizeof(value), what);
+	return pg_ntoh32(value);
+}
+
+static uint8
+rewind_file_read_u8(File rewind_file, off_t *offset, const char *what)
+{
+	uint8		value;
+
+	rewind_file_read(rewind_file, offset, &value, sizeof(value), what);
+	return value;
 }
 
 /* What replay_rewind_row() does with a row, see replay_rewind() */
@@ -878,41 +1100,27 @@ typedef enum
 	REWIND_ROW_INSERT,			/* only insert the source's row */
 } RewindRowMode;
 
+/* Holds an item of the rewind file: a tuple or a key */
+#define REWIND_READ_BUF_SIZE	O_BTREE_MAX_TUPLE_SIZE
+
 static OTuple
 replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 				  OTableDescr *descr, OIndexDescr *indexDescr,
 				  int sys_tree_num, bool add_new, RewindRowMode mode)
 {
-	int			item_header_size = sizeof(uint8) * 2 +
-		sizeof(uint32);
 	uint8		deleted;
 	uint32		item_len;
 	OTuple		rewind_row;
-	uint32		u32data;
 
-	Assert(item_header_size < O_BTREE_MAX_TUPLE_SIZE * 2);
-	if (OFileRead(rewind_file, (Pointer) read_buf,
-				  item_header_size, *offset,
-				  WAIT_EVENT_DATA_FILE_READ) !=
-		item_header_size)
-		ereport_rewind_error(rewind_file, indexDescr, sys_tree_num,
-							 "item header");
-	(*offset) += item_header_size;
-
-	deleted = *(uint8 *) (read_buf);
-	rewind_row.formatFlags = *(uint8 *) (read_buf +
-										 sizeof(uint8));
-	memcpy(&u32data, read_buf + sizeof(uint8) + sizeof(uint8), sizeof(uint32));
-	item_len = pg_ntoh32(u32data);
-
-	Assert(item_len < O_BTREE_MAX_TUPLE_SIZE * 2);
-	if (OFileRead(rewind_file, (Pointer) read_buf,
-				  item_len, *offset,
-				  WAIT_EVENT_DATA_FILE_READ) !=
-		item_len)
-		ereport_rewind_error(rewind_file, indexDescr, sys_tree_num,
-							 "item data");
-	(*offset) += item_len;
+	deleted = rewind_file_read_u8(rewind_file, offset, "row header");
+	rewind_row.formatFlags = rewind_file_read_u8(rewind_file, offset,
+												 "row header");
+	item_len = rewind_file_read_u32(rewind_file, offset, "row header");
+	if (item_len == 0 || item_len > REWIND_READ_BUF_SIZE)
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("invalid row length %u in rewind file %s",
+							   item_len, FilePathName(rewind_file))));
+	rewind_file_read(rewind_file, offset, read_buf, item_len, "row");
 	rewind_row.data = read_buf;
 
 	if ((indexDescr || (sys_tree_num > 0)) &&
@@ -920,16 +1128,21 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 	{
 		bool		old_toast_consistent = toast_consistent;
 
+		/*
+		 * The table rows are applied with their secondary index entries.
+		 * TOAST is consistent for that: the target was shut down cleanly, and
+		 * the source's table rows are inserted only after the source's TOAST
+		 * chunks are applied, see replay_rewind().
+		 */
 		toast_consistent = true;
-/* TODO: Find out are we need real */
-		/* toast_consistent value */
 
 		/*
 		 * Delete the target's version of the row, which also removes its
 		 * secondary index entries, and insert the source's one over it.
 		 * Neither rolls anything back, see RECOVERY_WRITTEN_BY().
 		 */
-		start_rewind_oxid();
+		if (rewind_rows_in_oxid == 0)
+			start_rewind_oxid();
 		if (mode != REWIND_ROW_INSERT)
 			apply_rewind_row(descr, indexDescr, sys_tree_num,
 							 rewind_row,
@@ -938,7 +1151,11 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 			apply_rewind_row(descr, indexDescr, sys_tree_num,
 							 rewind_row,
 							 deleted);
-		finish_rewind_oxid();
+		if (++rewind_rows_in_oxid >= REWIND_ROWS_PER_OXID)
+		{
+			finish_rewind_oxid();
+			rewind_rows_in_oxid = 0;
+		}
 		toast_consistent = old_toast_consistent;
 
 #ifdef IS_DEV
@@ -955,12 +1172,25 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 	return rewind_row;
 }
 
+/* Applies a list of rows of a tree, see process_tree(), or skips them */
+static void
+replay_rewind_list(File rewind_file, char *read_buf, off_t *offset,
+				   OIndexDescr *indexDescr)
+{
+	while (rewind_file_read_u8(rewind_file, offset, "list item") ==
+		   REWIND_LIST_ITEM)
+		(void) replay_rewind_row(rewind_file, read_buf, offset,
+								 NULL, indexDescr, -1, true,
+								 REWIND_ROW_REPLACE);
+}
+
 /*
  * The trees replay_revived_indices() applied whole.  The later sections skip
  * them: they already hold the source's version of every row.
  */
 static ORelOids *revived_trees = NULL;
 static uint32 nrevived_trees = 0;
+static uint32 revived_trees_allocated = 0;
 
 bool
 rewind_tree_revived(ORelOids oids)
@@ -984,68 +1214,41 @@ static void
 replay_revived_indices(File rewind_file, char *read_buf, off_t *offset,
 					   bool apply)
 {
-	uint32		nindices;
-	uint32		i;
-
-	if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32), *offset,
-				  WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read the number of revived indexes "
-							   "from rewind file %s",
-							   FilePathName(rewind_file))));
-	*offset += sizeof(uint32);
-	nindices = pg_ntoh32(*(uint32 *) read_buf);
-	if (apply)
+	while (rewind_file_read_u8(rewind_file, offset, "revived index") ==
+		   REWIND_LIST_ITEM)
 	{
-		Assert(revived_trees == NULL);
-		revived_trees = palloc(sizeof(ORelOids) * Max(nindices, 1));
-	}
-
-	for (i = 0; i < nindices; i++)
-	{
-		uint32		ix_key[5];
-		uint32		nitems;
-		uint32		j;
+		OIndexType	type;
 		ORelOids	oids;
-		OIndexDescr *indexDescr;
+		OIndexDescr *indexDescr = NULL;
 
-		if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(ix_key), *offset,
-					  WAIT_EVENT_DATA_FILE_READ) != sizeof(ix_key))
-			ereport(FATAL, (errcode_for_file_access(),
-							errmsg("could not read a revived index from "
-								   "rewind file %s",
-								   FilePathName(rewind_file))));
-		*offset += sizeof(ix_key);
-		memcpy(ix_key, read_buf, sizeof(ix_key));
-		oids.datoid = pg_ntoh32(ix_key[1]);
-		oids.reloid = pg_ntoh32(ix_key[2]);
-		oids.relnode = pg_ntoh32(ix_key[3]);
-		oids.spcoid = pg_ntoh32(ix_key[4]);
+		type = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.datoid = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.reloid = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.relnode = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.spcoid = rewind_file_read_u32(rewind_file, offset, "revived index");
 
-		indexDescr = NULL;
 		if (apply)
 		{
-			indexDescr = o_fetch_index_descr(oids, pg_ntoh32(ix_key[0]),
-											 false, NULL);
-			Assert(indexDescr);
+			indexDescr = o_fetch_index_descr(oids, type, false, NULL);
+			if (indexDescr == NULL)
+				ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+								errmsg("revived index (%u %u %u) of rewind file %s "
+									   "has no entry",
+									   oids.datoid, oids.reloid, oids.relnode,
+									   FilePathName(rewind_file))));
+			if (nrevived_trees == revived_trees_allocated)
+			{
+				revived_trees_allocated = revived_trees_allocated ?
+					revived_trees_allocated * 2 : 8;
+				revived_trees = revived_trees ?
+					repalloc(revived_trees,
+							 sizeof(ORelOids) * revived_trees_allocated) :
+					palloc(sizeof(ORelOids) * revived_trees_allocated);
+			}
 			revived_trees[nrevived_trees++] = oids;
 		}
 
-		if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32), *offset,
-					  WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
-			ereport(FATAL, (errcode_for_file_access(),
-							errmsg("could not read the number of rows of a "
-								   "revived index (%u %u %u) from rewind "
-								   "file %s",
-								   oids.datoid, oids.reloid, oids.relnode,
-								   FilePathName(rewind_file))));
-		*offset += sizeof(uint32);
-		nitems = pg_ntoh32(*(uint32 *) read_buf);
-
-		for (j = 0; j < nitems; j++)
-			(void) replay_rewind_row(rewind_file, read_buf, offset,
-									 NULL, indexDescr, -1, true,
-									 REWIND_ROW_REPLACE);
+		replay_rewind_list(rewind_file, read_buf, offset, indexDescr);
 	}
 }
 
@@ -1053,42 +1256,142 @@ replay_revived_indices(File rewind_file, char *read_buf, off_t *offset,
  * Keys of the rows the promotion rolled back.
  *
  * At promotion recovery_finish() rolls back the transactions still in
- * progress.  The old primary key have committed them after the divergence
+ * progress.  The old primary may have committed them after the divergence
  * point, so pg_rewind has to take this node's version of every row they
  * changed, including the rows changed before the last common checkpoint.
  *
  * The keys travel like this:
  *
  * 1. Every recovery process captures the keys it rolls back
- *    (rewind_keys_capture()).  Workers hand them over to the startup process
- *    through a plain file each (rewind_keys_finish_process()), the startup
- *    process keeps its own in memory.  Nothing can be logged yet: WAL
+ *    (rewind_keys_capture()) into a file of its own, through a small buffer
+ *    (rewind_keys_finish_process()).  Nothing can be logged yet: WAL
  *    insertion is not allowed until the end of recovery.
- * 2. The startup process logs them as ORIOLEDB_XLOG_REWIND_KEYS records right
- *    after the end of recovery (rewind_keys_save()).  This is the first
- *    OrioleDB WAL of the new timeline, so the standbys get the keys too, and
- *    pg_rewind reads them from there.
+ * 2. The startup process logs the files as ORIOLEDB_XLOG_REWIND_KEYS records
+ *    shortly after the end of recovery (rewind_keys_save()), reading them a
+ *    record at a time.  This is the first OrioleDB WAL of the new timeline,
+ *    so the standbys get the keys too, and pg_rewind reads them from there.
  *
- * Nothing keeps the keys between the end of recovery and the flush of the
- * records: if the node crashes there, the next start is crash recovery, which
- * does not capture, so the promotion has no keys and pg_rewind stops at it
- * instead of rewinding without them.
+ * The keys are optional, the promotion is not: if anything fails on the way
+ * (a write, a read), the promotion goes on without the complete set of keys,
+ * and pg_rewind stops at it instead of rewinding without them.  So does a
+ * crash between the end of recovery and the flush of the records: the next
+ * start is crash recovery, which does not capture.
  *
  * pg_rewind reads the records of the promotion that forked at its divergence
  * point, see add_divergence_rewind_keys().
  */
 bool		rewind_keys_capturing = false;
 static StringInfo rewind_keys = NULL;
+static int	rewind_keys_fd = -1;
+static int	rewind_keys_worker_id = 0;
+static bool rewind_keys_failed = false;
 static bool rewind_keys_captured = false;
 static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
 
-#define REWIND_KEYS_PART_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.part"
+/*
+ * A recovery process writes its keys to the ".tmp" file and renames it to
+ * ".part" when it is complete, or leaves a ".failed" file if it could not.
+ */
+#define REWIND_KEYS_FILE_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.%s"
 /* Type, the four oids of the tree, deleted, format flags and key length */
 #define REWIND_KEY_ENTRY_HEADER_SIZE	(5 * sizeof(uint32) + 2 * sizeof(uint8) + sizeof(uint32))
 #define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
+#define REWIND_KEYS_BUFFER_SIZE			(1024 * 1024)
 
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_keys);
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_timeline);
+
+static void
+rewind_keys_path(char *path, int worker_id, const char *suffix)
+{
+	snprintf(path, MAXPGPATH, REWIND_KEYS_FILE_FORMAT, worker_id, suffix);
+}
+
+/* Gives up the keys of this process: they will not be logged */
+static void
+rewind_keys_fail(const char *what, const char *path)
+{
+	char		failed_path[MAXPGPATH];
+	int			fd;
+
+	ereport(WARNING,
+			(errcode_for_file_access(),
+			 errmsg("could not %s rewind keys file \"%s\": %m", what, path),
+			 errdetail("pg_rewind will not be able to rewind the old primary "
+					   "of this promotion.")));
+	rewind_keys_failed = true;
+	rewind_keys_capturing = false;
+	if (rewind_keys_fd >= 0)
+		(void) CloseTransientFile(rewind_keys_fd);
+	rewind_keys_fd = -1;
+
+	rewind_keys_path(failed_path, rewind_keys_worker_id, "failed");
+	fd = OpenTransientFile(failed_path, O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
+	if (fd >= 0)
+		(void) CloseTransientFile(fd);
+}
+
+/* Writes the buffered keys to the file of this process */
+static void
+rewind_keys_flush(void)
+{
+	char		path[MAXPGPATH];
+	uint64		offset = 0;
+
+	if (rewind_keys_failed || rewind_keys == NULL || rewind_keys->len == 0)
+		return;
+
+	rewind_keys_path(path, rewind_keys_worker_id, "tmp");
+#ifdef IS_DEV
+	if (unlikely(debug_rewind_keys_fail))
+	{
+		errno = ENOSPC;
+		rewind_keys_fail("write", path);
+		return;
+	}
+#endif
+	if (rewind_keys_fd < 0)
+	{
+		rewind_keys_fd = OpenTransientFile(path,
+										   O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
+		if (rewind_keys_fd < 0)
+		{
+			rewind_keys_fail("create", path);
+			return;
+		}
+	}
+	while (offset < rewind_keys->len)
+	{
+		ssize_t		written = write(rewind_keys_fd, rewind_keys->data + offset,
+									rewind_keys->len - offset);
+
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+		{
+			if (written == 0)
+				errno = ENOSPC;
+			rewind_keys_fail("write", path);
+			return;
+		}
+		offset += written;
+	}
+	resetStringInfo(rewind_keys);
+}
+
+/*
+ * Called by each recovery process before it rolls back the transactions in
+ * progress at the end of recovery.  Only a promotion captures the keys: its
+ * switchpoint is set.
+ */
+void
+rewind_keys_start(int worker_id)
+{
+	rewind_keys_capturing =
+		XLogRecPtrIsValid(pg_atomic_read_u64(recovery_rewind_keys_switchpoint));
+	rewind_keys_worker_id = worker_id;
+	rewind_keys_failed = false;
+}
 
 void
 rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
@@ -1113,16 +1416,12 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 	{
 		/*
 		 * Record only the rows of the trees whose changes go to WAL, and name
-		 * their trees just like WAL do, so pg_rewind takes these keys just
-		 * like the ones it finds it at WAL.
-		 *
-		 * Callers of add_modify_wal_record_extended logs: - Primary index as
-		 * a table row. - TOAST and bridge index rows are logged by records on
-		 * their own.  They are registered under their own oids, so neither
-		 * follows from the table rows, so the rewind needs their keys too. -
-		 * Secondary index rows are not logged at all.  A table row is applied
-		 * via apply_tbl_modify_record() -- this function updates the
-		 * secondary indexes too.
+		 * their trees as WAL does, so pg_rewind takes these keys like the
+		 * ones it finds in WAL.  The primary index is logged as table rows.
+		 * TOAST and bridge index rows have records of their own, under their
+		 * own oids, so the rewind needs their keys too.  Secondary index rows
+		 * are not logged at all: apply_tbl_modify_record() updates them with
+		 * the table row.
 		 */
 		if (type == oIndexPrimary)
 		{
@@ -1158,96 +1457,23 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 
 	if (key_allocated)
 		pfree(key.data);
+
+	if (rewind_keys->len >= REWIND_KEYS_BUFFER_SIZE)
+		rewind_keys_flush();
 }
 
-static void
-rewind_keys_write_file(const char *path, const char *data, uint64 len)
-{
-	int			fd;
-	uint64		offset = 0;
-
-	fd = OpenTransientFile(path, O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
-	if (fd < 0)
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not open rewind keys file \"%s\": %m", path)));
-	while (offset < len)
-	{
-		ssize_t		written = write(fd, data + offset, len - offset);
-
-		if (written < 0 && errno == EINTR)
-			continue;
-		if (written <= 0)
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not write rewind keys file \"%s\": %m", path)));
-		offset += written;
-	}
-	if (CloseTransientFile(fd) != 0)
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not close rewind keys file \"%s\": %m", path)));
-}
-
-/* Reads the whole file, returns NULL if it does not exist.  */
-static char *
-rewind_keys_read_file(const char *path, uint64 *len)
-{
-	struct stat st;
-	char	   *data;
-	uint64		offset = 0;
-	int			fd;
-
-	fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
-	if (fd < 0)
-	{
-		if (errno == ENOENT)
-			return NULL;
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not open rewind keys file \"%s\": %m", path)));
-	}
-	if (fstat(fd, &st) != 0)
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not stat rewind keys file \"%s\": %m", path)));
-	*len = st.st_size;
-	data = palloc_extended(Max(*len, 1), MCXT_ALLOC_HUGE);
-	while (offset < *len)
-	{
-		ssize_t		done = read(fd, data + offset, *len - offset);
-
-		if (done < 0 && errno == EINTR)
-			continue;
-		if (done <= 0)
-			ereport(FATAL,
-					(errcode_for_file_access(),
-					 errmsg("could not read rewind keys file \"%s\": %m", path)));
-		offset += done;
-	}
-	if (CloseTransientFile(fd) != 0)
-		ereport(FATAL,
-				(errcode_for_file_access(),
-				 errmsg("could not close rewind keys file \"%s\": %m", path)));
-	return data;
-}
-
-/* Removes the rewind keys files of the data dir that end with suffix.  */
-static void
-rewind_keys_remove_by_suffix(const char *suffix)
+/* Removes the rewind keys files of the data dir.  */
+void
+rewind_keys_remove_parts(void)
 {
 	DIR		   *dir = AllocateDir(ORIOLEDB_DATA_DIR);
 	struct dirent *de;
-	size_t		suffix_len = strlen(suffix);
 
 	while ((de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
 	{
-		size_t		namelen = strlen(de->d_name);
 		char		path[MAXPGPATH];
 
-		if (strncmp(de->d_name, "pg_rewind_keys.", 15) != 0 ||
-			namelen < suffix_len ||
-			strcmp(de->d_name + namelen - suffix_len, suffix) != 0)
+		if (strncmp(de->d_name, "pg_rewind_keys.", 15) != 0)
 			continue;
 		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", de->d_name);
 		if (unlink(path) < 0 && errno != ENOENT)
@@ -1259,40 +1485,47 @@ rewind_keys_remove_by_suffix(const char *suffix)
 }
 
 /*
- * Remove the files the recovery processes handed their keys over in: the
- * ones left by an earlier start must not be taken for the current ones.
- */
-void
-rewind_keys_remove_parts(void)
-{
-	rewind_keys_remove_by_suffix(".part");
-}
-
-/*
- * Called by each recovery process at the end of its undo.  The workers hand
- * their keys over to the startup process, which keeps its own in memory.
+ * Called by each recovery process at the end of its undo: completes its file
+ * of keys.  It is read at the same start by the startup process: no need to
+ * sync.
  */
 void
 rewind_keys_finish_process(int worker_id)
 {
-	char		path[MAXPGPATH];
+	char		tmp_path[MAXPGPATH];
+	char		part_path[MAXPGPATH];
 
+	if (!rewind_keys_capturing && !rewind_keys_failed)
+		return;
 	rewind_keys_capturing = false;
-	if (worker_id < 0 || rewind_keys == NULL)
+	Assert(worker_id == rewind_keys_worker_id);
+
+	rewind_keys_flush();
+	if (rewind_keys != NULL)
+	{
+		pfree(rewind_keys->data);
+		pfree(rewind_keys);
+		rewind_keys = NULL;
+	}
+	if (rewind_keys_failed || rewind_keys_fd < 0)
 		return;
 
-	snprintf(path, sizeof(path), REWIND_KEYS_PART_FORMAT, worker_id);
-	/* It is read at the same start by the startup process: no need to sync */
-	rewind_keys_write_file(path, rewind_keys->data, rewind_keys->len);
-	pfree(rewind_keys->data);
-	pfree(rewind_keys);
-	rewind_keys = NULL;
+	rewind_keys_path(tmp_path, worker_id, "tmp");
+	rewind_keys_path(part_path, worker_id, "part");
+	if (CloseTransientFile(rewind_keys_fd) != 0)
+	{
+		rewind_keys_fd = -1;
+		rewind_keys_fail("close", tmp_path);
+		return;
+	}
+	rewind_keys_fd = -1;
+	if (rename(tmp_path, part_path) != 0)
+		rewind_keys_fail("rename", tmp_path);
 }
 
 /*
  * Called by the startup process after all the recovery processes finished.
- * Their keys stay where they are until rewind_keys_save() can log them: the
- * workers' in the part files, the startup process's own in memory.  The
+ * Their keys stay in their files until rewind_keys_save() can log them.  The
  * switchpoint is the end of recovery.
  */
 void
@@ -1304,97 +1537,181 @@ rewind_keys_captured_all(XLogRecPtr switchpoint)
 	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_CAPTURE, NULL);
 }
 
-/* Append the keys the workers handed over to the startup process's own.  */
-static void
-rewind_keys_read_parts(void)
+static XLogRecPtr
+log_rewind_keys_record(XLogRecPtr switchpoint, uint16 flags,
+					   const char *data, uint32 len)
+{
+	XLogRecPtr	lsn;
+	StringInfoData header;
+
+	initStringInfo(&header);
+	appendHton16StringInfo(&header, REWIND_KEYS_WAL_VERSION);
+	appendHton16StringInfo(&header, flags);
+	appendHton64StringInfo(&header, switchpoint);
+	appendHton32StringInfo(&header, len);
+	Assert(header.len == REWIND_KEYS_WAL_HEADER_SIZE);
+
+	XLogBeginInsert();
+	XLogRegisterData(header.data, header.len);
+	if (len > 0)
+		XLogRegisterData((char *) data, len);
+	lsn = XLogInsert(ORIOLEDB_RMGR_ID, ORIOLEDB_XLOG_REWIND_KEYS);
+	pfree(header.data);
+	return lsn;
+}
+
+/* Reads exactly len bytes, or warns and returns false */
+static bool
+rewind_keys_read(int fd, char *buf, size_t len, const char *path, bool *eof)
+{
+	size_t		offset = 0;
+
+	*eof = false;
+	while (offset < len)
+	{
+		ssize_t		done = read(fd, buf + offset, len - offset);
+
+		if (done < 0 && errno == EINTR)
+			continue;
+		if (done == 0 && offset == 0)
+		{
+			*eof = true;
+			return false;
+		}
+		if (done <= 0)
+		{
+			if (done == 0)
+				ereport(WARNING,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("rewind keys file \"%s\" is truncated", path)));
+			else
+				ereport(WARNING,
+						(errcode_for_file_access(),
+						 errmsg("could not read rewind keys file \"%s\": %m", path)));
+			return false;
+		}
+		offset += done;
+	}
+	return true;
+}
+
+/*
+ * Logs the entries of the keys files as ORIOLEDB_XLOG_REWIND_KEYS records of
+ * whole entries, and flushes them.  The first record has REWIND_KEYS_FIRST,
+ * the last one REWIND_KEYS_LAST.  There is at least one record, even for no
+ * keys, so pg_rewind can tell this promotion from the one without the keys.
+ * Returns false if a file could not be read: the set has no last record.
+ */
+static bool
+log_rewind_keys(XLogRecPtr switchpoint)
 {
 	DIR		   *dir;
 	struct dirent *de;
-	MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	StringInfoData chunk;
+	uint16		flags = REWIND_KEYS_FIRST;
+	bool		ok = true;
+	XLogRecPtr	lsn = InvalidXLogRecPtr;
 
-	if (rewind_keys == NULL)
-		rewind_keys = makeStringInfo();
-
+	initStringInfo(&chunk);
 	dir = AllocateDir(ORIOLEDB_DATA_DIR);
-	while ((de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	while (ok && (de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
 	{
 		int			worker_id;
 		char		stop;
 		char		path[MAXPGPATH];
-		char	   *data;
-		uint64		len = 0;
+		int			fd;
 
 		if (sscanf(de->d_name, "pg_rewind_keys.%d.part%c", &worker_id,
 				   &stop) != 1)
 			continue;
 		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", de->d_name);
-		data = rewind_keys_read_file(path, &len);
-		/* Only this process removes the part files */
-		if (data == NULL)
-			ereport(FATAL,
+		fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+		if (fd < 0)
+		{
+			ereport(WARNING,
 					(errcode_for_file_access(),
-					 errmsg("rewind keys file \"%s\" disappeared", path)));
-		appendBinaryStringInfoNT(rewind_keys, data, len);
-		pfree(data);
+					 errmsg("could not open rewind keys file \"%s\": %m", path)));
+			ok = false;
+			break;
+		}
+		while (true)
+		{
+			char		header[REWIND_KEY_ENTRY_HEADER_SIZE];
+			uint32		key_len;
+			bool		eof;
+
+			if (!rewind_keys_read(fd, header, sizeof(header), path, &eof))
+			{
+				ok = eof;
+				break;
+			}
+			memcpy(&key_len, header + sizeof(header) - sizeof(uint32),
+				   sizeof(key_len));
+			key_len = pg_ntoh32(key_len);
+			if (key_len == 0 || key_len > O_BTREE_MAX_TUPLE_SIZE)
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("invalid key length %u in rewind keys file \"%s\"",
+								key_len, path)));
+				ok = false;
+				break;
+			}
+
+			/* Log the full chunk now that another entry follows it */
+			if (chunk.len >= REWIND_KEYS_WAL_CHUNK)
+			{
+				lsn = log_rewind_keys_record(switchpoint, flags, chunk.data,
+											 chunk.len);
+				flags = 0;
+				resetStringInfo(&chunk);
+			}
+			appendBinaryStringInfoNT(&chunk, header, sizeof(header));
+			enlargeStringInfo(&chunk, key_len);
+			if (!rewind_keys_read(fd, chunk.data + chunk.len, key_len, path,
+								  &eof))
+			{
+				if (eof)
+					ereport(WARNING,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("rewind keys file \"%s\" is truncated", path)));
+				ok = false;
+				break;
+			}
+			chunk.len += key_len;
+		}
+		(void) CloseTransientFile(fd);
 	}
 	FreeDir(dir);
-	MemoryContextSwitchTo(oldcxt);
+
+	if (ok)
+		lsn = log_rewind_keys_record(switchpoint, flags | REWIND_KEYS_LAST,
+									 chunk.data, chunk.len);
+	pfree(chunk.data);
+	if (XLogRecPtrIsValid(lsn))
+		XLogFlush(lsn);
+	return ok;
 }
 
-/*
- * Log the entries of the keys file as ORIOLEDB_XLOG_REWIND_KEYS records, and
- * flush them.  The keys are split by whole entries.  There is at least one
- * record, even for no keys, so pg_rewind can tell this promotion from the
- * one without the keys.
- */
-static void
-log_rewind_keys(XLogRecPtr switchpoint, const char *data, uint64 len)
+/* Whether a recovery process left a ".failed" or an unfinished file */
+static bool
+rewind_keys_any_failed(void)
 {
-	XLogRecPtr	lsn = InvalidXLogRecPtr;
-	uint64		offset = 0;
+	DIR		   *dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	struct dirent *de;
+	bool		failed = false;
 
-	do
+	while (!failed && (de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
 	{
-		StringInfoData header;
-		uint64		chunk = 0;
-		uint16		flags;
+		size_t		len = strlen(de->d_name);
 
-		/* Take the entries up to the chunk size.  */
-		while (offset + chunk < len && chunk < REWIND_KEYS_WAL_CHUNK)
-		{
-			uint32		key_len;
-
-			if (len - offset - chunk < REWIND_KEY_ENTRY_HEADER_SIZE)
-				ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
-								errmsg("truncated entry in rewind keys")));
-			memcpy(&key_len,
-				   data + offset + chunk + REWIND_KEY_ENTRY_HEADER_SIZE -
-				   sizeof(uint32), sizeof(key_len));
-			key_len = pg_ntoh32(key_len);
-			if (len - offset - chunk - REWIND_KEY_ENTRY_HEADER_SIZE < key_len)
-				ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
-								errmsg("truncated entry in rewind keys")));
-			chunk += REWIND_KEY_ENTRY_HEADER_SIZE + key_len;
-		}
-
-		flags = (offset == 0 ? REWIND_KEYS_FIRST : 0) |
-			(offset + chunk == len ? REWIND_KEYS_LAST : 0);
-		initStringInfo(&header);
-		appendHton16StringInfo(&header, REWIND_KEYS_WAL_VERSION);
-		appendHton16StringInfo(&header, flags);
-		appendHton64StringInfo(&header, switchpoint);
-		appendHton32StringInfo(&header, (uint32) chunk);
-		Assert(header.len == REWIND_KEYS_WAL_HEADER_SIZE);
-
-		XLogBeginInsert();
-		XLogRegisterData(header.data, header.len);
-		XLogRegisterData((char *) data + offset, chunk);
-		lsn = XLogInsert(ORIOLEDB_RMGR_ID, ORIOLEDB_XLOG_REWIND_KEYS);
-		pfree(header.data);
-		offset += chunk;
-	} while (offset < len);
-
-	XLogFlush(lsn);
+		if (strncmp(de->d_name, "pg_rewind_keys.", 15) != 0)
+			continue;
+		failed = (len > 7 && strcmp(de->d_name + len - 7, ".failed") == 0) ||
+			(len > 4 && strcmp(de->d_name + len - 4, ".tmp") == 0);
+	}
+	FreeDir(dir);
+	return failed;
 }
 
 /*
@@ -1405,34 +1722,37 @@ log_rewind_keys(XLogRecPtr switchpoint, const char *data, uint64 len)
 void
 rewind_keys_save(XLogRecPtr switchpoint)
 {
-	if (rewind_keys_captured)
+	if (rewind_keys_captured || ArchiveRecoveryRequested)
 	{
-		if (rewind_keys_switchpoint != switchpoint)
-			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
-							errmsg("rewind keys switchpoint differs from the end of recovery %X/%X",
-								   LSN_FORMAT_ARGS(switchpoint))));
-
-		rewind_keys_read_parts();
-		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
-		log_rewind_keys(switchpoint, rewind_keys->data, rewind_keys->len);
-		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
-		pfree(rewind_keys->data);
-		pfree(rewind_keys);
-		rewind_keys = NULL;
-	}
-	else if (ArchiveRecoveryRequested)
-	{
-		/*
-		 * Recovery that replayed no records at all never ran
-		 * rewind_keys_captured_all(), but it still forks a timeline: it has
-		 * no keys.
-		 */
-		log_rewind_keys(switchpoint, "", 0);
-		STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
+		if (rewind_keys_captured && rewind_keys_switchpoint != switchpoint)
+			ereport(WARNING,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("rewind keys switchpoint %X/%X differs from the end of "
+							"recovery %X/%X, the keys are not logged",
+							LSN_FORMAT_ARGS(rewind_keys_switchpoint),
+							LSN_FORMAT_ARGS(switchpoint))));
+		else if (rewind_keys_any_failed())
+			ereport(WARNING,
+					(errmsg("rewind keys of the promotion at %X/%X are incomplete, "
+							"they are not logged",
+							LSN_FORMAT_ARGS(switchpoint)),
+					 errdetail("pg_rewind will not be able to rewind the old primary "
+							   "of this promotion.")));
+		else
+		{
+			/*
+			 * Recovery that replayed no records at all never ran
+			 * rewind_keys_captured_all(), but it still forks a timeline: it
+			 * has no keys, and no files.
+			 */
+			STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
+			if (log_rewind_keys(switchpoint))
+				STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
+		}
 	}
 	rewind_keys_captured = false;
 
-	/* The handed over parts, or the ones a crashed start left */
+	/* The logged files, or the ones a crashed start left */
 	rewind_keys_remove_parts();
 }
 
@@ -1470,11 +1790,10 @@ orioledb_pg_rewind_divergence_timeline(PG_FUNCTION_ARGS)
 
 /*
  * Reads the keys the promotion that forked at switchpoint logged, for the
- * source of pg_rewind.  Returns NULL if this server is not on a timeline
+ * source of pg_rewind.  Returns no rows if this server is not on a timeline
  * forked at the switchpoint, so it did not promote there: pg_rewind looks
- * for the keys at the other side then.  The result is the entries of the
- * records of the first complete set, in the format of
- * rewind_keys_capture().
+ * for the keys at the other side then.  Otherwise returns the payload of
+ * each record of the complete set, in the format of rewind_keys_capture().
  */
 Datum
 orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
@@ -1486,9 +1805,11 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 	bool		forked = false;
 	XLogReaderState *reader;
 	ReadLocalXLogPageNoWaitPrivate *private_data;
-	StringInfoData keys;
 	bool		complete = false;
-	bytea	   *result;
+	ReturnSetInfo *rsinfo;
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	if (RecoveryInProgress())
 		(void) GetXLogReplayRecPtr(&tli);
@@ -1502,7 +1823,7 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 	}
 	list_free_deep(history);
 	if (!forked)
-		PG_RETURN_NULL();
+		return (Datum) 0;
 
 	private_data = (ReadLocalXLogPageNoWaitPrivate *)
 		palloc0(sizeof(ReadLocalXLogPageNoWaitPrivate));
@@ -1516,7 +1837,6 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 						errmsg("out of memory")));
 	XLogBeginRead(reader, switchpoint);
 
-	initStringInfo(&keys);
 	while (!complete)
 	{
 		char	   *errormsg;
@@ -1526,6 +1846,9 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		uint16		flags;
 		uint32		payload_len;
 		XLogRecPtr	rec_switchpoint;
+		bytea	   *payload;
+		Datum		value;
+		bool		isnull = false;
 
 		CHECK_FOR_INTERRUPTS();
 		record = XLogReadRecord(reader, &errormsg);
@@ -1557,13 +1880,20 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 			continue;
 
 		/*
-		 * A set starts at its first record.  A crash between the records
-		 * leaves it without the last one, and nothing logs it again: no keys.
+		 * A set starts at its first record.  A failure or a crash between the
+		 * records leaves it without the last one, and nothing logs it again:
+		 * no keys.
 		 */
 		if (flags & REWIND_KEYS_FIRST)
-			resetStringInfo(&keys);
-		appendBinaryStringInfoNT(&keys, rec + REWIND_KEYS_WAL_HEADER_SIZE,
-								 payload_len);
+			tuplestore_clear(rsinfo->setResult);
+		payload = (bytea *) palloc(VARHDRSZ + payload_len);
+		SET_VARSIZE(payload, VARHDRSZ + payload_len);
+		memcpy(VARDATA(payload), rec + REWIND_KEYS_WAL_HEADER_SIZE,
+			   payload_len);
+		value = PointerGetDatum(payload);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value,
+							 &isnull);
+		pfree(payload);
 		complete = (flags & REWIND_KEYS_LAST) != 0;
 	}
 	XLogReaderFree(reader);
@@ -1573,10 +1903,7 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 				 errmsg("no complete OrioleDB rewind keys of the promotion at %X/%X in WAL",
 						LSN_FORMAT_ARGS(switchpoint))));
 
-	result = (bytea *) palloc_extended(VARHDRSZ + keys.len, MCXT_ALLOC_HUGE);
-	SET_VARSIZE(result, VARHDRSZ + keys.len);
-	memcpy(VARDATA(result), keys.data, keys.len);
-	PG_RETURN_BYTEA_P(result);
+	return (Datum) 0;
 }
 
 void
@@ -1604,167 +1931,142 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 
 /*
  * Reads the trees of the rewind file from offset and applies them, see
- * replay_rewind() for the two passes.
+ * replay_rewind() for the two passes and process_tree() for the format.
  */
 static void
 replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
-					bool insert_pass)
+					off_t end, bool insert_pass)
 {
-	const int	tree_header_size = sizeof(OIndexType) + 4 * sizeof(Oid) +
-		sizeof(uint8);
-	int			readed;
-
-	readed = OFileRead(rewind_file, (Pointer) read_buf, tree_header_size,
-					   offset, WAIT_EVENT_DATA_FILE_READ);
-	while (readed == tree_header_size)
+	while (offset < end)
 	{
 		OIndexType	ix_type;
 		ORelOids	cur_oids;
 		int			sys_tree_num = -1;
 		uint8		found;
 		bool		is_table;
+		OTableDescr *descr = NULL;
+		OIndexDescr *indexDescr = NULL;
+		RewindRowMode mode = REWIND_ROW_REPLACE;
+		uint32		nkeys;
+		uint32		i;
 
-		offset += tree_header_size;
+		ix_type = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.datoid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.reloid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.relnode = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.spcoid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		found = rewind_file_read_u8(rewind_file, &offset, "tree header");
+		if (!found)
+			continue;
 
-		ix_type = pg_ntoh32(*((uint32 *) (read_buf)));
-		cur_oids.datoid = pg_ntoh32(*((Oid *) (read_buf + sizeof(uint32))));
-		cur_oids.reloid = pg_ntoh32(*((Oid *) (read_buf + sizeof(uint32) +
-											   sizeof(Oid))));
-		cur_oids.relnode = pg_ntoh32(*((Oid *) (read_buf + sizeof(uint32) +
-												sizeof(Oid) * 2)));
-		cur_oids.spcoid = pg_ntoh32(*((Oid *) (read_buf + sizeof(uint32) +
-											   sizeof(Oid) * 3)));
-		found = *((uint8 *) (read_buf + sizeof(uint32) +
-							 sizeof(Oid) * 4));
-
-		if (!insert_pass)
-			elog(LOG, "REWIND TREE: %u %u %u: %c",
-				 cur_oids.datoid,
-				 cur_oids.reloid,
-				 cur_oids.relnode,
-				 found ? 'Y' : 'N');
 		if (IS_SYS_TREE_OIDS(cur_oids))
 			sys_tree_num = cur_oids.relnode;
 		is_table = sys_tree_num < 0 && ix_type == oIndexInvalid;
+		nkeys = rewind_file_read_u32(rewind_file, &offset, "number of rows");
 
-		if (found)
+		sys_tree_num = fill_descrs(cur_oids, ix_type, &descr, &indexDescr);
+
+		/*
+		 * Only read the rows of a revived tree.  A table whose primary index
+		 * is revived lost all its trees on the target (dropped or rewritten),
+		 * so they are all revived.  Revived secondary indexes of other tables
+		 * are skipped by apply_tbl_modify_record().
+		 */
+		if (indexDescr && sys_tree_num < 0 &&
+			rewind_tree_revived(indexDescr->oids))
 		{
-			OTableDescr *descr = NULL;
-			OIndexDescr *indexDescr = NULL;
-			RewindRowMode mode = REWIND_ROW_REPLACE;
-			uint32		nkeys;
-			uint32		i;
+#ifdef USE_ASSERT_CHECKING
+			if (descr)
+			{
+				int			ix;
 
-			if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32),
-						  offset, WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
-				ereport(FATAL, (errcode_for_file_access(),
-								errmsg("could not read keys amount for "
-									   "tree (%u %u %u %u) "
-									   "from rewind file %s",
-									   ix_type,
-									   cur_oids.datoid,
-									   cur_oids.reloid,
-									   cur_oids.relnode,
-									   FilePathName(rewind_file))));
-			offset += sizeof(uint32);
-			nkeys = pg_ntoh32(*((uint32 *) (read_buf)));
+				for (ix = 0; ix < descr->nIndices; ix++)
+					Assert(rewind_tree_revived(descr->indices[ix]->oids));
+			}
+#endif
+			descr = NULL;
+			indexDescr = NULL;
+		}
 
-			sys_tree_num = fill_descrs(cur_oids, ix_type, &descr, &indexDescr);
+		if (is_table)
+			mode = insert_pass ? REWIND_ROW_INSERT : REWIND_ROW_DELETE;
+
+		for (i = 0; i < nkeys; i++)
+		{
+			bool		apply = is_table || !insert_pass;
+			bool		row_found;
+			off_t		row_offset;
+			uint8		deleted;
+
+			row_found = rewind_file_read_u8(rewind_file, &offset, "row header");
+			row_offset = offset;
+			deleted = rewind_file_read_u8(rewind_file, &row_offset, "row header");
+
+			(void) replay_rewind_row(rewind_file, read_buf, &offset,
+									 apply ? descr : NULL,
+									 apply ? indexDescr : NULL,
+									 apply ? sys_tree_num : -1,
+									 row_found, mode);
 
 			/*
-			 * Only read the rows of a revived tree.  A table whose primary
-			 * index is revived lost all its trees on the target (dropped or
-			 * rewritten), so they are all revived.  Revived secondary indexes
-			 * of other tables are skipped by apply_tbl_modify_record().
+			 * The TOAST chunks of the row, see append_row_toast().  The first
+			 * pass applies them, right after the target's row is deleted: the
+			 * deletion needs the target's value.
 			 */
-			if (indexDescr && sys_tree_num < 0 &&
-				rewind_tree_revived(indexDescr->oids))
-			{
-#ifdef USE_ASSERT_CHECKING
-				if (descr)
-				{
-					int			ix;
-
-					for (ix = 0; ix < descr->nIndices; ix++)
-						Assert(rewind_tree_revived(descr->indices[ix]->oids));
-				}
-#endif
-				descr = NULL;
-				indexDescr = NULL;
-			}
-
-			if (is_table)
-				mode = insert_pass ? REWIND_ROW_INSERT : REWIND_ROW_DELETE;
-
-			for (i = 0; i < nkeys; i++)
-			{
-				int			row_header_size = sizeof(uint8);
-				bool		apply = is_table || !insert_pass;
-
-				if (OFileRead(rewind_file, (Pointer) read_buf,
-							  row_header_size, offset,
-							  WAIT_EVENT_DATA_FILE_READ) != row_header_size)
-					ereport(FATAL, (errcode_for_file_access(),
-									errmsg("could not read row header for "
-										   "tree (%u %u %u %u) "
-										   "from rewind file %s",
-										   ix_type,
-										   cur_oids.datoid,
-										   cur_oids.reloid,
-										   cur_oids.relnode,
-										   FilePathName(rewind_file))));
-				offset += row_header_size;
-
-				found = *((uint8 *) (read_buf));
-
-				(void) replay_rewind_row(rewind_file, read_buf, &offset,
-										 apply ? descr : NULL,
-										 apply ? indexDescr : NULL,
-										 apply ? sys_tree_num : -1,
-										 found, mode);
-			}
-
-			if (sys_tree_num == SYS_TREES_O_INDICES)
-				replay_revived_indices(rewind_file, read_buf, &offset,
-									   !insert_pass);
-
-			/* The TOAST chunks of the table's rows, see append_row_toast() */
-			if (is_table)
-			{
-				OIndexDescr *toast = NULL;
-				uint32		ntoast;
-
-				if (OFileRead(rewind_file, (Pointer) read_buf, sizeof(uint32),
-							  offset, WAIT_EVENT_DATA_FILE_READ) != sizeof(uint32))
-					ereport(FATAL, (errcode_for_file_access(),
-									errmsg("could not read the number of TOAST "
-										   "rows for tree (%u %u %u) from "
-										   "rewind file %s",
-										   cur_oids.datoid,
-										   cur_oids.reloid,
-										   cur_oids.relnode,
-										   FilePathName(rewind_file))));
-				offset += sizeof(uint32);
-				ntoast = pg_ntoh32(*((uint32 *) (read_buf)));
-
-				if (!insert_pass && descr)
-					toast = descr->toast;
-				for (i = 0; i < ntoast; i++)
-					(void) replay_rewind_row(rewind_file, read_buf, &offset,
-											 NULL, toast, -1, true,
-											 REWIND_ROW_REPLACE);
-			}
+			if (is_table && row_found && !deleted)
+				replay_rewind_list(rewind_file, read_buf, &offset,
+								   (!insert_pass && descr) ? descr->toast : NULL);
 		}
-		readed = OFileRead(rewind_file, (Pointer) read_buf, tree_header_size,
-						   offset, WAIT_EVENT_DATA_FILE_READ);
-	}
 
-	if (readed > 0)
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read tree header from rewind "
-							   "file %s: expected %d bytes, got %d",
-							   FilePathName(rewind_file),
-							   tree_header_size, readed)));
+		if (sys_tree_num == SYS_TREES_O_INDICES)
+			replay_revived_indices(rewind_file, read_buf, &offset,
+								   !insert_pass);
+	}
+	if (offset != end)
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s ends in the middle of a tree",
+							   FilePathName(rewind_file))));
+	if (rewind_rows_in_oxid > 0)
+	{
+		finish_rewind_oxid();
+		rewind_rows_in_oxid = 0;
+	}
+}
+
+/*
+ * Checks the CRC of the rewind file, which follows everything else.  Returns
+ * where the CRC starts.
+ */
+static off_t
+check_rewind_file_crc(File rewind_file, char *read_buf)
+{
+	off_t		size = FileSize(rewind_file);
+	off_t		offset = 0;
+	pg_crc32c	crc;
+	pg_crc32c	stored;
+
+	if (size < (off_t) sizeof(pg_crc32c))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s is truncated",
+							   FilePathName(rewind_file))));
+	INIT_CRC32C(crc);
+	while (offset < size - (off_t) sizeof(pg_crc32c))
+	{
+		size_t		len = Min(REWIND_READ_BUF_SIZE,
+							  size - (off_t) sizeof(pg_crc32c) - offset);
+		off_t		start = offset;
+
+		rewind_file_read(rewind_file, &offset, read_buf, len, "data");
+		COMP_CRC32C(crc, read_buf, len);
+		Assert(offset == start + (off_t) len);
+	}
+	FIN_CRC32C(crc);
+	rewind_file_read(rewind_file, &offset, &stored, sizeof(stored), "CRC");
+	if (!EQ_CRC32C(crc, stored))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s has a wrong CRC",
+							   FilePathName(rewind_file))));
+	return size - sizeof(pg_crc32c);
 }
 
 /*
@@ -1774,13 +2076,17 @@ void
 replay_rewind(void)
 {
 	File		rewind_file;
-	char		read_buf[O_BTREE_MAX_TUPLE_SIZE * 2];
+	char	   *read_buf;
 	off_t		offset = 0;
-	int			readed;
+	off_t		end;
+	uint32		magic;
+	uint32		version;
 	XLogRecPtr	chkptrec;
 	OXid		lastXid;
 	uint32		checkpointNumber;
 	XLogRecPtr	chkptredo;
+	uint32		nwiped;
+	uint32		i;
 
 	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
 								   O_RDONLY | PG_BINARY);
@@ -1788,42 +2094,26 @@ replay_rewind(void)
 	if (rewind_file < 0)
 		return;
 
-	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(XLogRecPtr),
-					   offset, WAIT_EVENT_DATA_FILE_READ);
-	offset += sizeof(XLogRecPtr);
-	if (readed != sizeof(XLogRecPtr))
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read chkptrec from rewind file %s",
-							   FilePathName(rewind_file))));
+	read_buf = palloc(REWIND_READ_BUF_SIZE);
+	end = check_rewind_file_crc(rewind_file, read_buf);
 
-	chkptrec = *((XLogRecPtr *) (read_buf));
-
-	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(OXid),
-					   offset, WAIT_EVENT_DATA_FILE_READ);
-	offset += sizeof(OXid);
-	if (readed != sizeof(OXid))
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read lastXid from rewind file %s",
-							   FilePathName(rewind_file))));
-	lastXid = *((OXid *) (read_buf));
-
-	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(uint32),
-					   offset, WAIT_EVENT_DATA_FILE_READ);
-	offset += sizeof(uint32);
-	if (readed != sizeof(uint32))
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read checkpoint number from rewind file %s",
-							   FilePathName(rewind_file))));
-	checkpointNumber = *((uint32 *) (read_buf));
-
-	readed = OFileRead(rewind_file, (Pointer) &read_buf, sizeof(XLogRecPtr),
-					   offset, WAIT_EVENT_DATA_FILE_READ);
-	offset += sizeof(XLogRecPtr);
-	if (readed != sizeof(XLogRecPtr))
-		ereport(FATAL, (errcode_for_file_access(),
-						errmsg("could not read redo pointer from rewind file %s",
-							   FilePathName(rewind_file))));
-	chkptredo = *((XLogRecPtr *) (read_buf));
+	rewind_file_read(rewind_file, &offset, &magic, sizeof(magic), "magic");
+	rewind_file_read(rewind_file, &offset, &version, sizeof(version),
+					 "version");
+	if (magic != REWIND_FILE_MAGIC || version != REWIND_FILE_VERSION)
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s has magic %08X version %u, expected "
+							   "magic %08X version %u",
+							   FilePathName(rewind_file), magic, version,
+							   REWIND_FILE_MAGIC, REWIND_FILE_VERSION)));
+	rewind_file_read(rewind_file, &offset, &chkptrec, sizeof(chkptrec),
+					 "chkptrec");
+	rewind_file_read(rewind_file, &offset, &lastXid, sizeof(lastXid),
+					 "lastXid");
+	rewind_file_read(rewind_file, &offset, &checkpointNumber,
+					 sizeof(checkpointNumber), "checkpoint number");
+	rewind_file_read(rewind_file, &offset, &chkptredo, sizeof(chkptredo),
+					 "redo pointer");
 
 	/*
 	 * The file belongs to the recovery pg_rewind prepared: from the redo
@@ -1839,6 +2129,7 @@ replay_rewind(void)
 		chkptredo != GetRedoRecPtr())
 	{
 		FileClose(rewind_file);
+		pfree(read_buf);
 		if (unlink(ORIOLEDB_DATA_DIR "/rewind") < 0 && errno != ENOENT)
 			ereport(FATAL, (errcode_for_file_access(),
 							errmsg("could not remove rewind file: %m")));
@@ -1852,6 +2143,24 @@ replay_rewind(void)
 	}
 
 	elog(LOG, "orioledb rewind started");
+
+	/*
+	 * Remove the trees the target created after the divergence point, see
+	 * mark_target_created() of the plugin.  The source's WAL creates its own
+	 * trees anew, even under the same oids.  Doing it again after a crash is
+	 * harmless.
+	 */
+	rewind_file_read(rewind_file, &offset, &nwiped, sizeof(nwiped),
+					 "number of removed trees");
+	for (i = 0; i < nwiped; i++)
+	{
+		OIndexKey	key;
+
+		rewind_file_read(rewind_file, &offset, &key.oids, sizeof(key.oids),
+						 "removed tree");
+		cleanup_btree(key, true, true);
+	}
+
 	rewind_rows_applying = true;
 
 	/*
@@ -1861,9 +2170,11 @@ replay_rewind(void)
 	 * one inserts the source's table rows, whose secondary index entries may
 	 * need their TOASTed values: those are the source's ones by then.
 	 */
-	replay_rewind_trees(rewind_file, read_buf, offset, false);
-	replay_rewind_trees(rewind_file, read_buf, offset, true);
+	replay_rewind_trees(rewind_file, read_buf, offset, end, false);
+	replay_rewind_trees(rewind_file, read_buf, offset, end, true);
 	rewind_rows_applying = false;
+	FileClose(rewind_file);
+	pfree(read_buf);
 
 	/*
 	 * What checkpoint_shmem_init() took from the target's control file and
@@ -1891,7 +2202,8 @@ replay_rewind(void)
 	 * left behind.
 	 *
 	 * These replace the horizons checkpoint_shmem_init() took from the
-	 * target's own control file.  checkpointRetainXmin ==
+	 * target's own control file; the rows applied above already used them, so
+	 * they are written, not initialised.  checkpointRetainXmin ==
 	 * checkpointRetainXmax == divXid leaves no target xidmap slots trusted:
 	 * every oxid < divXid is settled below the floor (handled via the
 	 * o_buffers write path, which never trips the FROZEN assert), and every
@@ -1899,17 +2211,17 @@ replay_rewind(void)
 	 * arrives.  The rewind file stays until the first checkpoint, so a
 	 * restart before it seeds these again.
 	 */
-	pg_atomic_init_u64(&xid_meta->nextXid, lastXid);
-	pg_atomic_init_u64(&xid_meta->runXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->globalXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->lastXidWhenUpdatedGlobalXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->writtenXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->writeInProgressXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->checkpointRetainXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->checkpointRetainXmax, lastXid);
-	pg_atomic_init_u64(&xid_meta->cleanedXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->cleanedCheckpointXmin, lastXid);
-	pg_atomic_init_u64(&xid_meta->cleanedCheckpointXmax, lastXid);
+	pg_atomic_write_u64(&xid_meta->nextXid, lastXid);
+	pg_atomic_write_u64(&xid_meta->runXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->globalXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->lastXidWhenUpdatedGlobalXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->writtenXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->writeInProgressXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->checkpointRetainXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->checkpointRetainXmax, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmax, lastXid);
 
 	/*
 	 * The undo metadata is left alone.  It was loaded from the target's
@@ -1935,6 +2247,7 @@ replay_rewind(void)
 		pfree(revived_trees);
 	revived_trees = NULL;
 	nrevived_trees = 0;
+	revived_trees_allocated = 0;
 
 	elog(LOG, "orioledb rewind ended");
 }

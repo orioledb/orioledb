@@ -645,3 +645,53 @@ class PgRewindSysTreesTest(PgRewindBase):
                         SELECT name FROM orioledb_index
                             ORDER BY name COLLATE "C"
                     """), replica_indices)
+
+	def test_pg_rewind_sys_trees_target_created_table_files(self):
+		"""
+        The trees of a table the target created after the divergence point
+        are removed with their files: the source's WAL may create other trees
+        under the same oids.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+
+				def master_sql(node):
+					node.safe_psql("""
+                        CREATE TABLE a (id int PRIMARY KEY, v text)
+                            USING orioledb;
+                        INSERT INTO a SELECT i, repeat('x', 3000)
+                            FROM generate_series(1, 100) i;
+                        CHECKPOINT;
+                    """)
+					self.relnode = node.execute(
+					    "SELECT relfilenode FROM pg_class WHERE relname = 'a'"
+					)[0][0]
+					self.datoid = node.execute(
+					    "SELECT oid FROM pg_database "
+					    "WHERE datname = current_database()")[0][0]
+
+				self.rewind_diverged(master, replica,
+				                     self.create_table_sql('o_test', 100), [],
+				                     [master_sql])
+				self.assertEqual(
+				    glob.glob(
+				        os.path.join(master.data_dir, 'orioledb_data',
+				                     str(self.datoid), f'{self.relnode}*')),
+				    [])
+				self.assertEqual(
+				    master.execute("SELECT to_regclass('a') IS NULL"),
+				    [(True, )])
+
+	def test_pg_rewind_sys_trees_target_truncate(self):
+		"""
+        TRUNCATE on the target gives the table new trees, which are removed;
+        the old ones are revived.
+        """
+		replica_sql, _ = self.divergence_sql('o_test')
+		self.check_diverged_rows(self.create_table_sql(
+		    'o_test', 1000), replica_sql, [
+		        "TRUNCATE o_test", "INSERT INTO o_test SELECT i, 'm', 'p' "
+		        "FROM generate_series(1, 10) i"
+		    ])

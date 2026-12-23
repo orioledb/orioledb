@@ -28,6 +28,14 @@ REWIND_KEYS_WARNING = "Target and source servers don't have the OrioleDB rewind 
 
 class PgRewindBase(BaseTest):
 
+	@staticmethod
+	def dlsuffix():
+		if platform == "darwin":
+			return 'dylib'
+		if platform == "win32":
+			return 'dll'
+		return 'so'
+
 	def pg_rewind(self,
 	              target,
 	              source_port,
@@ -38,16 +46,9 @@ class PgRewindBase(BaseTest):
 	              expect_error=False,
 	              kill_after_rewind_file=False,
 	              restore_target_wal=False):
-		if platform == "darwin":
-			dlsuffix = 'dylib'
-		elif platform == "win32":
-			dlsuffix = 'dll'
-		else:
-			dlsuffix = 'so'
-
 		pg_rewind_params = [
 		 get_bin_path("pg_rewind"),
-		 extension_option, f"pg_rewind_orioledb.{dlsuffix}",
+		 extension_option, f"pg_rewind_orioledb.{self.dlsuffix()}",
 		 "--target-pgdata", target,
 		]  # yapf: disable
 
@@ -569,6 +570,27 @@ class PgRewindBase(BaseTest):
 			    con.execute("""
                     SELECT orioledb_tbl_check('o_test'::regclass, true)
                 """)[0][0])
+
+	def check_diverged_rows(self,
+	                        setup_sql,
+	                        replica_sql,
+	                        master_sql,
+	                        conf=None,
+	                        table='o_test'):
+		"""
+        Diverge the nodes, rewind the master onto the promoted replica and
+        check that both have the same rows of the table.
+        """
+		with self.node as master:
+			if conf:
+				master.append_conf(**conf)
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica, setup_sql, replica_sql,
+				                     master_sql)
+				query = f"SELECT * FROM {table} ORDER BY 1, 2"
+				self.assertEqual(master.execute(query), replica.execute(query))
 
 	def assert_same_tables(self, master, replica, tables=('o_test', )):
 		for table in tables:
