@@ -1172,6 +1172,8 @@ o_rescan_custom_scan(CustomScanState *node)
 			ix_plan_state->ostate.iterator = NULL;
 		}
 
+		ix_plan_state->ostate.rangeEndsWithBatch = false;
+
 		/*
 		 * The slot's by-reference values may point into the batch's page
 		 * image, which was freed with the iterator.

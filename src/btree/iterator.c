@@ -1209,17 +1209,15 @@ o_btree_iterator_create(BTreeDescr *desc, void *key, BTreeKeyType kind,
 	{
 		BTreePageItemLocator *loc = &it->context.items[it->context.index].locator;
 
+		/* Built on demand, as the fetch loop's key is (see curKeyLoc) */
 		if (BTREE_PAGE_LOCATOR_IS_VALID(it->context.img, loc) &&
 			partial_load_chunk(&it->context.partial, it->context.img,
 							   loc->chunkOffset, NULL))
 		{
-			OTuple		tup;
-
-			BTREE_PAGE_READ_LEAF_TUPLE(tup, it->context.img, loc);
-			copy_fixed_leaf_key(desc, &it->curKey, tup);
+			it->curKeyLoc = *loc;
 			it->curKeySet = true;
 			it->curKeyReturned = false;
-			it->curKeyLazy = false;
+			it->curKeyLazy = true;
 		}
 	}
 
@@ -1649,7 +1647,8 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	BtreeIterationEnd *endPtr = NULL;
 	BTreePageItemLocator *loc;
 	BTreePageItemLocator probe;
-	OffsetNumber stop;
+	OffsetNumber stop,
+				boundStop;
 	bool		partial;
 
 	if (!IT_IS_FORWARD(it) || it->fetchCallback != NULL ||
@@ -1696,19 +1695,27 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 
 	/* Stop at the first item past the end bound */
 	stop = loc->chunkItemsCount;
+	boundStop = loc->chunkItemsCount;
 	if (endPtr != NULL && iterator_end_may_be_on_page(it, endPtr))
 	{
+		OffsetNumber low = loc->itemOffset,
+					high = stop;
 		OTuple		tuple;
 
+		/* The first item past the bound; the chunk is sorted */
 		probe = *loc;
-		for (; probe.itemOffset < stop; probe.itemOffset++)
+		while (low < high)
 		{
+			probe.itemOffset = low + (high - low) / 2;
 			BTREE_PAGE_READ_LEAF_TUPLE(tuple, context->img, &probe);
 			if (o_btree_cmp(desc, &tuple, BTreeKeyLeafTuple, endKey,
 							endKind) >= (endIsIncluded ? 1 : 0))
-				break;
+				high = probe.itemOffset;
+			else
+				low = probe.itemOffset + 1;
 		}
-		stop = probe.itemOffset;
+		stop = low;
+		boundStop = stop;
 	}
 
 	/* Stop at the first item that needs o_find_tuple_version() */
@@ -1767,6 +1774,7 @@ o_btree_iterator_fetch_batch(BTreeIterator *it, void *endKey,
 	batch->img = context->img;
 	batch->loc = *loc;
 	batch->count = stop - loc->itemOffset;
+	batch->endReached = (stop == boundStop && boundStop < loc->chunkItemsCount);
 	batch->csn = it->oSnapshot.csn;
 
 	/* Position the iterator as if the last batch item was fetched */
