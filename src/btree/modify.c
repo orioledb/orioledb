@@ -417,6 +417,12 @@ retry:
 		}
 		else
 		{
+			/*
+			 * A repeated delete normally leaves the original deleter in
+			 * place.
+			 */
+			if (rewind_rows_applying && action == BTreeOperationDelete)
+				rewind_freeze_tombstone(desc, blkno, tuphdr);
 			unlock_release(&context, true);
 			if (callbackInfo->modifyDeletedCallback)
 				callbackInfo->modifyDeletedCallback(desc, curTuple,

@@ -27,6 +27,44 @@ from .pg_rewind_base import PgRewindBase
 
 class PgRewindHorizonsTest(PgRewindBase):
 
+	def test_pg_rewind_reused_delete_oxid(self):
+		"""Replaying the insert must not undo the target's deletion."""
+		same = [
+		    "BEGIN; INSERT INTO o_test VALUES (5000, 'x', 'y'); "
+		    "DELETE FROM o_test WHERE id = 5000; COMMIT;"
+		]
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica,
+				                     self.create_table_sql('o_test', 100),
+				                     same, same)
+				self.assert_same_tables(master, replica)
+
+	def test_pg_rewind_reused_secondary_oxid(self):
+		"""Earlier secondary keys survive even after the current row changes."""
+		setup = self.create_table_sql('o_test', 2000)
+		setup += "CREATE INDEX o_test_val ON o_test (val);"
+		same = [
+		    "UPDATE o_test SET val = 'x' WHERE id = 5",
+		    "UPDATE o_test SET val = 'y' WHERE id = 5"
+		]
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica, setup,
+				    same + ["UPDATE o_test SET val = 'x' WHERE id = 5"],
+				    same + ["UPDATE o_test SET val = 'a' WHERE id = 5"])
+				self.assert_same_tables(master, replica)
+				self.assertEqual(
+				    master.execute(
+				        "SET enable_seqscan = off; "
+				        "SELECT id FROM o_test WHERE val IN ('x', 'y', 'a')"),
+				    [(5, )])
+
 	def test_pg_rewind_keys_crash_after_capture(self):
 		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')
 
