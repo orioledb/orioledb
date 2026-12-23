@@ -95,7 +95,8 @@ If you are interested in OrioleDB's benefits in production, please
 Join the [OrioleDB Discord server](https://discord.gg/aC6andsRK3) to ask
 questions and discuss OrioleDB with its developers and users.  Bug reports
 and feature requests go to
-[GitHub issues](https://github.com/orioledb/orioledb/issues).
+[GitHub issues](https://github.com/orioledb/orioledb/issues).  To report a
+security vulnerability, see [SECURITY.md](./SECURITY.md).
 
 ## Installation
 
