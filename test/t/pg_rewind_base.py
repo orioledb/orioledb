@@ -1046,8 +1046,11 @@ class PgRewindBase(BaseTest):
 			con1.execute("SELECT orioledb_flush_local_wal()")
 			return {'master': master_changes, 'replica': replica_changes}
 
-		def after_rewind(self):
+		def rollback_source_ddl(self):
 			self.con1.rollback()
+			self.con1.close()
+
+		def after_rewind(self):
 			self.test_case.catchup_orioledb(self.master)
 			self.test_case.assertEqual(
 			    self.master.execute("SELECT COUNT(*) FROM test2")[0][0], 5)

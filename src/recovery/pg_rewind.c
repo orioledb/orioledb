@@ -435,6 +435,22 @@ get_tup_oxid_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 }
 
 /*
+ * Keep the tree from being dropped or rewritten while it is read.  A source
+ * transaction may hold a conflicting lock until the rewind returns.
+ * Fetch the descriptor after taking the lock and accepting invalidations.
+ */
+static void
+lock_rewind_source_tree(ORelOids *oids)
+{
+	if (!o_tables_rel_try_lock(oids, AccessShareLock, NULL))
+		ereport(ERROR,
+				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+				 errmsg("could not lock OrioleDB source tree (%u, %u, %u)",
+						oids->datoid, oids->reloid, oids->relnode),
+				 errhint("Finish transactions holding conflicting locks on the source, then retry pg_rewind.")));
+}
+
+/*
  * Appends the whole tree of an index the target may have dropped, if the
  * source has it.
  */
@@ -446,7 +462,7 @@ append_revived_tree(RewindOutput *out, OIndexChunkKey *ix_key)
 	uint8		deleted = false;
 	OTuple		tup;
 
-	o_tables_rel_lock(&ix_key->oids, AccessShareLock);
+	lock_rewind_source_tree(&ix_key->oids);
 	ix_descr = o_fetch_index_descr(ix_key->oids, ix_key->type, false, NULL);
 	if (ix_descr == NULL)
 		return;
@@ -825,12 +841,8 @@ process_tree(RewindOutput *out, TreeKeys *tree)
 	appendHton32StringInfo(str, tree->oids.relnode);
 	appendHton32StringInfo(str, tree->oids.spcoid);
 
-	/*
-	 * Keep the tree from being dropped or rewritten while it is read.  The
-	 * descriptors are fetched after the lock, which accepts invalidations.
-	 */
 	if (!IS_SYS_TREE_OIDS(tree->oids))
-		o_tables_rel_lock(&tree->oids, AccessShareLock);
+		lock_rewind_source_tree(&tree->oids);
 
 	sys_tree_num = fill_descrs(tree->oids, tree->ix_type, &descr, &indexDescr);
 	is_table = sys_tree_num < 0 && tree->ix_type == oIndexInvalid;

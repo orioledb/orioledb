@@ -835,8 +835,6 @@ class PgRewindTest(PgRewindBase):
 				replica.promote()
 				replica.safe_psql("CHECKPOINT;")
 				master.safe_psql("UPDATE o_test SET val = 'master'")
-				replica.safe_psql("ALTER SYSTEM SET lock_timeout = '100ms'")
-				replica.safe_psql("SELECT pg_reload_conf()")
 				replica.safe_psql(
 				    "SELECT pg_create_physical_replication_slot('origin')")
 				with replica.connect() as con:
@@ -847,7 +845,7 @@ class PgRewindTest(PgRewindBase):
 					                                  'origin',
 					                                  expect_error=True)
 					con.rollback()
-				self.assertIn('lock timeout', err.decode())
+				self.assertIn(b'could not lock OrioleDB source tree', err)
 				self.assertFalse(
 				    os.path.exists(
 				        os.path.join(master.data_dir, 'orioledb_data',

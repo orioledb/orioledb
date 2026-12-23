@@ -46,6 +46,10 @@ started` and `orioledb rewind ended`.  `--dry-run` reads the target's WAL and
 checks the keys described below, but neither asks the source for rows nor
 writes anything to the target.
 
+If a transaction holds a conflicting lock on an OrioleDB tree that
+`pg_rewind` needs to read, finish that transaction on the source and retry
+`pg_rewind`.
+
 ## Transactions in progress at the failover
 
 A promotion rolls back the transactions still in progress, which the old

@@ -534,11 +534,12 @@ class PgRewindSysTreesTest(PgRewindBase):
 			master.start()
 
 			with self.getReplica() as replica:
+				in_progress = self._RewindSysTreesInProgressTest(self)
 				tests: List[self._RewindTest] = [
 				    self._SecondaryIndexRevivalTest(self),
 				    self._PrimaryIndexRevivalTest(self),
 				    self._TableRevivalTest(self),
-				    self._RewindSysTreesInProgressTest(self),
+				    in_progress,
 				    self._ReplicaTableDropTest(self),
 				    self._NewTablesOnTargetAfterPromoteTest(self),
 				    self._ToastAfterSysTreeRevivalTest(self)
@@ -619,6 +620,14 @@ class PgRewindSysTreesTest(PgRewindBase):
 				    "gssencmode": 'disable',
 				    "target_session_attrs": 'any'
 				}
+				try:
+					_, _, err = self.pg_rewind_master(master,
+					                                  replica.port,
+					                                  master_slot,
+					                                  expect_error=True)
+					self.assertIn(b'could not lock OrioleDB source tree', err)
+				finally:
+					in_progress.rollback_source_ddl()
 				self.pg_rewind_master(master,
 				                      replica.port,
 				                      master_slot,
