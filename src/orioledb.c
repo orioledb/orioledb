@@ -195,6 +195,7 @@ int			debug_commit_window_ms = 0;
 bool		debug_checkpoint_error = false;
 int			debug_undo_numa_nodes = 0;
 int			debug_rewind_crash_after_rows = 0;
+bool		debug_rewind_keys_fail = false;
 #endif
 
 /* For page eviction/read checkpoint test only */
@@ -1594,6 +1595,16 @@ _PG_init(void)
 							PGC_POSTMASTER,
 							0,
 							NULL, NULL, NULL);
+	DefineCustomBoolVariable("orioledb.debug_rewind_keys_fail",
+							 "Makes a promotion fail to write the rewind keys.",
+							 "For tests of a promotion that cannot save the keys"
+							 " of the rows it rolled back.  Never set this on a"
+							 " real cluster.",
+							 &debug_rewind_keys_fail,
+							 false,
+							 PGC_POSTMASTER,
+							 0,
+							 NULL, NULL, NULL);
 #endif							/* IS_DEV */
 
 	if (orioledb_s3_mode)

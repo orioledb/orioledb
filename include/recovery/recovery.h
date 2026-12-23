@@ -29,6 +29,7 @@ extern void o_emit_recovery_finish_rollbacks(void);
 extern bool rewind_keys_capturing;
 extern void rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action,
 								OTuple tuple, bool isKey);
+extern void rewind_keys_start(int worker_id);
 extern void rewind_keys_remove_parts(void);
 extern void rewind_keys_finish_process(int worker_id);
 extern void rewind_keys_captured_all(XLogRecPtr switchpoint);

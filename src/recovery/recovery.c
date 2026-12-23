@@ -1823,7 +1823,12 @@ o_recovery_finish_hook(bool cleanup)
 	XLogRecPtr	rewind_switchpoint = InvalidXLogRecPtr;
 
 	recovery_single = *recovery_single_process;
-	if (ArchiveRecoveryRequested)
+
+	/*
+	 * Only the end of archive recovery forks a timeline, which needs the keys
+	 * for pg_rewind.  A shutdown of a standby (cleanup is false) does not.
+	 */
+	if (cleanup && ArchiveRecoveryRequested)
 	{
 		rewind_switchpoint = GetXLogReplayRecPtr(NULL);
 		rewind_keys_remove_parts();
@@ -1847,7 +1852,7 @@ o_recovery_finish_hook(bool cleanup)
 
 	update_proc_retain_undo_location(-1);
 	recovery_finish(-1);
-	if (ArchiveRecoveryRequested)
+	if (XLogRecPtrIsValid(rewind_switchpoint))
 		rewind_keys_captured_all(rewind_switchpoint);
 
 	if (!recovery_single)
@@ -2630,8 +2635,7 @@ recovery_finish(int worker_id)
 	 * Record the rows the in-progress transactions are rolled back on, for
 	 * pg_rewind of the old primary (see rewind_keys_capture()).
 	 */
-	rewind_keys_capturing =
-		XLogRecPtrIsValid(pg_atomic_read_u64(recovery_rewind_keys_switchpoint));
+	rewind_keys_start(worker_id);
 
 	hash_seq_init(&hash_seq, recovery_xid_state_hash);
 	while ((cur_state = (RecoveryXidState *) hash_seq_search(&hash_seq)) != NULL)

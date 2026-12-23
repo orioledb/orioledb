@@ -1221,3 +1221,45 @@ class PgRewindInProgressTest(PgRewindBase):
 					self.assertEqual(twin.execute(query), [(1001, 1000)])
 				finally:
 					twin.cleanup()
+
+	def test_pg_rewind_keys_capture_fails(self):
+		"""
+        A promotion that cannot write the keys of the rows it rolls back still
+        promotes, with a warning, and pg_rewind refuses to rewind its old
+        primary.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 100))
+				replica.append_conf(primary_slot_name='replica')
+				replica.append_conf('orioledb.debug_rewind_keys_fail = on')
+				replica.start()
+				con = master.connect()
+				con.begin()
+				con.execute("UPDATE o_test SET val = 'trx'")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				con.commit()
+				con.close()
+				replica.safe_psql(
+				    "INSERT INTO o_test VALUES (1000, 'replica', 'x')")
+				with open(replica.pg_log_file) as f:
+					log = f.read()
+				self.assertIn('could not write rewind keys file', log)
+				self.assertIn('are incomplete, they are not logged', log)
+
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				_, _, err = self.pg_rewind_master(master,
+				                                  replica.port,
+				                                  'origin',
+				                                  expect_error=True)
+				self.assertIn('no complete OrioleDB rewind keys', err.decode())

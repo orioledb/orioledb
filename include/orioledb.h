@@ -601,6 +601,7 @@ extern int	debug_commit_window_ms;
 extern bool debug_checkpoint_error;
 extern int	debug_undo_numa_nodes;
 extern int	debug_rewind_crash_after_rows;
+extern bool debug_rewind_keys_fail;
 #endif
 
 /* For page eviction/read checkpoint test only */
