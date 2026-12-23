@@ -1607,15 +1607,23 @@ o_exec_prefetch_primary(OTableDescr *descr, OScanState *ostate)
 		o_fill_pindex_tuple_key_bound(&descr->indices[ostate->ixNum]->desc,
 									  o_btree_iterator_batch_tuple(batch),
 									  &window->bounds[n]);
-		(void) fastpath_prepare_prefetch(&primary->desc,
-										 (Pointer) &window->bounds[n],
-										 BTreeKeyBound,
-										 &window->metas[n]);
+		/* Not set above, and fastpath_rebind_meta() reads it */
+		window->bounds[n].n_row_keys = 0;
+		/* The bounds of a batch differ in their values only, mostly */
+		if (n == 0 ||
+			!fastpath_rebind_meta(&window->metas[0],
+								  &window->bounds[0],
+								  &window->bounds[n],
+								  &window->metas[n]))
+			(void) fastpath_prepare_prefetch(&primary->desc,
+											 (Pointer) &window->bounds[n],
+											 BTreeKeyBound,
+											 &window->metas[n]);
 		o_btree_iterator_batch_next(batch);
 		n++;
 	}
 	fastpath_prefetch_leaves(&primary->desc, n, window->metas,
-							 window->hints);
+							 window->hints, window->chunks);
 	ostate->primaryHintsCount = n;
 	ostate->primaryHintsPos = 0;
 }
@@ -1659,14 +1667,21 @@ o_exec_fetch_batch_primary(OTableDescr *descr, OScanState *ostate,
 		hint = window->hints[pos];
 
 		descr->noInvalidation = true;
-		tuple = o_btree_find_tuple_by_key_meta(&primary->desc,
-											   (Pointer) &window->bounds[pos],
-											   BTreeKeyBound, &ostate->oSnapshot,
-											   &tupleCsn,
-											   ss->ss_ScanTupleSlot->tts_mcxt,
-											   &hint,
-											   window->metas[pos].enabled ?
-											   &window->metas[pos] : NULL);
+		if (!window->metas[pos].enabled ||
+			!fastpath_fetch_leaf_tuple(&primary->desc,
+									   &window->metas[pos], &hint,
+									   &window->chunks[pos],
+									   &ostate->oSnapshot,
+									   ss->ss_ScanTupleSlot->tts_mcxt,
+									   &tuple, &tupleCsn))
+			tuple = o_btree_find_tuple_by_key_meta(&primary->desc,
+												   (Pointer) &window->bounds[pos],
+												   BTreeKeyBound, &ostate->oSnapshot,
+												   &tupleCsn,
+												   ss->ss_ScanTupleSlot->tts_mcxt,
+												   &hint,
+												   window->metas[pos].enabled ?
+												   &window->metas[pos] : NULL);
 		descr->noInvalidation = false;
 
 		/* Deleted or updated concurrently: go on to the next one */

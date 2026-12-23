@@ -32,6 +32,8 @@ typedef struct OScanPrimaryPrefetch
 {
 	/* primary leaves of the rows, being loaded into cache */
 	BTreeLocationHint hints[O_SCAN_PRIMARY_PREFETCH];
+	/* and the chunks of their keys, where the prefetch found them */
+	FastpathLeafChunk chunks[O_SCAN_PRIMARY_PREFETCH];
 	/* their keys and fast-path searches, ready for the lookups */
 	OBTreeKeyBound bounds[O_SCAN_PRIMARY_PREFETCH];
 	FastpathFindDownlinkMeta metas[O_SCAN_PRIMARY_PREFETCH];
