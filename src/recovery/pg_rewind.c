@@ -18,8 +18,11 @@
 
 #include "orioledb.h"
 
+#include "btree/find.h"
 #include "btree/io.h"
 #include "btree/iterator.h"
+#include "btree/page_chunks.h"
+#include "btree/page_state.h"
 #include "catalog/o_tables.h"
 #include "catalog/sys_trees.h"
 #include "checkpoint/control.h"
@@ -47,6 +50,7 @@
 #include "port/pg_crc32c.h"
 #include "storage/fd.h"
 #include "utils/memutils.h"
+#include "utils/page_pool.h"
 #include "utils/pg_lsn.h"
 #include "utils/stopevent.h"
 #include "utils/tuplestore.h"
@@ -1004,7 +1008,91 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 #define REWIND_ROWS_PER_OXID 1024
 
 bool		rewind_rows_applying = false;
+static OXid rewind_xid_floor = InvalidOXid;
 static int	rewind_rows_in_oxid = 0;
+
+/*
+ * The target shut down cleanly, so its deletions are settled.  A repeated
+ * delete would keep the target's oxid and undo chain.  Once replay reuses
+ * that oxid it could mistake the deletion for its own and roll it back.
+ * Keep the deletion status (including PK changes and partition moves).
+ * The caller holds the leaf page lock.
+ */
+void
+rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
+						BTreeLeafTuphdr *hdr)
+{
+	OXid		oxid = XACT_INFO_GET_OXID(hdr->xactInfo);
+
+	Assert(rewind_rows_applying);
+	Assert(hdr->deleted != BTreeLeafTupleNonDeleted);
+	if (!OXidIsValid(rewind_xid_floor) || oxid < rewind_xid_floor ||
+		XACT_INFO_IS_LOCK_ONLY(hdr->xactInfo))
+		return;
+
+	START_CRIT_SECTION();
+	page_block_reads(blkno);
+	hdr->xactInfo = OXID_GET_XACT_INFO(REWIND_OXID, RowLockUpdate, false);
+	hdr->undoLocation = InvalidUndoLocation;
+	hdr->chainHasLocks = false;
+	MARK_DIRTY(desc, blkno);
+	END_CRIT_SECTION();
+}
+
+/*
+ * The table's rewind keys identify the primary tuples.  Deleting them also
+ * reaches their current secondary keys, but older values of indexed columns
+ * can have left tombstones anywhere in a secondary tree.  Walk its leaves
+ * once, while the target's transaction horizons still apply.
+ */
+static void
+rewind_freeze_secondary(OIndexDescr *index)
+{
+	BTreeDescr *desc = &index->desc;
+	OBTreeFindPageContext context;
+	OFixedKey	hikey;
+	bool		first = true;
+
+	if (index->state != OINDEX_STATE_VALID || rewind_tree_revived(index->oids))
+		return;
+
+	o_btree_load_shmem_pinned(desc);
+	init_page_find_context(&context, desc, COMMITSEQNO_INPROGRESS,
+						   BTREE_PAGE_FIND_MODIFY);
+	for (;;)
+	{
+		OInMemoryBlkno blkno;
+		Page		page;
+		BTreePageItemLocator loc;
+		bool		rightmost;
+
+		CHECK_FOR_INTERRUPTS();
+		if (find_page(&context, first ? NULL : &hikey.tuple,
+					  first ? BTreeKeyNone : BTreeKeyNonLeafKey, 0) != OFindPageResultSuccess)
+			elog(ERROR, "could not find secondary index page during rewind");
+		blkno = context.items[context.index].blkno;
+		page = O_GET_IN_MEMORY_PAGE(blkno);
+		rightmost = O_PAGE_IS(page, RIGHTMOST);
+		if (!rightmost)
+			copy_fixed_hikey(desc, &hikey, page);
+
+		if (PAGE_GET_N_VACATED(page) > 0)
+		{
+			BTREE_PAGE_FOREACH_ITEMS(page, &loc)
+			{
+				BTreeLeafTuphdr *hdr = (BTreeLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(page, &loc);
+
+				if (hdr->deleted != BTreeLeafTupleNonDeleted)
+					rewind_freeze_tombstone(desc, blkno, hdr);
+			}
+		}
+		unlock_page(blkno);
+		if (rightmost)
+			break;
+		first = false;
+	}
+	btree_unpin_meta_page();
+}
 
 static void
 start_rewind_oxid(void)
@@ -2018,6 +2106,14 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 								   (!insert_pass && descr) ? descr->toast : NULL);
 		}
 
+		if (descr && !insert_pass)
+		{
+			int			ix;
+
+			for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
+				rewind_freeze_secondary(descr->indices[ix]);
+		}
+
 		if (sys_tree_num == SYS_TREES_O_INDICES)
 			replay_revived_indices(rewind_file, read_buf, &offset,
 								   !insert_pass);
@@ -2170,7 +2266,9 @@ replay_rewind(void)
 	 * one inserts the source's table rows, whose secondary index entries may
 	 * need their TOASTed values: those are the source's ones by then.
 	 */
+	rewind_xid_floor = lastXid;
 	replay_rewind_trees(rewind_file, read_buf, offset, end, false);
+	rewind_xid_floor = InvalidOXid;
 	replay_rewind_trees(rewind_file, read_buf, offset, end, true);
 	rewind_rows_applying = false;
 	FileClose(rewind_file);

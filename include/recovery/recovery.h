@@ -45,6 +45,8 @@ extern bool rewind_tree_revived(ORelOids oids);
  * undo is gone.
  */
 extern bool rewind_rows_applying;
+extern void rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
+									BTreeLeafTuphdr *hdr);
 #define RECOVERY_WRITTEN_BY(xactInfo, oxid) \
 	(!rewind_rows_applying && XACT_INFO_WRITTEN_BY((xactInfo), (oxid)))
 extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);
