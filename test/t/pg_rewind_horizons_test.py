@@ -120,6 +120,40 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    "orioledb rewind skipped secondary scan of o_test_include",
 				    messages)
 
+	def test_pg_rewind_commit_after_checkpoint_with_open_trx(self):
+		"""
+        A transaction is open at the last common checkpoint and at the
+        divergence point, and others commit in between.  The replay of
+        those commits must not move the xid horizon past the open
+        transaction, which the source's WAL rolls back later.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				con = master.connect()
+				con.begin()
+				con.execute("UPDATE o_test SET val = 'trx' WHERE id = 1")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("CHECKPOINT;")
+				for i in (2, 3):
+					master.safe_psql(
+					    f"UPDATE o_test SET val = 'later' WHERE id = {i}")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				con.commit()
+				con.close()
+				self.rewind_and_follow(master, replica)
+				self.exercise_rewound(master, replica)
+
 	def test_pg_rewind_keys_crash_after_capture(self):
 		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')
 
