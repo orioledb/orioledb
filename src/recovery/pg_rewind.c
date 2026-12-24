@@ -1244,6 +1244,11 @@ rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
  * reaches their current secondary keys, but older values of indexed columns
  * can have left tombstones anywhere in a secondary tree.  Walk its leaves
  * once, while the target's transaction horizons still apply.
+ *
+ * Only the tombstones of the transactions the source's WAL does not finish
+ * the same way matter: the ones the target ran after the divergence point
+ * and the ones in progress there.  The plugin's scan hints tell which
+ * indexes they cannot have touched, see can_skip_secondary_scans there.
  */
 static void
 rewind_freeze_secondary(OIndexDescr *index)
