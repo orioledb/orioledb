@@ -5458,6 +5458,7 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 	{
 		case WAL_REC_XID:
 			advance_oxids(rec->oxid);
+			unsettle_oxid(rec->oxid);
 			recovery_switch_to_oxid(rec->oxid, -1);
 
 			/*

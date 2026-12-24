@@ -154,6 +154,85 @@ class PgRewindHorizonsTest(PgRewindBase):
 				self.rewind_and_follow(master, replica)
 				self.exercise_rewound(master, replica)
 
+	def check_row_of_unnamed_oxid(self, source_change):
+		"""
+        A promoted replica is rewound onto the master.  A master's
+        transaction was open at the last common checkpoint and committed
+        long after the split, and a transaction that started after it changed
+        a row and committed before that checkpoint.  The oxid of the latter
+        is above the one the replay starts from, but the replayed WAL does
+        not name it: its row is a committed one, and the master's later
+        change of the row applies to it.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql("""
+                    CREATE TABLE o_test (
+                        id integer NOT NULL PRIMARY KEY,
+                        val text,
+                        pad text
+                    ) USING orioledb;
+                    INSERT INTO o_test
+                        SELECT id, 'orig', repeat('x', 60)
+                        FROM generate_series(1, 100) id;
+                    CREATE INDEX o_test_val ON o_test (val);
+                    CREATE TABLE o_other (id integer PRIMARY KEY, val text)
+                        USING orioledb;
+                    INSERT INTO o_other VALUES (1, 'orig');
+                """)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				con = master.connect()
+				con.begin()
+				con.execute("UPDATE o_other SET val = 'trx' WHERE id = 1")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				master.safe_psql("UPDATE o_test SET val = 'old' WHERE id = 5")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				master.safe_psql(source_change)
+				con.commit()
+				con.close()
+
+				master_slot = 'origin'
+				master.safe_psql(
+				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
+				)
+				self.pg_rewind_master(replica, master.port, master_slot)
+				# Stay on the master's timeline, not the replica's own one
+				replica.append_conf(recovery_target_timeline='current')
+				primary_conninfo = {
+				    "host": master.host,
+				    "port": master.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(replica, master, primary_conninfo,
+				                             master_slot)
+				self.catchup_orioledb(replica)
+				self.assert_same_tables(replica, master, ('o_test', 'o_other'))
+				self.check_scans_agree(
+				    replica,
+				    ["SELECT id, val FROM o_test WHERE val > '' ORDER BY id"])
+
+	def test_pg_rewind_update_of_row_of_unnamed_oxid(self):
+		# a short column of a wide row: replay reads the row to rebuild it
+		self.check_row_of_unnamed_oxid(
+		    "UPDATE o_test SET val = 'new' WHERE id = 5")
+
+	def test_pg_rewind_delete_of_row_of_unnamed_oxid(self):
+		self.check_row_of_unnamed_oxid("DELETE FROM o_test WHERE id = 5")
+
 	SKIP_SCAN_SETUP = """
         CREATE TABLE o_test (
             id integer NOT NULL PRIMARY KEY,

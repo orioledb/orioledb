@@ -2442,6 +2442,7 @@ replay_rewind(void)
 	XLogRecPtr	chkptredo;
 	uint32		nwiped;
 	HTAB	   *scan_hints;
+	OXid		targetNextXid;
 	uint32		i;
 
 	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
@@ -2554,24 +2555,18 @@ replay_rewind(void)
 	/*
 	 * Seed the xid horizons from divXid (lastXid).  divXid is the lowest xid
 	 * the source's WAL will reference (see pg_rewind_orioledb.c), so it is
-	 * both the runXmin / globalXmin floor and the nextXid to assign: the
-	 * first replayed transaction carries exactly this oxid, and
-	 * advance_oxids() only initialises a slot to INPROGRESS when the incoming
-	 * oxid is >= nextXid.  Seeding nextXid at divXid (rather than divXid + 1)
-	 * is what lets the first replayed transaction get a fresh INPROGRESS slot
-	 * instead of inheriting the stale FROZEN slot the target's own xidmap
-	 * left behind.
+	 * the runXmin / globalXmin floor.
 	 *
 	 * These replace the horizons checkpoint_shmem_init() took from the
 	 * target's own control file; the rows applied above already used them, so
 	 * they are written, not initialised.  checkpointRetainXmin ==
 	 * checkpointRetainXmax == divXid leaves no target xidmap slots trusted:
 	 * every oxid < divXid is settled below the floor (handled via the
-	 * o_buffers write path, which never trips the FROZEN assert), and every
-	 * oxid >= divXid is initialised fresh by advance_oxids() as WAL_REC_XID
-	 * arrives.  The rewind file stays until the first checkpoint, so a
-	 * restart before it seeds these again.
+	 * o_buffers write path, which never trips the FROZEN assert).  The rewind
+	 * file stays until the first checkpoint, so a restart before it seeds
+	 * these again.
 	 */
+	targetNextXid = pg_atomic_read_u64(&xid_meta->nextXid);
 	pg_atomic_write_u64(&xid_meta->nextXid, lastXid);
 	pg_atomic_write_u64(&xid_meta->runXmin, lastXid);
 	pg_atomic_write_u64(&xid_meta->globalXmin, lastXid);
@@ -2583,6 +2578,19 @@ replay_rewind(void)
 	pg_atomic_write_u64(&xid_meta->cleanedXmin, lastXid);
 	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmin, lastXid);
 	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmax, lastXid);
+
+	/*
+	 * The oxids from divXid up to the target's nextXid are still on the
+	 * tuples of its trees.  The target shut down cleanly and the rows above
+	 * replaced what the source does not have, so those tuples are committed
+	 * ones.  But not every such transaction ends in the WAL to replay: one
+	 * that started after the transaction divXid belongs to and finished
+	 * before the last common checkpoint leaves no record there.  Replay would
+	 * take its tuples for unfinished ones and look for their undo, which is
+	 * gone.  So settle all these oxids; replay puts the ones the WAL names
+	 * back in progress, see unsettle_oxid().
+	 */
+	settle_oxids(targetNextXid);
 
 	/*
 	 * The undo metadata is left alone.  It was loaded from the target's
