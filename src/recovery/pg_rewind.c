@@ -1093,6 +1093,53 @@ rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
 	END_CRIT_SECTION();
 }
 
+typedef struct RewindScanHintEntry
+{
+	ORelOids	oids;
+	uint32		table_version;
+	uint64		changed_leaf_attrs;
+} RewindScanHintEntry;
+
+/*
+ * Primary leaf fields are in table column order when neither bridging nor
+ * the implicit CTID key adds a field. Index descriptors store all their leaf
+ * fields, including INCLUDE columns and the primary-key suffix.
+ */
+static uint64
+rewind_changed_index_inputs(OTableDescr *table, HTAB *scan_hints)
+{
+	RewindScanHintEntry *hint;
+	OIndexDescr *primary = table->indices[PrimaryIndexNumber];
+
+	if (scan_hints == NULL || primary->bridging || primary->primaryIsCtid ||
+		primary->leafTupdesc->natts != table->tupdesc->natts)
+		return PG_UINT64_MAX;
+	hint = hash_search(scan_hints, &table->oids, HASH_FIND, NULL);
+	if (!hint || hint->table_version != table->version)
+		return PG_UINT64_MAX;
+	return hint->changed_leaf_attrs;
+}
+
+static bool
+rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
+{
+	int			i;
+
+	if (changed == PG_UINT64_MAX || index->expressions != NIL ||
+		index->predicate != NIL)
+		return false;
+
+	for (i = 0; i < index->leafTupdesc->natts; i++)
+	{
+		AttrNumber	attnum = index->tableAttnums[i];
+
+		if (attnum <= 0 || attnum > 64 ||
+			(changed & (UINT64CONST(1) << (attnum - 1))) != 0)
+			return false;
+	}
+	return true;
+}
+
 /*
  * The table's rewind keys identify the primary tuples.  Deleting them also
  * reaches their current secondary keys, but older values of indexed columns
@@ -2086,7 +2133,7 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
  */
 static void
 replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
-					off_t end, bool insert_pass)
+					off_t end, bool insert_pass, HTAB *scan_hints)
 {
 	while (offset < end)
 	{
@@ -2171,10 +2218,19 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 
 		if (descr && !insert_pass)
 		{
+			uint64		changed = rewind_changed_index_inputs(descr, scan_hints);
 			int			ix;
 
 			for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
-				rewind_freeze_secondary(descr->indices[ix]);
+			{
+				OIndexDescr *index = descr->indices[ix];
+
+				if (rewind_index_inputs_unchanged(index, changed))
+					elog(DEBUG1, "orioledb rewind skipped secondary scan of %s",
+						 NameStr(index->name));
+				else
+					rewind_freeze_secondary(index);
+			}
 		}
 
 		if (sys_tree_num == SYS_TREES_O_INDICES)
@@ -2226,6 +2282,44 @@ check_rewind_file_crc(File rewind_file, char *read_buf)
 	return size - sizeof(pg_crc32c);
 }
 
+static HTAB *
+read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end)
+{
+	HASHCTL		ctl = {0};
+	HTAB	   *hints;
+	uint32		count;
+	uint32		i;
+
+	rewind_file_read(rewind_file, offset, &count, sizeof(count), "scan hint count");
+	if (count == 0)
+		return NULL;
+	if (*offset > end || count > (end - *offset) / sizeof(RewindScanHint))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("invalid scan hint count in rewind file %s",
+							   FilePathName(rewind_file))));
+
+	ctl.keysize = sizeof(ORelOids);
+	ctl.entrysize = sizeof(RewindScanHintEntry);
+	hints = hash_create("orioledb rewind scan hints", Min(count, 256), &ctl,
+						HASH_ELEM | HASH_BLOBS);
+	for (i = 0; i < count; i++)
+	{
+		RewindScanHint hint;
+		RewindScanHintEntry *entry;
+		ORelOids	oids = {0};
+
+		rewind_file_read(rewind_file, offset, &hint, sizeof(hint), "scan hint");
+		oids.datoid = hint.datoid;
+		oids.reloid = hint.reloid;
+		oids.relnode = hint.relnode;
+		oids.spcoid = hint.spcoid;
+		entry = hash_search(hints, &oids, HASH_ENTER, NULL);
+		entry->table_version = hint.table_version;
+		entry->changed_leaf_attrs = hint.changed_leaf_attrs;
+	}
+	return hints;
+}
+
 /*
  * Replays rewind file.
  */
@@ -2243,6 +2337,7 @@ replay_rewind(void)
 	uint32		checkpointNumber;
 	XLogRecPtr	chkptredo;
 	uint32		nwiped;
+	HTAB	   *scan_hints;
 	uint32		i;
 
 	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
@@ -2318,6 +2413,7 @@ replay_rewind(void)
 		cleanup_btree(key, true, true);
 	}
 
+	scan_hints = read_rewind_scan_hints(rewind_file, &offset, end);
 	rewind_rows_applying = true;
 
 	/*
@@ -2328,9 +2424,11 @@ replay_rewind(void)
 	 * need their TOASTed values: those are the source's ones by then.
 	 */
 	rewind_xid_floor = lastXid;
-	replay_rewind_trees(rewind_file, read_buf, offset, end, false);
+	replay_rewind_trees(rewind_file, read_buf, offset, end, false, scan_hints);
+	if (scan_hints)
+		hash_destroy(scan_hints);
 	rewind_xid_floor = InvalidOXid;
-	replay_rewind_trees(rewind_file, read_buf, offset, end, true);
+	replay_rewind_trees(rewind_file, read_buf, offset, end, true, NULL);
 	rewind_rows_applying = false;
 	FileClose(rewind_file);
 	pfree(read_buf);
