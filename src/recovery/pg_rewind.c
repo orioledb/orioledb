@@ -1224,6 +1224,8 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 		(mode != REWIND_ROW_INSERT || add_new))
 	{
 		bool		old_toast_consistent = toast_consistent;
+		bool		key_allocated = false;
+		OTuple		delete_key = rewind_row;
 
 		/*
 		 * The table rows are applied with their secondary index entries.
@@ -1240,14 +1242,21 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 		 */
 		if (rewind_rows_in_oxid == 0)
 			start_rewind_oxid();
+		/* Found rows and list items carry a leaf tuple, even if deleted. */
+		if (add_new && sys_tree_num < 0 && indexDescr &&
+			(mode != REWIND_ROW_INSERT || deleted))
+			delete_key = o_btree_tuple_make_key(&indexDescr->desc, rewind_row,
+											 NULL, true, &key_allocated);
 		if (mode != REWIND_ROW_INSERT)
 			apply_rewind_row(descr, indexDescr, sys_tree_num,
-							 rewind_row,
+							 delete_key,
 							 true);
 		if (add_new && mode != REWIND_ROW_DELETE)
 			apply_rewind_row(descr, indexDescr, sys_tree_num,
-							 rewind_row,
+							 deleted ? delete_key : rewind_row,
 							 deleted);
+		if (key_allocated)
+			pfree(delete_key.data);
 		if (++rewind_rows_in_oxid >= REWIND_ROWS_PER_OXID)
 		{
 			finish_rewind_oxid();
