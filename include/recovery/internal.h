@@ -18,7 +18,7 @@
 
 #include "orioledb.h"
 
-#include "btree/btree.h"
+#include "btree/page_contents.h"
 
 #include "postmaster/bgworker.h"
 #include "recovery/wal_reader.h"
@@ -70,6 +70,10 @@ extern void workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback,
 extern void workers_synchronize(XLogRecPtr csn, bool send_synchronize);
 
 extern void replay_rewind(void);
+
+/* wal_reader.c */
+extern void build_fixed_tuples(const WalRecord *rec, OFixedTuple *tuple1,
+							   OFixedTuple *tuple2);
 
 extern Pointer recovery_first_queue;
 extern uint64 recovery_queue_data_size;
@@ -274,6 +278,7 @@ extern OBTreeModifyCallbackAction recovery_delete_overwrite_callback(BTreeDescr 
 																	 UndoLocation location, RowLockMode *lock_mode,
 																	 BTreeLocationHint *hint,
 																	 void *arg);
+
 extern OBTreeModifyCallbackAction recovery_insert_deleted_primary_callback(BTreeDescr *descr,
 																		   OTuple tup, OTuple *newtup,
 																		   OXid oxid, OTupleXactInfo xactInfo,

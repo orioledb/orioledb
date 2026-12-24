@@ -25,14 +25,12 @@
 #include "postgres_fe.h"
 #include "postgres.h"			/* Still needed for headers below to use Datum */
 
-#include "orioledb.h"
+#include "orioledb_types.h"
 
-#include "catalog/sys_trees.h"
-#include "recovery/pg_rewind_format.h"
-#include "recovery/wal.h"
-#include "recovery/wal_reader.h"
-#include "port/pg_crc32c.h"
+#include "catalog/sys_trees_defs.h"
 #include "checkpoint/control.h"
+#include "recovery/pg_rewind_format.h"
+#include "recovery/wal_reader.h"
 
 #include "access/rmgr.h"
 #include "access/transam.h"

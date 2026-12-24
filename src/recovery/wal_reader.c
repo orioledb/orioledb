@@ -20,29 +20,32 @@
  */
 #ifdef FRONTEND
 #include "postgres_fe.h"
-#endif							/* FRONTEND */
+#endif
 #include "postgres.h"
 
-#include "orioledb.h"
+#include "orioledb_types.h"
 
-#include "catalog/pg_tablespace_d.h"
-
-#include "btree/page_contents.h"
-#include "catalog/sys_trees.h"
+#include "catalog/sys_trees_defs.h"
 #include "recovery/wal_reader.h"
-#include "recovery/wal.h"
-#include "transam/oxid.h"
 
 #include "access/transam.h"
-#include "catalog/pg_class.h"
+#include "catalog/pg_class_d.h"
+#include "catalog/pg_tablespace_d.h"
+
+#ifdef FRONTEND
+#include "common/logging.h"
+#else
+#include "orioledb.h"
+
+#include "btree/page_contents.h"
+#include "recovery/internal.h"
+
 #include "utils/memutils.h"
-#ifndef FRONTEND
+
 #define pg_log_debug(...) elog(DEBUG4, __VA_ARGS__)
 #define pg_log_info(...) elog(LOG, __VA_ARGS__)
 #define pg_log_warning(...) elog(WARNING, __VA_ARGS__)
 #define pg_fatal(...) elog(FATAL, __VA_ARGS__)
-#else
-#include "common/logging.h"
 #endif
 
 /* Parsers */
