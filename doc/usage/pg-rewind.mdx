@@ -50,8 +50,11 @@ makes the checks described below, but neither asks the source for rows nor
 writes anything to the target.
 
 If a transaction holds a conflicting lock on an OrioleDB tree that
-`pg_rewind` needs to read, finish that transaction on the source and retry
-`pg_rewind`.
+`pg_rewind` needs to read, `pg_rewind` fails at once: finish that transaction
+on the source and retry.  To make it wait for the lock instead, set
+`lock_timeout` for its connections to the source, for example with
+`PGOPTIONS="-c lock_timeout=1min"`; it then fails only when the timeout
+expires.
 
 ## Transactions in progress at the failover
 

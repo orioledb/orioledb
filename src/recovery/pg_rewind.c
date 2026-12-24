@@ -47,6 +47,7 @@
 #include "port/pg_bswap.h"
 #include "port/pg_crc32c.h"
 #include "storage/fd.h"
+#include "storage/proc.h"
 #include "utils/memutils.h"
 #include "utils/page_pool.h"
 #include "utils/pg_lsn.h"
@@ -501,13 +502,16 @@ get_tup_oxid_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 
 /*
  * Keep the tree from being dropped or rewritten while it is read.  A source
- * transaction may hold a conflicting lock until the rewind returns.
+ * transaction may hold a conflicting lock for as long as it likes, so do not
+ * wait for it unless the session has lock_timeout to bound the wait.
  * Fetch the descriptor after taking the lock and accepting invalidations.
  */
 static void
 lock_rewind_source_tree(ORelOids *oids)
 {
-	if (!o_tables_rel_try_lock(oids, AccessShareLock, NULL))
+	if (LockTimeout > 0)
+		o_tables_rel_lock(oids, AccessShareLock);
+	else if (!o_tables_rel_try_lock(oids, AccessShareLock, NULL))
 		ereport(ERROR,
 				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
 				 errmsg("could not lock OrioleDB source tree (%u, %u, %u)",
