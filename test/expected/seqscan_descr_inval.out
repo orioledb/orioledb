@@ -1,0 +1,29 @@
+Parsed test spec with 2 sessions
+
+starting permutation: s1_begin s1_declare s1_fetch s2_index s1_other s1_fetch s1_commit
+step s1_begin: BEGIN;
+step s1_declare: DECLARE c CURSOR FOR SELECT * FROM o_seqscan_descr;
+step s1_fetch: FETCH 3 FROM c;
+id|val |num
+--+----+---
+ 1|val1|  1
+ 2|val2|  2
+ 3|val3|  3
+(3 rows)
+
+step s2_index: CREATE INDEX o_seqscan_descr_num_idx ON o_seqscan_descr (num);
+step s1_other: SELECT count(*) FROM o_seqscan_descr_other;
+count
+-----
+   10
+(1 row)
+
+step s1_fetch: FETCH 3 FROM c;
+id|val |num
+--+----+---
+ 4|val4|  4
+ 5|val5|  5
+ 6|val6|  6
+(3 rows)
+
+step s1_commit: COMMIT;

@@ -99,12 +99,6 @@ typedef struct OScanDescData
 	OSnapshot	o_snapshot;
 	ItemPointerData iptr;
 
-	/*
-	 * The table's descriptor, looked up once for the per-row callbacks.  The
-	 * lock the scan holds keeps its layout; a slot keeps the same pointer.
-	 */
-	OTableDescr *descr;
-
 	/* Rows of btree_seq_scan_getnext_batch() not returned yet */
 	OTuple	   *batch;
 	int			batchPos;
@@ -1921,7 +1915,6 @@ orioledb_rescan(TableScanDesc sscan, ScanKey key, bool set_params,
 
 	scan = (OScanDesc) sscan;
 	descr = relation_get_descr(scan->rs_base.rs_rd);
-	scan->descr = descr;
 
 	memcpy(scan->rs_base.rs_key, key, sizeof(ScanKeyData) *
 		   scan->rs_base.rs_nkeys);
@@ -1997,12 +1990,17 @@ orioledb_getnextslot(TableScanDesc sscan, ScanDirection direction,
 		return false;
 
 	scan = (OScanDesc) sscan;
-	if (unlikely(scan->descr == NULL))
-		scan->descr = relation_get_descr(scan->rs_base.rs_rd);
-	descr = scan->descr;
 
 	do
 	{
+		/*
+		 * Read rd_amcache for every row.  A relcache invalidation unpins the
+		 * descriptor, so a pointer kept across rows might get freed.
+		 */
+		descr = (OTableDescr *) scan->rs_base.rs_rd->rd_amcache;
+		if (unlikely(descr == NULL))
+			descr = relation_get_descr(scan->rs_base.rs_rd);
+
 		/*
 		 * The rows may stay in the scan's page image: the slot is refilled
 		 * from the batch or by the next call before the image can change, and
