@@ -97,6 +97,9 @@ typedef struct OrioledbKeyMap
 	int			nrewind_keys;
 	int			rewind_keys_allocated;
 	bool		rewind_keys_found;
+	OXid	   *source_oxids;
+	size_t		nsource_oxids;
+	size_t		source_oxids_allocated;
 
 	/* The start of the target's WAL record being read */
 	XLogRecPtr	cur_lsn;
@@ -384,6 +387,45 @@ send_key_row(PGconn *connection, OrioledbTreeKey *tree_key, uint32 nkeys,
 	pfree(row.data);
 }
 
+static int
+compare_oxids(const void *a, const void *b)
+{
+	OXid		left = *(const OXid *) a;
+	OXid		right = *(const OXid *) b;
+
+	return (left > right) - (left < right);
+}
+
+/* Upload the distinct common-history transactions before any tree keys. */
+static void
+send_source_oxids(PGconn *connection, OrioledbKeyMap *map)
+{
+	OrioledbTreeKey row = {.type = REWIND_CHECK_OXIDS_TYPE};
+	StringInfoData data;
+	size_t		i;
+
+	if (map->nsource_oxids == 0)
+		return;
+	qsort(map->source_oxids, map->nsource_oxids, sizeof(OXid), compare_oxids);
+	initStringInfo(&data);
+	for (i = 0; i < map->nsource_oxids; i++)
+	{
+		uint64		oxid;
+
+		if (i > 0 && map->source_oxids[i] == map->source_oxids[i - 1])
+			continue;
+		if (data.len == REWIND_KEYS_ROW_SIZE)
+		{
+			send_key_row(connection, &row, data.len / sizeof(oxid), &data);
+			resetStringInfo(&data);
+		}
+		oxid = pg_hton64(map->source_oxids[i]);
+		appendBinaryStringInfoNT(&data, (const char *) &oxid, sizeof(oxid));
+	}
+	send_key_row(connection, &row, data.len / sizeof(uint64), &data);
+	pfree(data.data);
+}
+
 /*
  * Sends the keys of a tree, as many rows as needed for every row to fit a
  * bytea.  The source takes consecutive rows of a tree as one.
@@ -478,6 +520,7 @@ libpq_send_key_map(PGconn *connection, OrioledbKeyMap *map)
 		PQputCopyData(connection, (const char *) &extension,
 					  sizeof(extension)) != 1)
 		pg_fatal("could not send COPY data: %s", PQerrorMessage(connection));
+	send_source_oxids(connection, map);
 	for (i = 0; i < map->ntrees; i++)
 		send_tree(connection, &map->trees[i]);
 	if (PQputCopyData(connection, (const char *) &trailer,
@@ -825,7 +868,7 @@ read_ntoh64(char **ptr)
  */
 static int
 add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
-					   const char *what)
+					   const char *what, bool from_target)
 {
 	int			nkeys = 0;
 
@@ -836,10 +879,12 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		uint8		deleted;
 		uint8		formatFlags;
 		uint32		len;
+		OXid		rolled_back_oxid;
 
-		if (end - ptr < (int) (6 * sizeof(uint32) + 2 * sizeof(uint8)))
+		if (end - ptr < (ptrdiff_t) REWIND_KEY_ENTRY_HEADER_SIZE)
 			pg_fatal("%s is truncated", what);
 
+		rolled_back_oxid = read_ntoh64(&ptr);
 		tree_key.type = (OIndexType) read_ntoh32(&ptr);
 		tree_key.datoid = read_ntoh32(&ptr);
 		tree_key.reloid = read_ntoh32(&ptr);
@@ -870,6 +915,18 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		map->tree_key = tree_key;
 		orioledb_key_map_add_key(map,
 								 create_orioledb_key(0, len, ptr, formatFlags));
+
+		if (from_target)
+		{
+			if (map->nsource_oxids == map->source_oxids_allocated)
+			{
+				map->source_oxids_allocated = map->source_oxids_allocated ?
+					map->source_oxids_allocated * 2 : 64;
+				map->source_oxids = pg_realloc_array(map->source_oxids, OXid,
+														map->source_oxids_allocated);
+			}
+			map->source_oxids[map->nsource_oxids++] = rolled_back_oxid;
+		}
 
 		/*
 		 * A transaction open at the fork may have dropped the index on the
@@ -906,7 +963,7 @@ reset_rewind_keys(OrioledbKeyMap *map)
  */
 static void
 extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap *map,
-					const char *where)
+					const char *where, bool from_target)
 {
 	char	   *ptr = XLogRecGetData(record);
 	uint32		len = XLogRecGetDataLen(record);
@@ -954,7 +1011,7 @@ extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap *map,
 			nkeys += add_rewind_key_entries(map, map->rewind_keys[i]->data,
 											map->rewind_keys[i]->data +
 											map->rewind_keys[i]->len,
-											"OrioleDB rewind keys");
+											"OrioleDB rewind keys", from_target);
 		reset_rewind_keys(map);
 		map->rewind_keys_found = true;
 		pg_log_info("added %d keys of rows rolled back at the divergence point, "
@@ -1135,7 +1192,7 @@ read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
 			break;
 		if (XLogRecGetRmid(reader) == ORIOLEDB_RMGR_ID &&
 			(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
-			extract_rewind_keys(reader, map, "the archive");
+			extract_rewind_keys(reader, map, "the archive", false);
 	}
 	XLogReaderFree(reader);
 	if (private.fd >= 0)
@@ -1222,7 +1279,7 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 				pg_fatal("null OrioleDB rewind keys from the source server");
 			nkeys += add_rewind_key_entries(map, keys,
 											keys + PQgetlength(res, i, 0),
-											"OrioleDB rewind keys of the source");
+											"OrioleDB rewind keys of the source", false);
 		}
 		map->rewind_keys_found = true;
 		pg_log_info("added %d keys of rows rolled back at the divergence point, "
@@ -1620,7 +1677,7 @@ extract_row_info(XLogReaderState *record, void *arg)
 	}
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
-		extract_rewind_keys(record, (OrioledbKeyMap *) arg, "the target's WAL");
+		extract_rewind_keys(record, (OrioledbKeyMap *) arg, "the target's WAL", true);
 	/* Only containers carry changes */
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)

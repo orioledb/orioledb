@@ -1193,7 +1193,7 @@ modify_undo_callback(UndoLogType undoType, UndoLocation location,
 	/* A promotion rolls this row back: keep old primary for pg_rewind.  */
 	if (rewind_keys_capturing)
 		rewind_keys_capture(desc, item->action, tuple,
-							keyType == BTreeKeyNonLeafKey);
+							keyType == BTreeKeyNonLeafKey, oxid);
 
 	if (STOPEVENTS_ENABLED())
 	{

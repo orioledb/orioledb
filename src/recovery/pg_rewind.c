@@ -196,7 +196,7 @@ make_key_element(uint8 flags, uint8 formatFlags, Pointer data, uint32 len)
  */
 static void
 read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
-					 OIndexType *ix_type, int32 *nkeys, bytea **keys)
+					 int32 *ix_type, int32 *nkeys, bytea **keys)
 {
 	bool		isnull[7];
 	Datum		values[7];
@@ -221,6 +221,8 @@ read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
 	*nkeys = DatumGetInt32(values[5]);
 	*keys = DatumGetByteaPP(values[6]);
 
+	if (*ix_type == REWIND_CHECK_OXIDS_TYPE)
+		return;
 	if (*ix_type < oIndexInvalid || *ix_type > oIndexExclusion)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid tree type %d in the target's keys",
@@ -235,6 +237,40 @@ read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid number of keys %d in the target's keys",
 							   *nkeys)));
+}
+
+/*
+ * The target's promotion rolled these transactions back. A committed
+ * snapshot cannot supply their changes if they are still open on the
+ * source, and some of their WAL can precede the common redo point.
+ * Check them before taking any of the snapshots used to export trees.
+ */
+static void
+check_rewind_source_oxids(int32 count, bytea *oxids)
+{
+	const char *data = VARDATA_ANY(oxids);
+	int32		i;
+
+	if (count <= 0 || (uint64) count * sizeof(uint64) != VARSIZE_ANY_EXHDR(oxids))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid OrioleDB rewind transaction list")));
+	for (i = 0; i < count; i++)
+	{
+		OXid		oxid;
+
+		CHECK_FOR_INTERRUPTS();
+		memcpy(&oxid, data + (size_t) i * sizeof(oxid), sizeof(oxid));
+		oxid = pg_ntoh64(oxid);
+		if (oxid < FirstNormalTransactionId || !OXidIsValid(oxid))
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("invalid OrioleDB rewind transaction ID")));
+		if (oxid >= pg_atomic_read_u64(&xid_meta->nextXid) ||
+			COMMITSEQNO_IS_INPROGRESS(oxid_get_csn(oxid, false)))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("OrioleDB rewind source transaction " UINT64_FORMAT " is still in progress", oxid),
+					 errhint("Finish the transaction on the source, then retry pg_rewind.")));
+	}
 }
 
 /* Appends the nkeys keys of a target_keys row to tree.  */
@@ -952,7 +988,7 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 	while (true)
 	{
 		ORelOids	oids = {0};
-		OIndexType	ix_type = oIndexInvalid;
+		int32		ix_type = oIndexInvalid;
 		int32		nkeys = 0;
 		bytea	   *keys = NULL;
 
@@ -963,6 +999,15 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 		if (htuple)
 			read_target_keys_row(rel, htuple, &oids, &ix_type, &nkeys, &keys);
 		MemoryContextSwitchTo(tree_cxt);
+
+		if (ix_type == REWIND_CHECK_OXIDS_TYPE)
+		{
+			if (tree.keys)
+				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+								errmsg("OrioleDB rewind transaction list must precede tree keys")));
+			check_rewind_source_oxids(nkeys, keys);
+			continue;
+		}
 
 		if (tree.keys &&
 			(!htuple || ix_type != tree.ix_type ||
@@ -1400,7 +1445,6 @@ static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
  */
 #define REWIND_KEYS_FILE_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.%s"
 /* Type, the four oids of the tree, deleted, format flags and key length */
-#define REWIND_KEY_ENTRY_HEADER_SIZE	(5 * sizeof(uint32) + 2 * sizeof(uint8) + sizeof(uint32))
 #define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
 #define REWIND_KEYS_BUFFER_SIZE			(1024 * 1024)
 
@@ -1501,7 +1545,7 @@ rewind_keys_start(int worker_id)
 
 void
 rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
-					bool isKey)
+					bool isKey, OXid oxid)
 {
 	OIndexType	type = desc->type;
 	ORelOids	oids = desc->oids;
@@ -1549,6 +1593,7 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
 	if (rewind_keys == NULL)
 		rewind_keys = makeStringInfo();
+	appendHton64StringInfo(rewind_keys, oxid);
 	appendHton32StringInfo(rewind_keys, (uint32) type);
 	appendHton32StringInfo(rewind_keys, oids.datoid);
 	appendHton32StringInfo(rewind_keys, oids.reloid);

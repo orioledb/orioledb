@@ -60,6 +60,11 @@ that WAL.  If they are missing (the promoted server crashed before it logged
 them, or could not write them, which it reports with a warning),
 `pg_rewind` refuses to rewind: make a fresh copy of the source instead.
 
+When rewinding a promoted server back onto the original primary, finish any
+source transaction that the target rolled back during promotion before
+running `pg_rewind`. A successful retry can copy the committed rows or the
+versions visible after rollback.
+
 ## Upgrading
 
 Every promotion writes an OrioleDB WAL record that older OrioleDB versions do
