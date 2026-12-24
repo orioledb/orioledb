@@ -1,4 +1,5 @@
 #include <dirent.h>
+#include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -982,7 +983,7 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 				map->source_oxids_allocated = map->source_oxids_allocated ?
 					map->source_oxids_allocated * 2 : 64;
 				map->source_oxids = pg_realloc_array(map->source_oxids, OXid,
-														map->source_oxids_allocated);
+													 map->source_oxids_allocated);
 			}
 			map->source_oxids[map->nsource_oxids++] = rolled_back_oxid;
 		}
@@ -1188,25 +1189,14 @@ remove_dir(const char *path)
 		pg_fatal("could not remove directory \"%s\": %m", path);
 }
 
-/*
- * Reads the promotion's keys from the source's timeline in the archive, for
- * a source that recycled the segment holding them.  The target's
- * restore_command points at that archive: the rewound target replays the
- * same WAL through it.
- */
-static void
-read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
-							  const char *schema, const char *divergerec,
-							  const char *datadir_target,
-							  const char *restoreCommand)
+/* Return the source timeline that starts at divergerec, if it has one. */
+static TimeLineID
+source_promotion_timeline(PGconn *conn, const char *schema, const char *divergerec)
 {
 	const char *params[1] = {divergerec};
 	PGresult   *res;
 	char		query[NAMEDATALEN * 2 + 128];
-	ArchivePageReadPrivate private;
-	XLogReaderState *reader;
-	char		dir[MAXPGPATH];
-	char		waldir[MAXPGPATH];
+	TimeLineID	tli;
 
 	snprintf(query, sizeof(query),
 			 "SELECT %s.orioledb_pg_rewind_divergence_timeline($1::pg_lsn)",
@@ -1219,10 +1209,33 @@ read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
 	if (PQntuples(res) != 1 || PQgetisnull(res, 0, 0))
 	{
 		PQclear(res);
-		return;
+		return 0;
 	}
-	private.tli = (TimeLineID) strtoul(PQgetvalue(res, 0, 0), NULL, 10);
+	tli = (TimeLineID) strtoul(PQgetvalue(res, 0, 0), NULL, 10);
 	PQclear(res);
+	return tli;
+}
+
+/*
+ * Reads the promotion's keys from the source's timeline in the archive, for
+ * a source that recycled the segment holding them.  The target's
+ * restore_command points at that archive: the rewound target replays the
+ * same WAL through it.
+ */
+static void
+read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
+							  const char *schema, const char *divergerec,
+							  const char *datadir_target,
+							  const char *restoreCommand)
+{
+	ArchivePageReadPrivate private;
+	XLogReaderState *reader;
+	char		dir[MAXPGPATH];
+	char		waldir[MAXPGPATH];
+
+	private.tli = source_promotion_timeline(conn, schema, divergerec);
+	if (private.tli == 0)
+		return;
 	private.restoreCommand = restoreCommand;
 	private.fd = -1;
 	private.segno = 0;
@@ -1296,7 +1309,18 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 
 	/* The keys from the target's WAL, see extract_rewind_keys() */
 	if (map->rewind_keys_found)
+	{
+		/*
+		 * A source whose history also forks here ended recovery at the same
+		 * point and rolled back the same open transactions.  Those OXids may
+		 * already identify unrelated transactions on its new timeline, so
+		 * check their status only on the original timeline.
+		 */
+		if (map->nsource_oxids > 0 && !dry_run &&
+			source_promotion_timeline(conn, schema, divergerec) != 0)
+			map->nsource_oxids = 0;
 		return;
+	}
 
 	snprintf(query, sizeof(query),
 			 "SELECT k FROM %s.orioledb_pg_rewind_divergence_keys($1::pg_lsn) k",
@@ -1581,7 +1605,7 @@ read_partial_varint(char **ptr, char *end)
  */
 static void
 record_partial_update_columns(OrioledbTree *tree, uint32 version,
-							   char *ptr, char *end)
+							  char *ptr, char *end)
 {
 	uint32		nfields;
 	uint32		attnum;
@@ -1749,7 +1773,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					orioledb_key_map_add_key(orioledb_map, key);
 					if (orioledb_map->can_skip_secondary_scans)
 						record_partial_update_columns(orioledb_key_map_current_tree(orioledb_map),
-												  table_version, ptr + keyLength, end);
+													  table_version, ptr + keyLength, end);
 				}
 			}
 			break;
@@ -1793,11 +1817,12 @@ extract_row_info(XLogReaderState *record, void *arg)
 
 		memcpy(&checkpoint, XLogRecGetData(record), sizeof(CheckPoint));
 		map->chkptredo = checkpoint.redo;
+
 		/*
 		 * A shutdown checkpoint on the original timeline has no open
 		 * transactions. Tombstones preceding it have older OXids than the
-		 * transactions in our WAL scan. An online checkpoint can omit work
-		 * of a transaction still open there.
+		 * transactions in our WAL scan. An online checkpoint can omit work of
+		 * a transaction still open there.
 		 */
 		map->can_skip_secondary_scans &=
 			info == XLOG_CHECKPOINT_SHUTDOWN && checkpoint.redo == map->chkptrec;

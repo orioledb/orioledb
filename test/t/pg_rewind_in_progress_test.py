@@ -428,11 +428,15 @@ class PgRewindInProgressTest(PgRewindBase):
 				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
 				)
 				try:
-					_, _, err = self.pg_rewind_master(replica, master.port,
-					                                  master_slot, expect_error=True)
+					_, _, err = self.pg_rewind_master(replica,
+					                                  master.port,
+					                                  master_slot,
+					                                  expect_error=True)
 					self.assertIn("is still in progress", err.decode())
-					self.assertFalse(os.path.exists(
-					    os.path.join(replica.data_dir, 'orioledb_data', 'rewind')))
+					self.assertFalse(
+					    os.path.exists(
+					        os.path.join(replica.data_dir, 'orioledb_data',
+					                     'rewind')))
 					if commit:
 						con.commit()
 					else:
@@ -1137,7 +1141,7 @@ class PgRewindInProgressTest(PgRewindBase):
         Two standbys of the same primary are promoted at the same point, then
         one is rewound onto the other.  Both rolled the same transactions
         back, so each logged a keys record at the same switchpoint and their
-        versions of those rows already agree: the rewind uses the keys of both.
+        versions of those rows already agree at promotion.
         """
 		master_slot = 'origin'
 		with self.node as master:

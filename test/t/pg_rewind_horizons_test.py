@@ -68,7 +68,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 	def test_pg_rewind_partial_wal_skips_unaffected_index(self):
 		with self.node as target:
 			self.enable_archive(target)
-			target.append_conf(log_min_messages='debug1', checkpoint_timeout='1h')
+			target.append_conf(log_min_messages='debug1',
+			                   checkpoint_timeout='1h')
 			target.start()
 			target.safe_psql("""
                 CREATE EXTENSION orioledb;
@@ -82,7 +83,8 @@ class PgRewindHorizonsTest(PgRewindBase):
                 CREATE INDEX o_test_include ON o_test (pad) INCLUDE (val);
             """)
 			with self.getReplica(options=['--checkpoint=fast']) as source:
-				source.append_conf(primary_slot_name='replica', checkpoint_timeout='1h')
+				source.append_conf(primary_slot_name='replica',
+				                   checkpoint_timeout='1h')
 				source.start()
 				self.catchup_orioledb(source)
 				target.stop()
@@ -105,10 +107,18 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    "SELECT id, val FROM o_test WHERE val IN ('x', 'y', 'z')"
 				])
 				with open(target.pg_log_file) as log:
-					messages = "\n".join(line.rstrip() for line in log if "rewind" in line or "scan diagnostic" in line)
-				self.assertIn("orioledb rewind skipped secondary scan of o_test_pad", messages)
-				self.assertNotIn("orioledb rewind skipped secondary scan of o_test_val", messages)
-				self.assertNotIn("orioledb rewind skipped secondary scan of o_test_include", messages)
+					messages = "\n".join(
+					    line.rstrip() for line in log
+					    if "rewind" in line or "scan diagnostic" in line)
+				self.assertIn(
+				    "orioledb rewind skipped secondary scan of o_test_pad",
+				    messages)
+				self.assertNotIn(
+				    "orioledb rewind skipped secondary scan of o_test_val",
+				    messages)
+				self.assertNotIn(
+				    "orioledb rewind skipped secondary scan of o_test_include",
+				    messages)
 
 	def test_pg_rewind_keys_crash_after_capture(self):
 		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')

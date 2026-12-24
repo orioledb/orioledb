@@ -1338,7 +1338,7 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 		if (add_new && sys_tree_num < 0 && indexDescr &&
 			(mode != REWIND_ROW_INSERT || deleted))
 			delete_key = o_btree_tuple_make_key(&indexDescr->desc, rewind_row,
-											 NULL, true, &key_allocated);
+												NULL, true, &key_allocated);
 		if (mode != REWIND_ROW_INSERT)
 			apply_rewind_row(descr, indexDescr, sys_tree_num,
 							 delete_key,
