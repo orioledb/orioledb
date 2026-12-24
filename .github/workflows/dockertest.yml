@@ -7,11 +7,15 @@ on:
       - "test/**"
       - "doc/**"
       - "**/*.md"
+      - "**/LICENSE*"
+      - "PATENTS.txt"
   pull_request:
     paths-ignore:
       - "test/**"
       - "doc/**"
       - "**/*.md"
+      - "**/LICENSE*"
+      - "PATENTS.txt"
 
 defaults:
   run:
