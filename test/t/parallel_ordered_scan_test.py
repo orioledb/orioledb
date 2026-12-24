@@ -200,6 +200,65 @@ class ParallelOrderedScanTest(BaseTest):
 				else:
 					self.assertEqual(sorted(rows), list(range(LO, HI + 1)))
 
+	# The iterator fallback at the edges and in the middle of the range, and
+	# on the leftmost and rightmost leaves, which have no key on one side.
+	# `warm` leaves are resident when the scan copies their downlinks and are
+	# evicted before it reads them.
+	def test_iterator_range_places(self):
+		node = self.node
+		node.stop()
+		node.append_conf(
+		    'postgresql.conf', "max_parallel_workers = 0\n"
+		    "orioledb.debug_disable_pools_limit = true\n"
+		    "orioledb.main_buffers = 2MB\n")
+		node.start()
+		self._load()
+		cases = [
+		    ('', [LO], 'step_down', LO, HI),
+		    ('', [LO, 5000, HI], 'step_down', LO, HI),
+		    ('', [1, NROWS], 'step_down', 0, 20000),
+		    ('ASC', [5000], 'scan_disk_page', LO, HI),
+		    ('ASC', [HI], 'scan_disk_page', LO, HI),
+		    ('ASC', [LO], 'step_down', LO, HI),
+		    ('ASC', [NROWS], 'scan_disk_page', 12000, 20000),
+		    ('DESC', [5000], 'scan_disk_page', LO, HI),
+		    ('DESC', [LO, 5000, 6000], 'scan_disk_page', LO, HI),
+		    ('DESC', [1], 'scan_disk_page', 0, 3000),
+		]
+		for order, warm, event, lo, hi in cases:
+			with self.subTest(
+			    order=order, warm=warm, lo=lo,
+			    hi=hi), node.connect() as con, node.connect() as ctl:
+				self._scan_setup(con)
+				query = (
+				    f"SELECT id FROM o_ord WHERE id BETWEEN {lo} AND {hi} "
+				    f"AND {FILTER}")
+				if order:
+					query += f" ORDER BY id {order}"
+				plan = "\n".join(r[0] for r in con.execute("EXPLAIN " + query))
+				self.assertIn("Parallel Custom Scan", plan)
+				self.assertEqual("Gather Merge" in plan, bool(order))
+
+				self._evict()
+				for key in warm:
+					node.execute('postgres',
+					             f"SELECT id FROM o_ord WHERE id = {key}")
+				ctl.execute(f"SELECT pg_stopevent_set('{event}', 'true')")
+				scan = ThreadQueryExecutor(con, query)
+				scan.start()
+				try:
+					self._wait_any_parked(ctl, event)
+					self._evict()
+				finally:
+					ctl.execute(f"SELECT pg_stopevent_reset('{event}')")
+				rows = [r[0] for r in scan.join()]
+				expected = list(range(max(lo, 1), min(hi, NROWS) + 1))
+				if order == 'DESC':
+					expected.reverse()
+				elif not order:
+					rows.sort()
+				self.assertEqual(rows, expected)
+
 	# --- scenarios ----------------------------------------------------------
 
 	# Backward scan parked on the first on-disk leaf; concurrent inserts into the
