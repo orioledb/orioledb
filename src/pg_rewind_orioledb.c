@@ -309,7 +309,7 @@ static OrioledbTree *
 orioledb_key_map_current_tree(OrioledbKeyMap *map)
 {
 	OrioledbTree *tree = bsearch(&map->tree_key, map->trees, map->ntrees,
-							   sizeof(OrioledbTree), orioledb_key_cmp);
+								 sizeof(OrioledbTree), orioledb_key_cmp);
 
 	Assert(tree != NULL);
 	return tree;
