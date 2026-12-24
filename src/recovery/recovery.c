@@ -1591,6 +1591,13 @@ o_recovery_start_hook(void)
 	if (checkpoint_state->lastCheckpointNumber > 0)
 		apply_xids_branches();
 	replay_rewind();
+
+	/*
+	 * A rewind moves the horizons below the target's own ones, which
+	 * recovery_init() took the floor from: the source's WAL finishes
+	 * transactions that started before the target's last checkpoint.
+	 */
+	recovery_xmin = pg_atomic_read_u64(&xid_meta->checkpointRetainXmin);
 }
 
 void
