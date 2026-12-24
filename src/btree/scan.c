@@ -3417,8 +3417,9 @@ btree_seq_scan_get_tuple_from_iterator(BTreeSeqScan *scan,
 		/*
 		 * The iterator covers the key range of a downlink, which may stick
 		 * out of the scan's qualification range just like a leaf read
-		 * directly.  An unordered scan may still have qualifying disk pages
-		 * after this iterator passes the range.
+		 * directly.  A row past the range ends the iterator only.  The scan
+		 * itself ends on a downlink past the range: the iterator might not
+		 * read at the scan's current position, see load_next_internal_page().
 		 */
 		if (!O_TUPLE_IS_NULL(result) &&
 			scan->scanRange && !scan->pageFullyInRange)
@@ -3434,7 +3435,6 @@ btree_seq_scan_get_tuple_from_iterator(BTreeSeqScan *scan,
 			{
 				pfree(result.data);
 				O_TUPLE_SET_NULL(result);
-				(void) seq_scan_past_range(scan);
 			}
 		}
 		break;
@@ -3602,13 +3602,6 @@ btree_seq_scan_getnext_internal(BTreeSeqScan *scan, MemoryContext mctx,
 
 	while (true)
 	{
-		/* an iterator may have run past the scan range */
-		if (scan->status == BTreeSeqScanFinished)
-		{
-			O_TUPLE_SET_NULL(tuple);
-			return tuple;
-		}
-
 		while (scan->haveHistImg)
 		{
 			OTuple		histTuple;
