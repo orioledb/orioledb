@@ -433,6 +433,82 @@ class PgRewindHorizonsTest(PgRewindBase):
         does not see that, the rollback keys of the promotion do: the index
         is walked.
         """
+		self.check_walk_of_rolled_back_rows(None)
+
+	def test_pg_rewind_walks_index_of_rolled_back_rows_in_common_wal(self):
+		"""
+        As above, and the transaction also writes between the checkpoint and
+        the divergence point, so the replay of the rewound server names its
+        oxid again and rolls it back.
+        """
+		self.check_walk_of_rolled_back_rows(
+		    "UPDATE o_test SET cnt = cnt + 1 WHERE id = 5")
+
+	def test_pg_rewind_walks_index_of_rows_changed_under_checkpoint(self):
+		"""
+        The transaction in progress at the divergence point changes an indexed
+        column while the last common checkpoint runs: after its redo
+        pointer, where the replay of the rewound server starts, but before
+        its record, where the scan of the target's WAL does.  The replay
+        inserts an index entry the transaction itself had deleted before the
+        checkpoint.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf(log_min_messages='debug1')
+			master.append_conf("orioledb.enable_stopevents = true")
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(self.SKIP_SCAN_SETUP)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+
+				straddler = master.connect()
+				straddler.begin()
+				straddler.execute("""
+                    UPDATE o_test SET val = 't2' WHERE id = 5;
+                    UPDATE o_test SET val = 't1' WHERE id = 5;
+                    SELECT orioledb_flush_local_wal();
+                """)
+				master.safe_psql("""
+                    SELECT pg_stopevent_set('checkpoint_before_start', 'true');
+                """)
+				checkpoint = ThreadQueryExecutor(master.connect(),
+				                                 "CHECKPOINT")
+				checkpoint.start()
+				wait_checkpointer_stopevent(master)
+				straddler.execute("""
+                    UPDATE o_test SET val = 't2' WHERE id = 5;
+                    UPDATE o_test SET val = 't3' WHERE id = 5;
+                    SELECT orioledb_flush_local_wal();
+                """)
+				master.safe_psql(
+				    "SELECT pg_stopevent_reset('checkpoint_before_start')")
+				checkpoint.join()
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				straddler.commit()
+				straddler.close()
+				master.safe_psql(
+				    "UPDATE o_test SET cnt = cnt + 1 WHERE id = 7;")
+				self.horizon_workload(replica, 20, 'src', rollback_every=3)
+
+				self.rewind_and_follow(master, replica)
+				self.assertEqual(self.skipped_scans(master), [])
+				scans = [
+				    "SELECT id, val FROM o_test WHERE val > '' ORDER BY id"
+				]
+				self.assert_same_tables(master, replica)
+				self.check_scans_agree(master, scans)
+				self.exercise_rewound(master, replica)
+
+	def check_walk_of_rolled_back_rows(self, after_checkpoint_sql):
 		with self.node as master:
 			self.enable_archive(master)
 			master.append_conf(log_min_messages='debug1')
@@ -454,6 +530,9 @@ class PgRewindHorizonsTest(PgRewindBase):
                     SELECT orioledb_flush_local_wal();
                 """)
 				master.safe_psql("CHECKPOINT;")
+				if after_checkpoint_sql:
+					straddler.execute(after_checkpoint_sql)
+					straddler.execute("SELECT orioledb_flush_local_wal()")
 				self.catchup_orioledb(replica)
 				replica.promote()
 				replica.safe_psql("CHECKPOINT;")
