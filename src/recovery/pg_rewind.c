@@ -1103,43 +1103,35 @@ static void
 rewind_freeze_secondary(OIndexDescr *index)
 {
 	BTreeDescr *desc = &index->desc;
-	OBTreeFindPageContext scan;
-	OBTreeFindPageContext modify;
-	OFixedKey	lower_bound;
+	OBTreeFindPageContext context;
+	OFixedKey	hikey;
 	bool		first = true;
 
 	if (index->state != OINDEX_STATE_VALID || rewind_tree_revived(index->oids))
 		return;
 
 	o_btree_load_shmem_pinned(desc);
-	init_page_find_context(&scan, desc, COMMITSEQNO_INPROGRESS,
-						   BTREE_PAGE_FIND_IMAGE | BTREE_PAGE_FIND_KEEP_PARENT);
-	init_page_find_context(&modify, desc, COMMITSEQNO_INPROGRESS,
+	init_page_find_context(&context, desc, COMMITSEQNO_INPROGRESS,
 						   BTREE_PAGE_FIND_MODIFY);
-	if (find_page(&scan, NULL, BTreeKeyNone, 0) != OFindPageResultSuccess)
-		elog(ERROR, "could not find secondary index page during rewind");
-
-	do
+	for (;;)
 	{
-		CHECK_FOR_INTERRUPTS();
-		if (PAGE_GET_N_VACATED(scan.img) > 0)
-		{
-			OBtreePageFindItem *item = &scan.items[scan.index];
-			OInMemoryBlkno blkno;
-			Page		page;
-			BTreePageItemLocator loc;
+		OInMemoryBlkno blkno;
+		Page		page;
+		BTreePageItemLocator loc;
+		bool		rightmost;
 
-			/*
-			 * No row writes run against this tree during this walk. Page
-			 * maintenance can still move a leaf, so use the sampled page
-			 * only as a hint and refind by its lower bound if necessary.
-			 */
-			if (refind_page(&modify, first ? NULL : &lower_bound.tuple,
-							first ? BTreeKeyNone : BTreeKeyNonLeafKey, 0,
-							item->blkno, item->pageChangeCount) != OFindPageResultSuccess)
-				elog(ERROR, "could not lock secondary index page during rewind");
-			blkno = modify.items[modify.index].blkno;
-			page = O_GET_IN_MEMORY_PAGE(blkno);
+		CHECK_FOR_INTERRUPTS();
+		if (find_page(&context, first ? NULL : &hikey.tuple,
+					  first ? BTreeKeyNone : BTreeKeyNonLeafKey, 0) != OFindPageResultSuccess)
+			elog(ERROR, "could not find secondary index page during rewind");
+		blkno = context.items[context.index].blkno;
+		page = O_GET_IN_MEMORY_PAGE(blkno);
+		rightmost = O_PAGE_IS(page, RIGHTMOST);
+		if (!rightmost)
+			copy_fixed_hikey(desc, &hikey, page);
+
+		if (PAGE_GET_N_VACATED(page) > 0)
+		{
 			BTREE_PAGE_FOREACH_ITEMS(page, &loc)
 			{
 				BTreeLeafTuphdr *hdr = (BTreeLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(page, &loc);
@@ -1147,10 +1139,12 @@ rewind_freeze_secondary(OIndexDescr *index)
 				if (hdr->deleted != BTreeLeafTupleNonDeleted)
 					rewind_freeze_tombstone(desc, blkno, hdr);
 			}
-			unlock_page(blkno);
 		}
+		unlock_page(blkno);
+		if (rightmost)
+			break;
 		first = false;
-	} while (find_right_page(&scan, &lower_bound));
+	}
 	btree_unpin_meta_page();
 }
 
