@@ -596,6 +596,7 @@ tableVersionCallback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 		return OTupleFetchNext;
 }
 
+
 ToastAPI	tableToastAPI = {
 	.getBTreeDesc = tableGetBTreeDesc,
 	.getBTreeVersion = tableGetBTreeVersion,

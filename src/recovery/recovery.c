@@ -2997,6 +2997,7 @@ recovery_switch_to_oxid(OXid oxid, int worker_id)
 			else
 				cur_state->used_by = NULL;
 		}
+
 		cur_recovery_xid_state = cur_state;
 		update_proc_retain_undo_location(worker_id);
 	}

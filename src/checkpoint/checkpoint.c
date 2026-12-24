@@ -1908,7 +1908,6 @@ o_perform_checkpoint(XLogRecPtr redo_pos, int flags)
 	}
 	PG_END_TRY();
 
-
 	if (next_CheckPoint_hook)
 		next_CheckPoint_hook(redo_pos, flags);
 }

@@ -41,8 +41,8 @@
 #define REWIND_KEY_HEADER_SIZE	(2 * sizeof(uint8) + sizeof(uint32))
 
 /*
- * The plugin splits the keys of a tree into rows of the target_keys table of
- * at most this size, and the source returns its answer in pieces of about
+ * The plugin sends the keys of a tree in orioledb_pg_rewind_add_keys() calls
+ * of at most this size, and the source returns its answer in pieces of about
  * this size: each must fit a bytea.
  */
 #define REWIND_KEYS_ROW_SIZE	(64 * 1024 * 1024)

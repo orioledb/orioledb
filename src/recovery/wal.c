@@ -160,6 +160,7 @@ add_modify_wal_record_extended(uint8 rec_type, BTreeDescr *desc,
 
 	flush_local_wal_if_needed(required_length);
 	Assert(local_wal.buffer_offset + required_length + XID_RESERVED_LENGTH <= LOCAL_WAL_BUFFER_SIZE);
+
 	add_xid_wal_record_if_needed();
 
 	if (!ORelOidsIsEqual(local_wal.oids, oids) || type != local_wal.ix_type)
