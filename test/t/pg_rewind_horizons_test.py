@@ -120,6 +120,95 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    "orioledb rewind skipped secondary scan of o_test_include",
 				    messages)
 
+	def check_skip_of_unaffected_indexes(self, setup, both, source_sql,
+	                                     target_sql, skipped, scans):
+		"""
+        Both servers run the statements of both after the divergence point,
+        so the source gives the oxids of the target's deleted index entries
+        to its own transactions.  Only the indexes the target's updates
+        cannot have touched may go without the walk.
+        """
+		with self.node as target:
+			self.enable_archive(target)
+			target.append_conf(log_min_messages='debug1',
+			                   checkpoint_timeout='1h')
+			target.start()
+			target.safe_psql("""
+                CREATE EXTENSION orioledb;
+                SELECT pg_create_physical_replication_slot('replica');
+            """)
+			target.safe_psql(setup)
+			with self.getReplica(options=['--checkpoint=fast']) as source:
+				source.append_conf(primary_slot_name='replica',
+				                   checkpoint_timeout='1h')
+				source.start()
+				self.catchup_orioledb(source)
+				source.promote()
+				source.safe_psql("CHECKPOINT")
+
+				for node in (source, target):
+					for sql in both:
+						node.safe_psql(sql)
+				source.safe_psql(source_sql)
+				target.safe_psql(target_sql)
+
+				self.rewind_and_follow(target, source)
+				self.assertEqual(self.skipped_scans(target), skipped)
+				self.assert_same_tables(target, source)
+				self.check_scans_agree(target, scans)
+				# the source's transactions pass the target's oxids again
+				for sql in both:
+					source.safe_psql(sql)
+				self.catchup_orioledb(target)
+				self.assert_same_tables(target, source)
+				self.check_scans_agree(target, scans)
+
+	def test_pg_rewind_skips_scan_after_multi_column_updates(self):
+		"""
+        The plugin finds the columns of an update of several ones with the
+        field lengths the source tells it.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    """
+            CREATE TABLE o_test (val text, pad text, cnt int,
+                                 id int PRIMARY KEY) USING orioledb;
+            INSERT INTO o_test SELECT 'orig', repeat('x', 60), 0, i
+                FROM generate_series(1, 2000) i;
+            CREATE INDEX o_test_pad ON o_test (pad);
+            CREATE INDEX o_test_val ON o_test (val);
+            CREATE INDEX o_test_cnt ON o_test (cnt);
+            """, [
+		        "UPDATE o_test SET val = 'x', cnt = 1 WHERE id = 5",
+		        "UPDATE o_test SET val = 'y', cnt = 2 WHERE id = 5"
+		    ], "UPDATE o_test SET val = 'x', cnt = 1 WHERE id = 5",
+		    "UPDATE o_test SET val = 'z', cnt = 3 WHERE id = 5",
+		    ['o_test_pad'], [
+		        "SELECT id, val FROM o_test WHERE val IN ('x', 'y', 'z') ORDER BY id",
+		        "SELECT id, cnt FROM o_test WHERE cnt IN (1, 2, 3) ORDER BY id"
+		    ])
+
+	def test_pg_rewind_skips_scan_of_table_with_dropped_column(self):
+		"""
+        The first update of a row after DROP COLUMN also sets the dropped
+        column to NULL: an update of two columns.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    """
+            CREATE TABLE o_test (junk int, val text, pad text,
+                                 id int PRIMARY KEY) USING orioledb;
+            INSERT INTO o_test SELECT i, 'orig', repeat('x', 60), i
+                FROM generate_series(1, 2000) i;
+            ALTER TABLE o_test DROP COLUMN junk;
+            CREATE INDEX o_test_pad ON o_test (pad);
+            CREATE INDEX o_test_val ON o_test (val);
+            """, [
+		        "UPDATE o_test SET val = 'x' WHERE id = 5",
+		        "UPDATE o_test SET val = 'y' WHERE id = 5"
+		    ], "UPDATE o_test SET val = 'x' WHERE id = 5",
+		    "UPDATE o_test SET val = 'z' WHERE id = 5", ['o_test_pad'], [
+		        "SELECT id, val FROM o_test WHERE val IN ('x', 'y', 'z') ORDER BY id"
+		    ])
+
 	def test_pg_rewind_commit_after_checkpoint_with_open_trx(self):
 		"""
         A transaction is open at the last common checkpoint and at the

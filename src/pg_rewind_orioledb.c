@@ -50,6 +50,7 @@
 #include "pqexpbuffer.h"
 #include "pg_rewind_ext.h"
 #include "replication/message.h"
+#include "varatt.h"
 
 typedef struct OrioledbKey
 {
@@ -128,6 +129,11 @@ typedef struct OrioledbTree
 	bool		unknown_changes;
 	uint32		table_version;
 	uint64		changed_leaf_attrs;
+
+	/* lengths of the leaf fields at table_version, once the source told them */
+	bool		attlens_asked;
+	int			nattlens;
+	int16	   *attlens;
 } OrioledbTree;
 
 typedef struct OrioledbKeyMap
@@ -163,6 +169,10 @@ typedef struct OrioledbKeyMap
 	 */
 	bool		can_skip_secondary_scans;
 	OrioledbTreeKey tree_key;
+
+	/* the source, to ask for what the WAL scan needs to know */
+	PGconn	   *source_conn;
+	const char *schema;
 
 	/*
 	 * The keys the promotion at the divergence point rolled back.  They are
@@ -213,6 +223,7 @@ typedef struct OrioledbKeyMap
 } OrioledbKeyMap;
 
 static void orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key);
+static bool tree_has_scan_hint(const OrioledbTree *tree);
 static bool is_o_indices_tree(OrioledbTreeKey *tree_key);
 static void mark_target_indices(OrioledbKeyMap *map);
 static void remember_deleted_index(OrioledbKeyMap *map, char *data,
@@ -304,6 +315,8 @@ free_orioledb_key_map(OrioledbKeyMap *map)
 		pfree(tree->keys);
 		if (tree->keyset)
 			keyset_destroy(tree->keyset);
+		if (tree->attlens)
+			pfree(tree->attlens);
 	}
 	pfree(map->trees);
 	pfree(map);
@@ -418,6 +431,11 @@ orioledb_key_map_print(OrioledbKeyMap *map)
 		pg_log_debug("(%d, %d, %d, %d): %d keys",
 					 key->type, key->datoid, key->reloid, key->relnode,
 					 map->trees[i].nkeys);
+		if (map->can_skip_secondary_scans && tree_has_scan_hint(&map->trees[i]))
+			pg_log_debug("(%d, %d, %d, %d): updates of table version %u changed the columns of mask %llx only",
+						 key->type, key->datoid, key->reloid, key->relnode,
+						 map->trees[i].table_version,
+						 (unsigned long long) map->trees[i].changed_leaf_attrs);
 	}
 }
 
@@ -1652,15 +1670,113 @@ read_partial_varint(char **ptr, char *end)
 }
 
 /*
- * A one-field payload tells us the attribute number without requiring the
- * historical tuple descriptor to locate subsequent fields.
+ * Asks the source for the lengths of the leaf fields of the table at
+ * tree->table_version.  The versions the skip of the scans is possible for
+ * exist at the divergence point, so the source has them unless it dropped
+ * the table since.
+ */
+static bool
+fetch_leaf_attlens(OrioledbKeyMap *map, OrioledbTree *tree)
+{
+	char	   *query;
+	char		datoid[16],
+				reloid[16],
+				relnode[16],
+				spcoid[16],
+				version[16];
+	const char *values[5] = {datoid, reloid, relnode, spcoid, version};
+	PGresult   *res;
+
+	if (tree->attlens_asked)
+		return tree->attlens != NULL;
+	tree->attlens_asked = true;
+
+	snprintf(datoid, sizeof(datoid), "%u", tree->tree_key.datoid);
+	snprintf(reloid, sizeof(reloid), "%u", tree->tree_key.reloid);
+	snprintf(relnode, sizeof(relnode), "%u", tree->tree_key.relnode);
+	snprintf(spcoid, sizeof(spcoid), "%u", tree->tree_key.spcoid);
+	snprintf(version, sizeof(version), "%d", (int32) tree->table_version);
+	query = psprintf("SELECT pg_catalog.array_to_string("
+					 "%s.orioledb_pg_rewind_leaf_attlens($1, $2, $3, $4, $5), ',')",
+					 map->schema);
+	res = PQexecParams(map->source_conn, query, 5, NULL, values, NULL, NULL, 0);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not get the field lengths of a table from the source server: %s",
+				 PQresultErrorMessage(res));
+	pfree(query);
+
+	if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
+	{
+		char	   *value = PQgetvalue(res, 0, 0);
+		int			allocated = 1;
+
+		for (char *c = value; *c; c++)
+			allocated += (*c == ',');
+		tree->attlens = pg_malloc(sizeof(int16) * allocated);
+		while (*value)
+		{
+			char	   *next;
+			long		attlen = strtol(value, &next, 10);
+
+			if (next == value || tree->nattlens >= allocated)
+				pg_fatal("unexpected field lengths of a table from the source server");
+			tree->attlens[tree->nattlens++] = (int16) attlen;
+			value = (*next == ',') ? next + 1 : next;
+		}
+	}
+	PQclear(res);
+	return tree->attlens != NULL;
+}
+
+/*
+ * Steps over the value of a field of a WAL_REC_UPDATE_PARTIAL payload, as
+ * field_length() of wal_partial.c measures it.  False if it does not fit.
+ */
+static bool
+skip_partial_field(int16 attlen, char **ptr, char *end)
+{
+	size_t		len;
+
+	if (attlen > 0)
+		len = attlen;
+	else if (attlen == -1)
+	{
+		varattrib_4b header = {0};
+
+		if (*ptr >= end)
+			return false;
+		if (VARATT_IS_1B(*ptr))
+			len = VARSIZE_1B(*ptr);
+		else
+		{
+			if (end - *ptr < (ptrdiff_t) sizeof(uint32))
+				return false;
+			memcpy(&header, *ptr, sizeof(uint32));
+			len = VARSIZE_4B(&header);
+		}
+	}
+	else
+		len = strnlen(*ptr, end - *ptr) + 1;
+
+	if (len == 0 || len > (size_t) (end - *ptr))
+		return false;
+	*ptr += len;
+	return true;
+}
+
+/*
+ * Notes the columns a WAL_REC_UPDATE_PARTIAL payload changes.  The fields
+ * follow each other with no lengths, so all but a single field take the
+ * lengths of the table's fields to find; the payload must then end where
+ * its last field does.
  */
 static void
-record_partial_update_columns(OrioledbTree *tree, uint32 version,
-							  char *ptr, char *end)
+record_partial_update_columns(OrioledbKeyMap *map, OrioledbTree *tree,
+							  uint32 version, char *ptr, char *end)
 {
 	uint32		nfields;
-	uint32		attnum;
+	uint64		changed = 0;
+	uint32		i;
 
 	if (tree->unknown_changes)
 		return;
@@ -1673,19 +1789,34 @@ record_partial_update_columns(OrioledbTree *tree, uint32 version,
 	tree->table_version = version;
 
 	nfields = read_partial_varint(&ptr, end);
-	if (nfields == 0)
-		return;
-	if (nfields != 1)
+	for (i = 0; i < nfields; i++)
+	{
+		uint32		field = read_partial_varint(&ptr, end);
+		uint32		attnum = field >> 1;
+
+		if (attnum >= sizeof(changed) * CHAR_BIT)
+		{
+			tree->unknown_changes = true;
+			return;
+		}
+		changed |= UINT64CONST(1) << attnum;
+
+		if (nfields == 1 || (field & 1))
+			continue;
+		if (!fetch_leaf_attlens(map, tree) ||
+			attnum >= (uint32) tree->nattlens ||
+			!skip_partial_field(tree->attlens[attnum], &ptr, end))
+		{
+			tree->unknown_changes = true;
+			return;
+		}
+	}
+	if (nfields > 1 && ptr != end)
 	{
 		tree->unknown_changes = true;
 		return;
 	}
-
-	attnum = read_partial_varint(&ptr, end) >> 1;
-	if (attnum >= sizeof(tree->changed_leaf_attrs) * CHAR_BIT)
-		tree->unknown_changes = true;
-	else
-		tree->changed_leaf_attrs |= UINT64CONST(1) << attnum;
+	tree->changed_leaf_attrs |= changed;
 }
 
 static WalParseResult
@@ -1824,7 +1955,8 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					key = create_orioledb_key(0, keyLength, ptr, formatFlags);
 					orioledb_key_map_add_key(orioledb_map, key);
 					if (orioledb_map->can_skip_secondary_scans)
-						record_partial_update_columns(orioledb_key_map_current_tree(orioledb_map),
+						record_partial_update_columns(orioledb_map,
+													  orioledb_key_map_current_tree(orioledb_map),
 													  table_version, ptr + keyLength, end);
 				}
 			}
@@ -1949,6 +2081,8 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 				 (unsigned long) targetLastXid);
 
 	orioledb_map->can_skip_secondary_scans = true;
+	orioledb_map->source_conn = source_conn;
+	orioledb_map->schema = schema;
 	orioledb_map->fill_map = true;
 	orioledb_map->divergerec = divergerec;
 	orioledb_map->chkptrec = chkptrec;

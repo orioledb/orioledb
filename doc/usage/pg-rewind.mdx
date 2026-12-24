@@ -27,6 +27,7 @@ and the rewound server applies them when it starts.
   documentation) and, in addition, can execute
   `orioledb_pg_rewind_add_keys(int4, oid, oid, oid, oid, int4, bytea)`,
   `orioledb_pg_rewind_new_row_versions()`,
+  `orioledb_pg_rewind_leaf_attlens(oid, oid, oid, oid, int4)`,
   `orioledb_pg_rewind_divergence_keys(pg_lsn)` and
   `orioledb_pg_rewind_divergence_timeline(pg_lsn)`.  These functions are
   revoked from `PUBLIC`; grant `EXECUTE` on them to a non-superuser role.
