@@ -7,11 +7,17 @@ on:
       - "test/antithesis/**"
       - "test/integration/**"
       - "doc/**"
+      - "**/*.md"
+      - "**/LICENSE*"
+      - "PATENTS.txt"
   pull_request:
     paths-ignore:
       - "test/antithesis/**"
       - "test/integration/**"
       - "doc/**"
+      - "**/*.md"
+      - "**/LICENSE*"
+      - "PATENTS.txt"
   workflow_dispatch:
 
 permissions:
