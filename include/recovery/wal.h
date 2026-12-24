@@ -43,7 +43,7 @@
  * A promotion logs one or more records: the first one has
  * REWIND_KEYS_FIRST, the last one has REWIND_KEYS_LAST.
  */
-#define REWIND_KEYS_WAL_VERSION		1
+#define REWIND_KEYS_WAL_VERSION		2
 #define REWIND_KEYS_WAL_HEADER_SIZE	16
 #define REWIND_KEYS_FIRST	(1 << 0)
 #define REWIND_KEYS_LAST	(1 << 1)

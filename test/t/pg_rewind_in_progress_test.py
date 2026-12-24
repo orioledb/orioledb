@@ -386,10 +386,15 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.exercise_rewound(master, replica)
 
 	def test_pg_rewind_in_progress_trx_promoted_target(self):
+		self.check_promoted_target_source_transaction(True)
+
+	def test_pg_rewind_aborted_source_trx_promoted_target(self):
+		self.check_promoted_target_source_transaction(False)
+
+	def check_promoted_target_source_transaction(self, commit):
 		"""
-        The promoted replica rolls back a transaction the master commits
-        afterwards, then the replica is rewound back onto the master.  The
-        replica has the keys of the rows it rolled back itself.
+        A promoted replica can be rewound onto the master after the
+        transaction it rolled back has finished on the master.
         """
 		with self.node as master:
 			self.enable_archive(master)
@@ -417,13 +422,24 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.catchup_orioledb(replica)
 				replica.promote()
 				replica.safe_psql("CHECKPOINT;")
-				con.commit()
-				con.close()
 
 				master_slot = 'origin'
 				master.safe_psql(
 				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
 				)
+				try:
+					_, _, err = self.pg_rewind_master(replica, master.port,
+					                                  master_slot, expect_error=True)
+					self.assertIn("is still in progress", err.decode())
+					self.assertFalse(os.path.exists(
+					    os.path.join(replica.data_dir, 'orioledb_data', 'rewind')))
+					if commit:
+						con.commit()
+					else:
+						con.rollback()
+				finally:
+					con.close()
+
 				_, _, err = self.pg_rewind_master(replica, master.port,
 				                                  master_slot)
 				self.assertNotIn(REWIND_KEYS_WARNING, err.decode())
@@ -440,8 +456,9 @@ class PgRewindInProgressTest(PgRewindBase):
 				self.catchup_orioledb(replica)
 
 				query = "SELECT count(*), count(*) FILTER (WHERE val = 'trx') FROM o_test"
-				self.assertEqual(master.execute(query), [(1000, 200)])
-				self.assertEqual(replica.execute(query), [(1000, 200)])
+				expected = [(1000, 200 if commit else 0)]
+				self.assertEqual(master.execute(query), expected)
+				self.assertEqual(replica.execute(query), expected)
 
 	def test_pg_rewind_same_node_twice(self):
 		"""

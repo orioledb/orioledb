@@ -31,6 +31,12 @@
 #define REWIND_KEY_FLAGS_MASK	(REWIND_KEY_TUPLE | REWIND_KEY_BRIDGE_IPTR | \
 								 REWIND_KEY_INDEX_GONE)
 
+/* Control rows before the tree rows carry OXids that must be resolved. */
+#define REWIND_CHECK_OXIDS_TYPE  (-1)
+
+/* The fixed part of a promotion key, excluding the key data. */
+#define REWIND_KEY_ENTRY_HEADER_SIZE (sizeof(uint64) + 6 * sizeof(uint32) + 2 * sizeof(uint8))
+
 /* Flags, format flags and length of a key */
 #define REWIND_KEY_HEADER_SIZE	(2 * sizeof(uint8) + sizeof(uint32))
 
