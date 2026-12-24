@@ -67,6 +67,14 @@ typedef struct KeyArrayElement
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } KeyArrayElement;
 
+/*
+ * The target's keys are turned into keys of the source's tree as their rows
+ * are read, and the duplicates are removed every time the array doubles:
+ * the keys of a tree take the memory of its distinct keys, not of every
+ * change the target made.
+ */
+#define REWIND_KEYS_COMPACT_MIN 1024
+
 /* A tree of the target's keys */
 typedef struct TreeKeys
 {
@@ -75,6 +83,15 @@ typedef struct TreeKeys
 	KeyArrayElement **keys;
 	uint32		nkeys;
 	uint32		allocated;
+	uint32		nmade;			/* keys made by make_tree_keys() */
+	uint32		compact_at;
+	uint64		nreceived;
+	bool		started;
+	/* Set by start_tree(); 'td' is NULL if the source has no such tree */
+	BTreeDescr *td;
+	OTableDescr *descr;
+	OIndexDescr *indexDescr;
+	int			sys_tree_num;
 } TreeKeys;
 
 typedef struct KeyIterator
@@ -369,11 +386,13 @@ fill_descrs(ORelOids oids, OIndexType ix_type,
  * that a key of another definition stops here rather than being compared.
  */
 static void
-make_tree_keys(TreeKeys *tree, BTreeDescr *td, OIndexDescr *indexDescr)
+make_tree_keys(TreeKeys *tree)
 {
+	BTreeDescr *td = tree->td;
+	OIndexDescr *indexDescr = tree->indexDescr;
 	uint32		i;
 
-	for (i = 0; i < tree->nkeys; i++)
+	for (i = tree->nmade; i < tree->nkeys; i++)
 	{
 		KeyArrayElement *elem = tree->keys[i];
 		OTuple		tup = {.formatFlags = elem->tupleFormatFlags,
@@ -431,6 +450,7 @@ make_tree_keys(TreeKeys *tree, BTreeDescr *td, OIndexDescr *indexDescr)
 			pfree(key.data);
 		pfree(elem);
 	}
+	tree->nmade = tree->nkeys;
 }
 
 static uint32
@@ -853,6 +873,58 @@ add_entry_chunks(TreeKeys *tree, BTreeDescr *td, int sys_tree_num)
 }
 
 /*
+ * Starts the answer for a tree: writes its header, locks the tree and finds
+ * the source's definition of it, see finish_tree() for the format.
+ */
+static void
+start_tree(RewindOutput *out, TreeKeys *tree)
+{
+	StringInfo	str = &out->buf;
+
+	appendHton32StringInfo(str, tree->ix_type);
+	appendHton32StringInfo(str, tree->oids.datoid);
+	appendHton32StringInfo(str, tree->oids.reloid);
+	appendHton32StringInfo(str, tree->oids.relnode);
+	appendHton32StringInfo(str, tree->oids.spcoid);
+
+	if (!IS_SYS_TREE_OIDS(tree->oids))
+		lock_rewind_source_tree(&tree->oids);
+
+	tree->started = true;
+	tree->compact_at = REWIND_KEYS_COMPACT_MIN;
+	tree->sys_tree_num = fill_descrs(tree->oids, tree->ix_type, &tree->descr,
+									 &tree->indexDescr);
+	if (!tree->indexDescr && tree->sys_tree_num <= 0)
+	{
+		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
+		return;
+	}
+
+	tree->td = tree->sys_tree_num > 0 ? get_sys_tree(tree->sys_tree_num) :
+		&tree->indexDescr->desc;
+	o_btree_load_shmem(tree->td);
+	cmp_tree_desc = tree->td;
+}
+
+/* Takes a row of the keys of a started tree */
+static void
+add_tree_row(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
+{
+	/* The source has no such tree, its keys are of no use */
+	if (tree->td == NULL)
+		return;
+
+	add_tree_keys(tree, nkeys, ptr, size);
+	make_tree_keys(tree);
+	tree->nreceived += nkeys;
+	if (tree->nkeys >= tree->compact_at)
+	{
+		tree->nkeys = tree->nmade = sort_key_array(tree->keys, tree->nkeys);
+		tree->compact_at = Max(REWIND_KEYS_COMPACT_MIN, tree->nkeys * 2);
+	}
+}
+
+/*
  * Appends the source's version of the rows of a tree that has keys.
  *
  *		type and four oids of the tree, found (uint8)
@@ -867,47 +939,29 @@ add_entry_chunks(TreeKeys *tree, BTreeDescr *td, int sys_tree_num)
  * A list is its items, each after REWIND_LIST_ITEM, then REWIND_LIST_END.
  */
 static void
-process_tree(RewindOutput *out, TreeKeys *tree)
+finish_tree(RewindOutput *out, TreeKeys *tree)
 {
 	uint32		i;
 	KeyIterator *key_iter;
-	BTreeDescr *td;
-	OTableDescr *descr = NULL;
-	OIndexDescr *indexDescr = NULL;
-	int			sys_tree_num;
+	BTreeDescr *td = tree->td;
+	int			sys_tree_num = tree->sys_tree_num;
 	RevivedIndices revived = {0};
 	OIndexDescr *toast = NULL;
 	bool		is_table;
 	StringInfo	str = &out->buf;
 
-	appendHton32StringInfo(str, tree->ix_type);
-	appendHton32StringInfo(str, tree->oids.datoid);
-	appendHton32StringInfo(str, tree->oids.reloid);
-	appendHton32StringInfo(str, tree->oids.relnode);
-	appendHton32StringInfo(str, tree->oids.spcoid);
-
-	if (!IS_SYS_TREE_OIDS(tree->oids))
-		lock_rewind_source_tree(&tree->oids);
-
-	sys_tree_num = fill_descrs(tree->oids, tree->ix_type, &descr, &indexDescr);
-	is_table = sys_tree_num < 0 && tree->ix_type == oIndexInvalid;
-	if (is_table && descr)
-		toast = descr->toast;
-
-	if (!indexDescr && sys_tree_num <= 0)
-	{
-		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
+	if (td == NULL)
 		return;
-	}
 
-	td = sys_tree_num > 0 ? get_sys_tree(sys_tree_num) : &indexDescr->desc;
-	o_btree_load_shmem(td);
-
-	make_tree_keys(tree, td, indexDescr);
+	is_table = sys_tree_num < 0 && tree->ix_type == oIndexInvalid;
+	if (is_table && tree->descr)
+		toast = tree->descr->toast;
 
 	/* process_key() walks the tree once, in its key order */
-	cmp_tree_desc = td;
 	tree->nkeys = sort_key_array(tree->keys, tree->nkeys);
+	elog(DEBUG1, "orioledb rewind tree (%u, %u, %u): %u distinct keys of "
+		 UINT64_FORMAT " received", tree->oids.datoid, tree->oids.reloid,
+		 tree->oids.relnode, tree->nkeys, tree->nreceived);
 
 	if (sys_tree_num == SYS_TREES_O_TABLES ||
 		sys_tree_num == SYS_TREES_O_INDICES)
@@ -1000,7 +1054,7 @@ orioledb_pg_rewind_add_keys(PG_FUNCTION_ARGS)
 
 /*
  * Returns the source's version of the rows the target's keys name, as pieces
- * of one stream, see process_tree().  The keys are what the session sent with
+ * of one stream, see finish_tree().  The keys are what the session sent with
  * orioledb_pg_rewind_add_keys(); they are gone once this returns.
  */
 Datum
@@ -1050,21 +1104,21 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 			has_row = read_target_keys_row(&offset, &row, &keys);
 			MemoryContextSwitchTo(tree_cxt);
 
-			if (tree.keys &&
+			if (tree.started &&
 				(!has_row || row.ix_type != tree.ix_type ||
 				 !ORelOidsIsEqual(row.oids, tree.oids)))
 			{
 				bool		found;
 
 				(void) hash_search(done, &tree, HASH_ENTER, &found);
-				process_tree(&out, &tree);
+				finish_tree(&out, &tree);
 				MemoryContextReset(tree_cxt);
 				memset(&tree, 0, sizeof(tree));
 			}
 			if (!has_row)
 				break;
 
-			if (!tree.keys)
+			if (!tree.started)
 			{
 				TreeKeys	probe = {0};
 
@@ -1077,8 +1131,9 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 										   row.oids.relnode)));
 				tree.oids = row.oids;
 				tree.ix_type = row.ix_type;
+				start_tree(&out, &tree);
 			}
-			add_tree_keys(&tree, row.nkeys, keys, row.len);
+			add_tree_row(&tree, row.nkeys, keys, row.len);
 		}
 	}
 	PG_FINALLY();
@@ -1414,7 +1469,7 @@ replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
 	return rewind_row;
 }
 
-/* Applies a list of rows of a tree, see process_tree(), or skips them */
+/* Applies a list of rows of a tree, see finish_tree(), or skips them */
 static void
 replay_rewind_list(File rewind_file, char *read_buf, off_t *offset,
 				   OIndexDescr *indexDescr)
@@ -1449,7 +1504,7 @@ rewind_tree_revived(ORelOids oids)
 
 /*
  * Applies the whole trees of the indexes that follow the rows of
- * SYS_TREES_O_INDICES in the rewind file, see process_tree().  All the
+ * SYS_TREES_O_INDICES in the rewind file, see finish_tree().  All the
  * entries are applied by now, so an index entry is complete when it is read.
  */
 static void
@@ -2173,7 +2228,7 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 
 /*
  * Reads the trees of the rewind file from offset and applies them, see
- * replay_rewind() for the two passes and process_tree() for the format.
+ * replay_rewind() for the two passes and finish_tree() for the format.
  */
 static void
 replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
