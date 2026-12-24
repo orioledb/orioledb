@@ -1,3 +1,22 @@
+/*-------------------------------------------------------------------------
+ *
+ * pg_rewind_orioledb.c
+ *		OrioleDB plugin of pg_rewind.
+ *
+ * pg_rewind copies the blocks the target changed after the divergence point.
+ * OrioleDB files are not made of such blocks, so the plugin rewinds rows
+ * instead: it collects the keys of the rows the target's WAL changes since
+ * the last common checkpoint, asks the source for its versions of these rows
+ * and leaves them in the target's orioledb_data/rewind file, which the target
+ * applies at startup, see replay_rewind().
+ *
+ * Copyright (c) 2026, Oriole DB Inc.
+ *
+ * IDENTIFICATION
+ *	  contrib/orioledb/src/pg_rewind_orioledb.c
+ *
+ *-------------------------------------------------------------------------
+ */
 #include <dirent.h>
 #include <limits.h>
 #include <sys/stat.h>
@@ -21,6 +40,7 @@
 #include "access/xlogreader.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_control.h"
+#include "common/connect.h"
 #include "common/controldata_utils.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
@@ -300,7 +320,7 @@ orioledb_key_map_add_tree(OrioledbKeyMap *map, OrioledbTreeKey tree_key)
 	if (insert_index < map->ntrees - 1)
 	{
 		memmove(&map->trees[insert_index + 1], &map->trees[insert_index],
-				sizeof(OrioledbTree) * (map->ntrees - insert_index));
+				sizeof(OrioledbTree) * (map->ntrees - 1 - insert_index));
 	}
 	fill_orioledb_tree(&map->trees[insert_index], tree_key);
 }
@@ -515,13 +535,13 @@ libpq_send_key_map(PGconn *connection, OrioledbKeyMap *map)
 	int			i;
 
 	run_simple_command(connection, "CREATE TEMPORARY TABLE target_keys("
-					   "	ix_type int4,"
-					   "	datoid oid,"
-					   "	reloid oid,"
-					   "	relnode oid,"
-					   "	spcoid oid,"
-					   "	nkeys int4,"
-					   "	keys bytea"
+					   "	ix_type pg_catalog.int4,"
+					   "	datoid pg_catalog.oid,"
+					   "	reloid pg_catalog.oid,"
+					   "	relnode pg_catalog.oid,"
+					   "	spcoid pg_catalog.oid,"
+					   "	nkeys pg_catalog.int4,"
+					   "	keys pg_catalog.bytea"
 					   ") USING heap;");
 	res = PQexec(connection,
 				 "COPY pg_temp.target_keys FROM STDIN (FORMAT binary);");
@@ -868,7 +888,7 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 	query = pg_malloc(query_len);
 	snprintf(query, query_len,
 			 "COPY (SELECT r FROM %s.orioledb_pg_rewind_new_row_versions("
-			 "'pg_temp.target_keys'::regclass) r) TO STDOUT (FORMAT binary);",
+			 "'pg_temp.target_keys'::pg_catalog.regclass) r) TO STDOUT (FORMAT binary);",
 			 schema);
 	libpq_copy_out_to_file(conn, query, fd, path, &crc);
 	pg_free(query);
@@ -1199,7 +1219,7 @@ source_promotion_timeline(PGconn *conn, const char *schema, const char *diverger
 	TimeLineID	tli;
 
 	snprintf(query, sizeof(query),
-			 "SELECT %s.orioledb_pg_rewind_divergence_timeline($1::pg_lsn)",
+			 "SELECT %s.orioledb_pg_rewind_divergence_timeline($1::pg_catalog.pg_lsn)",
 			 schema);
 	res = PQexecParams(conn, query, 1, NULL, params, NULL, NULL, 0);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
@@ -1323,7 +1343,7 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 	}
 
 	snprintf(query, sizeof(query),
-			 "SELECT k FROM %s.orioledb_pg_rewind_divergence_keys($1::pg_lsn) k",
+			 "SELECT k FROM %s.orioledb_pg_rewind_divergence_keys($1::pg_catalog.pg_lsn) k",
 			 schema);
 	res = PQexecParams(conn, query, 1, NULL, params, NULL, NULL, 1);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
@@ -1871,6 +1891,7 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	uint32		targetCheckpointNumber;
 	ControlFileData *target_control;
 	bool		target_control_valid;
+	PGresult   *res;
 
 	/*
 	 * The row-level rewind below fetches new row versions from a running
@@ -1891,6 +1912,13 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 
 	if (PQstatus(source_conn) == CONNECTION_BAD)
 		pg_fatal("%s", PQerrorMessage(source_conn));
+
+	/* As pg_rewind's own connection: the session is a superuser's */
+	res = PQexec(source_conn, ALWAYS_SECURE_SEARCH_PATH_SQL);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not clear \"search_path\": %s",
+				 PQresultErrorMessage(res));
+	PQclear(res);
 	schema = libpq_orioledb_schema(source_conn);
 
 	/* Read target's control file NOW, before source files overwrite it */
