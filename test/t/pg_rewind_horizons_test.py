@@ -65,6 +65,51 @@ class PgRewindHorizonsTest(PgRewindBase):
 				        "SELECT id FROM o_test WHERE val IN ('x', 'y', 'a')"),
 				    [(5, )])
 
+	def test_pg_rewind_partial_wal_skips_unaffected_index(self):
+		with self.node as target:
+			self.enable_archive(target)
+			target.append_conf(log_min_messages='debug1', checkpoint_timeout='1h')
+			target.start()
+			target.safe_psql("""
+                CREATE EXTENSION orioledb;
+                SELECT pg_create_physical_replication_slot('replica');
+            """)
+			target.safe_psql("""
+                CREATE TABLE o_test (val text, pad text, id int PRIMARY KEY) USING orioledb;
+                INSERT INTO o_test SELECT 'orig', repeat('x', 60), i FROM generate_series(1,2000) i;
+                CREATE INDEX o_test_pad ON o_test (pad);
+                CREATE INDEX o_test_val ON o_test (val);
+                CREATE INDEX o_test_include ON o_test (pad) INCLUDE (val);
+            """)
+			with self.getReplica(options=['--checkpoint=fast']) as source:
+				source.append_conf(primary_slot_name='replica', checkpoint_timeout='1h')
+				source.start()
+				self.catchup_orioledb(source)
+				target.stop()
+				target.start()
+				self.catchup_orioledb(source)
+				source.promote()
+				source.safe_psql("CHECKPOINT")
+
+				# The old 'x' secondary key must be frozen before replay can
+				# reuse its OXid. The index on pad has no divergent change.
+				for node in (source, target):
+					node.safe_psql("UPDATE o_test SET val = 'x' WHERE id = 5")
+					node.safe_psql("UPDATE o_test SET val = 'y' WHERE id = 5")
+				source.safe_psql("UPDATE o_test SET val = 'x' WHERE id = 5")
+				target.safe_psql("UPDATE o_test SET val = 'z' WHERE id = 5")
+
+				self.rewind_and_follow(target, source)
+				self.assert_same_tables(target, source)
+				self.check_scans_agree(target, [
+				    "SELECT id, val FROM o_test WHERE val IN ('x', 'y', 'z')"
+				])
+				with open(target.pg_log_file) as log:
+					messages = "\n".join(line.rstrip() for line in log if "rewind" in line or "scan diagnostic" in line)
+				self.assertIn("orioledb rewind skipped secondary scan of o_test_pad", messages)
+				self.assertNotIn("orioledb rewind skipped secondary scan of o_test_val", messages)
+				self.assertNotIn("orioledb rewind skipped secondary scan of o_test_include", messages)
+
 	def test_pg_rewind_keys_crash_after_capture(self):
 		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')
 

@@ -52,7 +52,7 @@
  * The rewind file the plugin writes into the target's orioledb_data:
  *
  *		header: magic, version, chkptrec, divXid, checkpoint number, chkptredo,
- *				the number of wiped trees and their keys (type and four oids)
+ *				the wiped tree count and OIDs, then the scan hint count and entries
  *		the answer of the source, see orioledb_pg_rewind_new_row_versions()
  *		CRC-32C of all the above
  *
@@ -60,7 +60,18 @@
  * that wrote it.  The answer of the source is in network byte order.
  */
 #define REWIND_FILE_MAGIC		0x4F52574E	/* "ORWN" */
-#define REWIND_FILE_VERSION		1
+#define REWIND_FILE_VERSION		2
+
+/* A table whose target WAL limits the possible secondary-index changes. */
+typedef struct RewindScanHint
+{
+	Oid			datoid;
+	Oid			reloid;
+	Oid			relnode;
+	Oid			spcoid;
+	uint32		table_version;
+	uint64		changed_leaf_attrs;
+} RewindScanHint;
 
 /* An item of a list that ends with REWIND_LIST_END follows */
 #define REWIND_LIST_ITEM		'\1'

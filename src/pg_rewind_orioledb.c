@@ -20,6 +20,7 @@
 #include "access/xlogreader.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_control.h"
+#include "common/controldata_utils.h"
 #include "common/file_perm.h"
 #include "common/logging.h"
 #include "fe_utils/archive.h"
@@ -53,6 +54,10 @@ typedef struct OrioledbTree
 	uint32		nkeys;
 	int			allocated;
 	OrioledbKey **keys;
+	bool		seen_partial;
+	bool		unknown_changes;
+	uint32		table_version;
+	uint64		changed_leaf_attrs;
 } OrioledbTree;
 
 typedef struct OrioledbKeyMap
@@ -72,6 +77,7 @@ typedef struct OrioledbKeyMap
 	OXid		minReplayXid;
 	OrioledbTree *trees;
 	bool		fill_map;
+	bool		can_skip_secondary_scans;
 	OrioledbTreeKey tree_key;
 
 	/*
@@ -179,6 +185,7 @@ create_orioledb_key_map(void)
 static void
 fill_orioledb_tree(OrioledbTree *tree, OrioledbTreeKey tree_key)
 {
+	memset(tree, 0, sizeof(*tree));
 	tree->tree_key = tree_key;
 	tree->allocated = 8;
 	tree->nkeys = 0;
@@ -297,14 +304,20 @@ orioledb_key_map_add_tree(OrioledbKeyMap *map, OrioledbTreeKey tree_key)
 	fill_orioledb_tree(&map->trees[insert_index], tree_key);
 }
 
+static OrioledbTree *
+orioledb_key_map_current_tree(OrioledbKeyMap *map)
+{
+	OrioledbTree *tree = bsearch(&map->tree_key, map->trees, map->ntrees,
+							   sizeof(OrioledbTree), orioledb_key_cmp);
+
+	Assert(tree != NULL);
+	return tree;
+}
+
 static void
 orioledb_key_map_add_key(OrioledbKeyMap *map, OrioledbKey *key)
 {
-	void	   *result = bsearch(&map->tree_key, map->trees, map->ntrees,
-								 sizeof(OrioledbTree), orioledb_key_cmp);
-
-	Assert(result != NULL);
-	orioledb_tree_add(result, key);
+	orioledb_tree_add(orioledb_key_map_current_tree(map), key);
 }
 
 static void
@@ -753,6 +766,48 @@ read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
 	return control.lastXid;
 }
 
+static bool
+tree_has_scan_hint(const OrioledbTree *tree)
+{
+	return tree->tree_key.type == oIndexInvalid && tree->nkeys > 0 &&
+		tree->seen_partial && !tree->unknown_changes;
+}
+
+static void
+write_rewind_scan_hints(OrioledbKeyMap *map, int fd, const char *path,
+						pg_crc32c *crc)
+{
+	uint32		count = 0;
+	int			i;
+
+	if (map->can_skip_secondary_scans)
+	{
+		for (i = 0; i < map->ntrees; i++)
+			count += tree_has_scan_hint(&map->trees[i]);
+	}
+	write_rewind_file(fd, path, &count, sizeof(count), crc);
+	if (count == 0)
+		return;
+
+	for (i = 0; i < map->ntrees; i++)
+	{
+		const OrioledbTree *tree = &map->trees[i];
+		RewindScanHint hint;
+
+		if (!tree_has_scan_hint(tree))
+			continue;
+
+		memset(&hint, 0, sizeof(hint));
+		hint.datoid = tree->tree_key.datoid;
+		hint.reloid = tree->tree_key.reloid;
+		hint.relnode = tree->tree_key.relnode;
+		hint.spcoid = tree->tree_key.spcoid;
+		hint.table_version = tree->table_version;
+		hint.changed_leaf_attrs = tree->changed_leaf_attrs;
+		write_rewind_file(fd, path, &hint, sizeof(hint), crc);
+	}
+}
+
 /*
  * Asks the source for its version of the rows the map has the keys of, and
  * writes the rewind file into the target's orioledb_data, see
@@ -804,6 +859,8 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 	if (nwiped > 0)
 		write_rewind_file(fd, path, orioledb_map->created,
 						  sizeof(ORelOids) * nwiped, &crc);
+
+	write_rewind_scan_hints(orioledb_map, fd, path, &crc);
 
 	pg_log_debug("Getting new versions of changed rows from source");
 	query_len = strlen(schema) + 256;
@@ -884,6 +941,8 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		if (end - ptr < (ptrdiff_t) REWIND_KEY_ENTRY_HEADER_SIZE)
 			pg_fatal("%s is truncated", what);
 
+		/* Some earlier changes of this transaction may be before our scan. */
+		map->can_skip_secondary_scans = false;
 		rolled_back_oxid = read_ntoh64(&ptr);
 		tree_key.type = (OIndexType) read_ntoh32(&ptr);
 		tree_key.datoid = read_ntoh32(&ptr);
@@ -1516,6 +1575,43 @@ read_partial_varint(char **ptr, char *end)
 	return value;
 }
 
+/*
+ * A one-field payload tells us the attribute number without requiring the
+ * historical tuple descriptor to locate subsequent fields.
+ */
+static void
+record_partial_update_columns(OrioledbTree *tree, uint32 version,
+							   char *ptr, char *end)
+{
+	uint32		nfields;
+	uint32		attnum;
+
+	if (tree->unknown_changes)
+		return;
+	if (tree->seen_partial && tree->table_version != version)
+	{
+		tree->unknown_changes = true;
+		return;
+	}
+	tree->seen_partial = true;
+	tree->table_version = version;
+
+	nfields = read_partial_varint(&ptr, end);
+	if (nfields == 0)
+		return;
+	if (nfields != 1)
+	{
+		tree->unknown_changes = true;
+		return;
+	}
+
+	attnum = read_partial_varint(&ptr, end) >> 1;
+	if (attnum >= sizeof(tree->changed_leaf_attrs) * CHAR_BIT)
+		tree->unknown_changes = true;
+	else
+		tree->changed_leaf_attrs |= UINT64CONST(1) << attnum;
+}
+
 static WalParseResult
 pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 {
@@ -1540,6 +1636,14 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 			}
 			break;
 
+		case WAL_REC_O_TABLES_META_LOCK:
+		case WAL_REC_TRUNCATE:
+		case WAL_REC_DATABASE_COPY:
+		case WAL_REC_DATABASE_CREATE_COPY:
+		case WAL_REC_CIC_INDEX_VALID:
+			orioledb_map->can_skip_secondary_scans = false;
+			break;
+
 		case WAL_REC_INSERT:
 		case WAL_REC_UPDATE:
 		case WAL_REC_DELETE:
@@ -1559,6 +1663,17 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 
 				if (!orioledb_map->fill_map)
 					break;
+
+				if (orioledb_map->can_skip_secondary_scans)
+				{
+					if (orioledb_map->tree_key.datoid > SYS_TREES_DATOID &&
+						orioledb_map->tree_key.type == oIndexInvalid)
+						orioledb_key_map_current_tree(orioledb_map)->unknown_changes = true;
+					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
+						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
+						 orioledb_map->tree_key.relnode == SYS_TREES_O_INDICES))
+						orioledb_map->can_skip_secondary_scans = false;
+				}
 
 				t1_flags = (rec->type != WAL_REC_DELETE || full) ?
 					REWIND_KEY_TUPLE : 0;
@@ -1618,11 +1733,12 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 				{
 					char	   *ptr = rec->u.modify.t1.data;
 					char	   *end = ptr + rec->u.modify.len1;
+					uint32		table_version;
 					uint32		keyLength;
 					uint8		formatFlags;
 					OrioledbKey *key;
 
-					(void) read_partial_varint(&ptr, end);	/* table version */
+					table_version = read_partial_varint(&ptr, end);
 					(void) read_partial_varint(&ptr, end);	/* row version */
 					keyLength = read_partial_varint(&ptr, end);
 					if (end - ptr < 1 + (ptrdiff_t) keyLength)
@@ -1631,6 +1747,9 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					ptr++;
 					key = create_orioledb_key(0, keyLength, ptr, formatFlags);
 					orioledb_key_map_add_key(orioledb_map, key);
+					if (orioledb_map->can_skip_secondary_scans)
+						record_partial_update_columns(orioledb_key_map_current_tree(orioledb_map),
+												  table_version, ptr + keyLength, end);
 				}
 			}
 			break;
@@ -1674,6 +1793,14 @@ extract_row_info(XLogReaderState *record, void *arg)
 
 		memcpy(&checkpoint, XLogRecGetData(record), sizeof(CheckPoint));
 		map->chkptredo = checkpoint.redo;
+		/*
+		 * A shutdown checkpoint on the original timeline has no open
+		 * transactions. Tombstones preceding it have older OXids than the
+		 * transactions in our WAL scan. An online checkpoint can omit work
+		 * of a transaction still open there.
+		 */
+		map->can_skip_secondary_scans &=
+			info == XLOG_CHECKPOINT_SHUTDOWN && checkpoint.redo == map->chkptrec;
 	}
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
@@ -1717,6 +1844,8 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	char	   *schema;
 	OXid		targetLastXid;
 	uint32		targetCheckpointNumber;
+	ControlFileData *target_control;
+	bool		target_control_valid;
 
 	/*
 	 * The row-level rewind below fetches new row versions from a running
@@ -1744,6 +1873,11 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 										 &targetCheckpointNumber);
 	pg_log_debug("target lastXid from control file: %lu",
 				 (unsigned long) targetLastXid);
+
+	target_control = get_controlfile(datadir_target, &target_control_valid);
+	orioledb_map->can_skip_secondary_scans = target_control_valid &&
+		target_control->checkPointCopy.ThisTimeLineID == 1;
+	pg_free(target_control);
 
 	orioledb_map->fill_map = true;
 	orioledb_map->divergerec = divergerec;
