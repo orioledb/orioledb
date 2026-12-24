@@ -14,89 +14,9 @@
 #ifndef __WAL_H__
 #define __WAL_H__
 
-#include "btree/btree.h"
-#include "storage/itemptr.h"
+#include "recovery/wal_record.h"
 
 #define WAL_REC_NONE           (0)
-
-#define WAL_CONTAINER_HAS_XACT_INFO		(1U << 0)
-#define WAL_CONTAINER_HAS_ORIGIN_INFO	(1U << 1)
-
-/*
- * Current WAL version of OrioleDB.
- * Bump it when WAL format changes compared to previous release.
- * ORIOLEDB_WAL_VERSION makes sense and should be converted even between
- * different ORIOLEDB_BINARY_VERSION's. This is unlike
- * ORIOLEDB_SYS_TREE_VERSION, ORIOLEDB_PAGE_VERSION and
- * ORIOLEDB_COMPRESS_VERSION (see big comment on versioning
- * in include/orioledb.h)
- */
-#define ORIOLEDB_WAL_VERSION (21)
-
-/*
- * ORIOLEDB_XLOG_REWIND_KEYS record: the header, then the entries of the keys
- * the promotion rolled back, see rewind_keys_capture().  The header is
- * network byte order:
- *
- *	uint16 version, uint16 flags, uint64 switchpoint, uint32 payload length
- *
- * A promotion logs one or more records: the first one has
- * REWIND_KEYS_FIRST, the last one has REWIND_KEYS_LAST.
- */
-#define REWIND_KEYS_WAL_VERSION		2
-#define REWIND_KEYS_WAL_HEADER_SIZE	16
-#define REWIND_KEYS_FIRST	(1 << 0)
-#define REWIND_KEYS_LAST	(1 << 1)
-
-/*
- * Value has been fixed at the moment of introducing WAL versioning.
- * WAL versions before FIRST_ORIOLEDB_WAL_VERSION are treated as zero
- * and still supported for on-the fly conversion to the current
- * ORIOLEDB_WAL_VERSION. (Exact value follows the fact that before
- * WAL version was introduced in the beginning of the WAL container,
- * WAL container started from rec_type byte with at most 4 lower bits
- * occupied. So it's a way to distinguish pre-WAL version container
- * from the container with WAL version.)
- *
- * We should never change this value.
- */
-#define FIRST_ORIOLEDB_WAL_VERSION (16)
-
-/*
- * Particular WAL version when per-container flags were added to WAL container.
- *
- * We should never change this value.
- */
-#define ORIOLEDB_CONTAINER_FLAGS_WAL_VERSION (17)
-
-/*
- * Particular WAL version when the relation's tablespace was added to the
- * WAL_REC_RELATION record (tablespace became part of the tree identity).
- *
- * We should never change this value.
- */
-#define ORIOLEDB_REL_TABLESPACE_WAL_VERSION (18)
-
-/*
- * WAL_REC_JOINT_COMMIT says whether it was written for a subtransaction.
- * Replay ignores the subtransaction ones: they are emitted at RELEASE
- * SAVEPOINT, long before the transaction ends, and treating them as the
- * transaction's registration leaves it registered across a window in which it
- * keeps writing -- and in which a checkpoint can pin replayStartPtr past the
- * record replay needed to see.
- */
-#define ORIOLEDB_SUBXACT_JOINT_COMMIT_WAL_VERSION (19)
-
-/*
- * WAL version that made the old tuple of a REPLICA IDENTITY FULL modify
- * record carry the TOASTed attributes inline instead of the compact
- * placeholder, the way heap's toast_flatten_tuple() does.  Such a tuple has
- * no useful bound, so the modify records' length fields grew to uint32 in the
- * same version.
- *
- * We should never change this value.
- */
-#define ORIOLEDB_FLAT_OLD_TUPLE_WAL_VERSION (20)
 
 /* Constants for commitInProgressXlogLocation */
 #define OWalTmpCommitPos			(0)
@@ -308,7 +228,7 @@ typedef struct
 #define ORIOLEDB_WAL_PREFIX	"o_wal"
 #define ORIOLEDB_WAL_PREFIX_SIZE (5)
 
-#ifndef FRONTEND
+
 
 extern void add_modify_wal_record(uint8 rec_type, BTreeDescr *desc,
 								  OTuple tuple, uint32 length, char relreplident, uint32 version, uint32 base_version);
@@ -349,6 +269,5 @@ extern void add_cic_phase_wal_record(uint8 recType,
 									 uint32 indexVersion);
 extern bool get_local_wal_has_material_changes(void);
 extern void set_local_wal_has_material_changes(bool value);
-#endif							/* FRONTEND */
 
 #endif							/* __WAL_H__ */

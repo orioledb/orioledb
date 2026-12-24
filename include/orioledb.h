@@ -14,25 +14,16 @@
 #ifndef __ORIOLEDB_H__
 #define __ORIOLEDB_H__
 
-#ifndef FRONTEND
 #include "access/nbtree.h"
 #include "access/reloptions.h"
 #include "access/xact.h"
 #include "access/xlog.h"
-#endif							/* FRONTEND */
 #include "common/int.h"
-#ifndef FRONTEND
 #include "nodes/extensible.h"
-#endif							/* FRONTEND */
 #include "miscadmin.h"
-#ifndef FRONTEND
 #include "port/atomics.h"
-#else
-#define pg_atomic_uint64 uint64
-#endif							/* FRONTEND */
 #include "storage/bufpage.h"
 #include "storage/fd.h"
-#ifndef FRONTEND
 #include "storage/lock.h"
 #include "storage/procarray.h"
 #include "storage/spin.h"
@@ -41,7 +32,8 @@
 #include "utils/typcache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
-#endif							/* FRONTEND */
+
+#include "orioledb_types.h"
 
 #if defined __has_include
 #if __has_include ("sanitizer/asan_interface.h")
@@ -68,7 +60,7 @@
  *
  * Values to reflect incompatibilities and limitations:
  *
- * - ORIOLEDB_WAL_VERSION - Version of OrioleDB WAL format (see include/recovery/wal.h)
+ * - ORIOLEDB_WAL_VERSION - Version of OrioleDB WAL format (see include/recovery/wal_record.h)
  *
  * ORIOLEDB_WAL_VERSION is used for on-the fly conversion of WAL. As WAL can be transferred between
  * different clusters ORIOLEDB_WAL_VERSION compatibility is not limited to the same
@@ -126,14 +118,6 @@
 #define ORIOLEDB_COMPRESS_VERSION	1	/* Version of page compression (only
 										 * for compressed pages) */
 
-#define ORIOLEDB_DATA_DIR "orioledb_data"
-#define ORIOLEDB_UNDO_DIR "orioledb_undo"
-#define ORIOLEDB_VERSION_FILENAME ORIOLEDB_DATA_DIR "/ORIOLEDB_VERSION"
-#define ORIOLEDB_RMGR_ID (129)
-#define ORIOLEDB_XLOG_CONTAINER (0x00)
-/* Keys of the rows a promotion rolled back, see rewind_keys_save() */
-#define ORIOLEDB_XLOG_REWIND_KEYS (0x10)
-
 /*
  * perform_page_split() removes a key data from first right page downlink.
  * But the data can be useful for debug. The macro controls this behavior.
@@ -165,14 +149,6 @@ typedef uint32 OInMemoryBlkno;
 #define ORootPageIsValid(desc) (OInMemoryBlknoIsValid((desc)->rootInfo.rootPageBlkno))
 #define OMetaPageIsValid(desc) (OInMemoryBlknoIsValid((desc)->rootInfo.metaPageBlkno))
 
-/* Undo log location */
-typedef uint64 UndoLocation;
-#define	InvalidUndoLocation		UINT64CONST(0x2000000000000000)
-#define	MaxUndoLocation			UINT64CONST(0x1FFFFFFFFFFFFFFE)
-#define	UndoLocationValueMask	UINT64CONST(0x1FFFFFFFFFFFFFFF)
-#define UndoLocationIsValid(loc)	(((loc) & InvalidUndoLocation) == 0)
-#define UndoLocationGetValue(loc)	((loc) & UndoLocationValueMask)
-
 /*
  * Sentinel for ODBProcData.pendingSkUndoLoc.  Set by the PK btree_modify
  * when no undo record was produced because the table was created in the
@@ -186,28 +162,9 @@ typedef uint64 UndoLocation;
  */
 #define WaitingSkUndoLoc		UINT64CONST(0x2000000000000001)
 
-/* Identifier for orioledb transaction */
-typedef uint64 OXid;
-#define	InvalidOXid					UINT64CONST(0x7FFFFFFFFFFFFFFF)
-#define OXidIsValid(oxid)			((oxid) != InvalidOXid)
-#define LXID_NORMAL_FROM			(1)
-
 /* Index number */
 typedef uint16 OIndexNumber;
 
-/* Index type */
-typedef enum
-{
-	oIndexInvalid = 0,
-	oIndexToast = 1,
-	oIndexBridge = 2,
-	oIndexPrimary = 3,
-	oIndexUnique = 4,
-	oIndexRegular = 5,
-	oIndexExclusion = 6,
-} OIndexType;
-
-#ifndef FRONTEND
 static inline OIndexType
 o_index_rel_get_ix_type(Relation index)
 {
@@ -225,7 +182,6 @@ o_index_rel_get_ix_type(Relation index)
 }
 
 #define PROC_XID_ARRAY_SIZE	32
-#endif							/* FRONTEND */
 
 typedef enum
 {
@@ -253,7 +209,6 @@ typedef enum
 #define GET_PAGE_LEVEL_UNDO_TYPE(undoType) \
 	(((undoType) == UndoLogRegular) ? UndoLogRegularPageLevel : (undoType))
 
-#ifndef FRONTEND
 typedef struct
 {
 	OXid		oxid;
@@ -346,19 +301,7 @@ typedef struct
 	UndoStackSharedLocations undoStackLocations[PROC_XID_ARRAY_SIZE][(int) UndoLogsCount];
 	XidVXidMapElement vxids[PROC_XID_ARRAY_SIZE];
 } ODBProcData;
-#endif							/* FRONTEND */
 
-typedef struct
-{
-	Oid			datoid;
-	Oid			reloid;
-	Oid			relnode;
-	Oid			spcoid;			/* tablespace: part of the tree identity,
-								 * since relfilenumber uniqueness is only
-								 * per-tablespace */
-} ORelOids;
-
-#ifndef FRONTEND
 typedef uint64 S3TaskLocation;
 
 typedef RelFileLocator RelFileNode;
@@ -377,19 +320,6 @@ typedef RelFileLocator RelFileNode;
 #define IndexStmtGetOldNode(stmt) ((stmt)->oldNumber)
 #define RelationSetNewRelfilenode(relation, persistence) \
 		RelationSetNewRelfilenumber(relation, persistence)
-#endif							/* FRONTEND */
-
-#define ORelOidsIsValid(oids) (OidIsValid((oids).datoid) && OidIsValid((oids).reloid) && OidIsValid((oids).relnode))
-/*
- * Tree identity: (datoid, reloid, relnode).  spcoid (tablespace) is
- * deliberately NOT compared here -- reloid is already unique per relation, so
- * this triple never suffers the cross-tablespace relnode collision.  spcoid
- * matters only for the reloid-omitting keys (sys trees, seq_buf), which
- * compare it explicitly.
- */
-#define ORelOidsIsEqual(l, r) ((l).datoid == (r).datoid && (l).reloid == (r).reloid && (l).relnode == (r).relnode)
-#define ORelOidsSetInvalid(oids) \
-	((oids).datoid = (oids).reloid = (oids).relnode = (oids).spcoid = InvalidOid)
 
 #if PG_VERSION_NUM >= 170000
 
@@ -525,7 +455,6 @@ typedef struct
 } OrioleDBPageDesc;
 
 /* orioledb.c */
-#ifndef FRONTEND
 extern Size orioledb_buffers_size;
 extern Size orioledb_buffers_count;
 extern Size orioledb_temp_buffers_count;
@@ -627,14 +556,12 @@ extern uint32 max_read_page_checkpoint;
 	(O_PAGE_GET_CHANGE_COUNT(O_GET_IN_MEMORY_PAGE(blkno)))
 
 extern void orioledb_check_shmem(void);
-#endif							/* FRONTEND */
 
 typedef int OCompress;
 #define O_COMPRESS_DEFAULT (10)
 #define InvalidOCompress (-1)
 #define OCompressIsValid(compress) ((compress) != InvalidOCompress)
 
-#ifndef FRONTEND
 typedef struct ORelOptions
 {
 	StdRdOptions std_options;
@@ -704,6 +631,5 @@ extern void orioledb_drop_database_xact_callback(XactEvent event, void *arg);
 
 /* scan.c */
 extern CustomScanMethods o_scan_methods;
-#endif							/* FRONTEND */
 
 #endif							/* __ORIOLEDB_H__ */

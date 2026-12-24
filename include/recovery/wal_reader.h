@@ -14,11 +14,11 @@
 #ifndef __WAL_READER_H__
 #define __WAL_READER_H__
 
-#include "btree/btree.h"
-#include "btree/page_contents.h"
-#include "transam/oxid.h"
+#include "orioledb_types.h"
+
 #include "recovery/wal_record.h"
 
+#include "datatype/timestamp.h"
 #include "storage/itemptr.h"
 
 /*
@@ -272,8 +272,6 @@ do { \
 	WR_REQUIRE_SIZE(r, sz); \
     r->ptr += sz; \
 }
-
-extern void build_fixed_tuples(const WalRecord *rec, OFixedTuple *tuple1, OFixedTuple *tuple2);
 
 extern const char *wal_type_name(WalRecordType type);
 extern WalParseResult wal_parse_container(WalReaderState *r, bool allow_logging);

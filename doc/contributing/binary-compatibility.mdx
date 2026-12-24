@@ -17,7 +17,7 @@ related version variables. Currently it contains the following version variables
 
 Three more version variables are defined in other files or have special semantics:
 
-- `ORIOLEDB_WAL_VERSION` (`include/recovery/wal.h`) - version of OrioleDB WAL format
+- `ORIOLEDB_WAL_VERSION` (`include/recovery/wal_record.h`) - version of OrioleDB WAL format
 - `ORIOLEDB_CHECKPOINT_CONTROL_VERSION` (`include/checkpoint/control.h`) - version of OrioleDB control file format
 - `ORIOLEDB_CHECKPOINT_VERSION` (`include/orioledb.h`) - version of checkpoint on-disk format (undo log, xid files, etc.)
 
@@ -32,7 +32,7 @@ is always accepted.
 If you change the relevant format and its version wasn't incremented since the last
 release, you need to increment it. To check whether it was already bumped,
 compare these files against the last release tag, e.g.
-`git diff <last-tag> -- include/orioledb.h include/recovery/wal.h include/checkpoint/control.h`.
+`git diff <last-tag> -- include/orioledb.h include/recovery/wal_record.h include/checkpoint/control.h`.
 
 ### Bumping `ORIOLEDB_BINARY_VERSION`
 
