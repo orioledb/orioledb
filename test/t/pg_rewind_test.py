@@ -1059,4 +1059,61 @@ class PgRewindTest(PgRewindBase):
 				        os.path.join(master.data_dir, 'orioledb_data',
 				                     'rewind')))
 				with open(replica.pg_log_file) as f:
-					self.assertNotIn('target_keys', f.read())
+					self.assertNotIn('orioledb_pg_rewind_add_keys', f.read())
+
+	def test_pg_rewind_standby_source(self):
+		"""
+        The source may be a standby of the promoted node: it takes the
+        target's keys without a temporary table.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica_sql, master_sql = self.divergence_sql('o_test')
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(
+				    master,
+				    self.create_table_sql('o_test', 1000) +
+				    "CREATE INDEX o_test_val ON o_test (val);")
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+				# A cascading standby follows the replica through its promotion
+				standby = self.spawn_standby_of(replica, 'standby')
+				standby.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				self.run_sql(replica, replica_sql)
+				self.run_sql(master, master_sql)
+				standby.catchup()
+				self.assertTrue(
+				    standby.execute("SELECT pg_is_in_recovery()")[0][0])
+				# pg_rewind takes the source's timeline from its control file
+				standby.safe_psql("CHECKPOINT;")
+
+				master_slot = 'origin'
+				replica.safe_psql(
+				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
+				)
+				_, _, err = self.pg_rewind_master(master, standby.port,
+				                                  master_slot)
+				self.assertIn('servers diverged at', err.decode())
+				primary_conninfo = {
+				    "host": replica.host,
+				    "port": replica.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(master, replica, primary_conninfo,
+				                             master_slot)
+				self.catchup_orioledb(master)
+				self.check_scans_agree(
+				    master,
+				    ["SELECT id, val FROM o_test WHERE val > 'm' ORDER BY id"])
+				self.exercise_rewound(master, replica)

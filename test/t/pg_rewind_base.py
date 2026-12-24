@@ -45,7 +45,8 @@ class PgRewindBase(BaseTest):
 	              source_pgdata=None,
 	              expect_error=False,
 	              kill_after_rewind_file=False,
-	              restore_target_wal=False):
+	              restore_target_wal=False,
+	              dry_run=False):
 		pg_rewind_params = [
 		 get_bin_path("pg_rewind"),
 		 extension_option, f"pg_rewind_orioledb.{self.dlsuffix()}",
@@ -62,6 +63,9 @@ class PgRewindBase(BaseTest):
 
 		if restore_target_wal:
 			pg_rewind_params.append("--restore-target-wal")
+
+		if dry_run:
+			pg_rewind_params.append("--dry-run")
 
 		if verbose == True:
 			pg_rewind_params.extend(["--progress", "--debug"])

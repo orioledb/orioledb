@@ -428,11 +428,13 @@ class PgRewindInProgressTest(PgRewindBase):
 				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
 				)
 				try:
-					_, _, err = self.pg_rewind_master(replica,
-					                                  master.port,
-					                                  master_slot,
-					                                  expect_error=True)
-					self.assertIn("is still in progress", err.decode())
+					for dry_run in (True, False):
+						_, _, err = self.pg_rewind_master(replica,
+						                                  master.port,
+						                                  master_slot,
+						                                  expect_error=True,
+						                                  dry_run=dry_run)
+						self.assertIn("is still in progress", err.decode())
 					self.assertFalse(
 					    os.path.exists(
 					        os.path.join(replica.data_dir, 'orioledb_data',

@@ -34,14 +34,12 @@
 #include "tuple/format.h"
 #include "tuple/toast.h"
 
-#include "access/heapam.h"
-#include "access/table.h"
 #include "access/timeline.h"
 #include "access/xlog_internal.h"
 #include "access/xloginsert.h"
 #include "access/xlogrecovery.h"
 #include "access/xlogutils.h"
-#include "catalog/pg_am_d.h"
+#include "commands/tablespace.h"
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
@@ -58,6 +56,7 @@
 #define O_REWIND_FOUND '\1'
 #define O_REWIND_NOT_FOUND '\0'
 
+PG_FUNCTION_INFO_V1(orioledb_pg_rewind_add_keys);
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_new_row_versions);
 
 typedef struct KeyArrayElement
@@ -68,7 +67,7 @@ typedef struct KeyArrayElement
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } KeyArrayElement;
 
-/* A tree of the target_keys table and its keys */
+/* A tree of the target's keys */
 typedef struct TreeKeys
 {
 	ORelOids	oids;
@@ -191,52 +190,64 @@ make_key_element(uint8 flags, uint8 formatFlags, Pointer data, uint32 len)
 }
 
 /*
- * Reads a row of the target_keys table the plugin filled, see
- * libpq_send_key_map() there.  Nothing the plugin sent is trusted.
+ * A row of the target's keys: the keys of a tree, or a part of them.  The
+ * plugin sends the rows with orioledb_pg_rewind_add_keys(), and they wait
+ * for orioledb_pg_rewind_new_row_versions() in a temporary file of the
+ * session, each as this header and 'len' bytes of keys.  Not in a temporary
+ * table: a standby, which the source may be, cannot have one.
  */
-static void
-read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
-					 int32 *ix_type, int32 *nkeys, bytea **keys)
+typedef struct RewindKeysRow
 {
-	bool		isnull[7];
-	Datum		values[7];
-	int			i;
+	int32		ix_type;
+	ORelOids	oids;
+	int32		nkeys;
+	uint32		len;
+} RewindKeysRow;
 
-	if (RelationGetDescr(rel)->natts != 7)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("the table of the target's keys must have 7 columns")));
-	heap_deform_tuple(htuple, RelationGetDescr(rel), values, isnull);
-	for (i = 0; i < 7; i++)
-	{
-		if (isnull[i])
-			ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-							errmsg("column %d of the target's keys is null",
-								   i + 1)));
-	}
-	*ix_type = DatumGetInt32(values[0]);
-	oids->datoid = DatumGetObjectId(values[1]);
-	oids->reloid = DatumGetObjectId(values[2]);
-	oids->relnode = DatumGetObjectId(values[3]);
-	oids->spcoid = DatumGetObjectId(values[4]);
-	*nkeys = DatumGetInt32(values[5]);
-	*keys = DatumGetByteaPP(values[6]);
+static File rewind_target_keys = -1;
+static off_t rewind_target_keys_size = 0;
 
-	if (*ix_type == REWIND_CHECK_OXIDS_TYPE)
-		return;
-	if (*ix_type < oIndexInvalid || *ix_type > oIndexExclusion)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("invalid tree type %d in the target's keys",
-							   *ix_type)));
-	if (IS_SYS_TREE_OIDS(*oids) &&
-		(oids->relnode < 1 || oids->relnode > SYS_TREES_NUM ||
-		 sys_tree_get_storage_type(oids->relnode) != BTreeStoragePersistence))
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("invalid system tree %u in the target's keys",
-							   oids->relnode)));
-	if (*nkeys <= 0)
-		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-						errmsg("invalid number of keys %d in the target's keys",
-							   *nkeys)));
+static void
+close_target_keys(void)
+{
+	if (rewind_target_keys >= 0)
+		FileClose(rewind_target_keys);
+	rewind_target_keys = -1;
+	rewind_target_keys_size = 0;
+}
+
+static void
+write_target_keys(Pointer data, uint32 len)
+{
+	if (OFileWrite(rewind_target_keys, data, len, rewind_target_keys_size,
+				   WAIT_EVENT_BUFFILE_WRITE) != len)
+		ereport(ERROR, (errcode_for_file_access(),
+						errmsg("could not write the target's keys to a temporary file: %m")));
+	rewind_target_keys_size += len;
+}
+
+/*
+ * Reads the next row of the target's keys at *offset; the keys are palloc'd.
+ * Returns false at the end.
+ */
+static bool
+read_target_keys_row(off_t *offset, RewindKeysRow *row, Pointer *keys)
+{
+	if (*offset >= rewind_target_keys_size)
+		return false;
+
+	if (OFileRead(rewind_target_keys, (Pointer) row, sizeof(*row), *offset,
+				  WAIT_EVENT_BUFFILE_READ) != sizeof(*row))
+		ereport(ERROR, (errcode_for_file_access(),
+						errmsg("could not read the target's keys from a temporary file: %m")));
+	*offset += sizeof(*row);
+	*keys = palloc_extended(row->len, MCXT_ALLOC_HUGE);
+	if (OFileRead(rewind_target_keys, *keys, row->len, *offset,
+				  WAIT_EVENT_BUFFILE_READ) != row->len)
+		ereport(ERROR, (errcode_for_file_access(),
+						errmsg("could not read the target's keys from a temporary file: %m")));
+	*offset += row->len;
+	return true;
 }
 
 /*
@@ -246,12 +257,11 @@ read_target_keys_row(Relation rel, HeapTuple htuple, ORelOids *oids,
  * Check them before taking any of the snapshots used to export trees.
  */
 static void
-check_rewind_source_oxids(int32 count, bytea *oxids)
+check_rewind_source_oxids(int32 count, const char *data, uint32 len)
 {
-	const char *data = VARDATA_ANY(oxids);
 	int32		i;
 
-	if (count <= 0 || (uint64) count * sizeof(uint64) != VARSIZE_ANY_EXHDR(oxids))
+	if (count <= 0 || (uint64) count * sizeof(uint64) != len)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 						errmsg("invalid OrioleDB rewind transaction list")));
 	for (i = 0; i < count; i++)
@@ -273,12 +283,11 @@ check_rewind_source_oxids(int32 count, bytea *oxids)
 	}
 }
 
-/* Appends the nkeys keys of a target_keys row to tree.  */
+/* Appends the nkeys keys of a row of the target's keys to tree.  */
 static void
-add_tree_keys(TreeKeys *tree, int32 nkeys, bytea *keys)
+add_tree_keys(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
 {
-	char	   *ptr = VARDATA_ANY(keys);
-	char	   *end = ptr + VARSIZE_ANY_EXHDR(keys);
+	char	   *end = ptr + size;
 	int32		i;
 
 	for (i = 0; i < nkeys; i++)
@@ -933,18 +942,70 @@ process_tree(RewindOutput *out, TreeKeys *tree)
 }
 
 /*
+ * Takes a row of the target's keys: the keys of a tree, which may take
+ * several consecutive rows.  Nothing the plugin sends is trusted.
+ *
+ * The rows of REWIND_CHECK_OXIDS_TYPE come first and are not kept: they name
+ * the transactions that must have finished here, see
+ * check_rewind_source_oxids().
+ */
+Datum
+orioledb_pg_rewind_add_keys(PG_FUNCTION_ARGS)
+{
+	RewindKeysRow row = {0};
+	bytea	   *keys = PG_GETARG_BYTEA_PP(6);
+
+	row.ix_type = PG_GETARG_INT32(0);
+	row.oids.datoid = PG_GETARG_OID(1);
+	row.oids.reloid = PG_GETARG_OID(2);
+	row.oids.relnode = PG_GETARG_OID(3);
+	row.oids.spcoid = PG_GETARG_OID(4);
+	row.nkeys = PG_GETARG_INT32(5);
+	row.len = VARSIZE_ANY_EXHDR(keys);
+
+	if (row.ix_type == REWIND_CHECK_OXIDS_TYPE)
+	{
+		if (rewind_target_keys_size > 0)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("OrioleDB rewind transaction list must precede tree keys")));
+		check_rewind_source_oxids(row.nkeys, VARDATA_ANY(keys), row.len);
+		PG_RETURN_VOID();
+	}
+
+	if (row.ix_type < oIndexInvalid || row.ix_type > oIndexExclusion)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid tree type %d in the target's keys",
+							   row.ix_type)));
+	if (IS_SYS_TREE_OIDS(row.oids) &&
+		(row.oids.relnode < 1 || row.oids.relnode > SYS_TREES_NUM ||
+		 sys_tree_get_storage_type(row.oids.relnode) != BTreeStoragePersistence))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid system tree %u in the target's keys",
+							   row.oids.relnode)));
+	if (row.nkeys <= 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid number of keys %d in the target's keys",
+							   row.nkeys)));
+
+	if (rewind_target_keys < 0)
+	{
+		PrepareTempTablespaces();
+		rewind_target_keys = OpenTemporaryFile(true);
+		rewind_target_keys_size = 0;
+	}
+	write_target_keys((Pointer) &row, sizeof(row));
+	write_target_keys(VARDATA_ANY(keys), row.len);
+	PG_RETURN_VOID();
+}
+
+/*
  * Returns the source's version of the rows the target's keys name, as pieces
- * of one stream, see process_tree().  The keys come in a table of
- * (ix_type, datoid, reloid, relnode, spcoid, nkeys, keys); the keys of a tree
- * may take several consecutive rows.
+ * of one stream, see process_tree().  The keys are what the session sent with
+ * orioledb_pg_rewind_add_keys(); they are gone once this returns.
  */
 Datum
 orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 {
-	Oid			reloid;
-	Relation	rel;
-	TableScanDesc scan;
-	HeapTuple	htuple;
 	RewindOutput out;
 	TreeKeys	tree = {0};
 	MemoryContext tree_cxt;
@@ -952,21 +1013,11 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 	MemoryContext oldcxt;
 	HASHCTL		ctl;
 	HTAB	   *done;
-
-	if (PG_ARGISNULL(0))
-		ereport(ERROR, (errcode(ERRCODE_NULL_VALUE_NOT_ALLOWED),
-						errmsg("the table of the target's keys is null")));
-	reloid = PG_GETARG_OID(0);
+	off_t		offset = 0;
 
 	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
 	out.rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 	initStringInfo(&out.buf);
-
-	rel = table_open(reloid, AccessShareLock);
-	if (rel->rd_rel->relam != HEAP_TABLE_AM_OID)
-		ereport(ERROR, (errcode(ERRCODE_WRONG_OBJECT_TYPE),
-						errmsg("the table of the target's keys must use the heap access method")));
-	scan = table_beginscan_catalog(rel, 0, NULL);
 
 	/* The trees already processed: the rows of a tree must be consecutive */
 	memset(&ctl, 0, sizeof(ctl));
@@ -985,67 +1036,60 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 									ALLOCSET_DEFAULT_SIZES);
 	oldcxt = MemoryContextSwitchTo(tree_cxt);
 
-	while (true)
+	PG_TRY();
 	{
-		ORelOids	oids = {0};
-		int32		ix_type = oIndexInvalid;
-		int32		nkeys = 0;
-		bytea	   *keys = NULL;
-
-		CHECK_FOR_INTERRUPTS();
-		MemoryContextReset(row_cxt);
-		MemoryContextSwitchTo(row_cxt);
-		htuple = heap_getnext(scan, ForwardScanDirection);
-		if (htuple)
-			read_target_keys_row(rel, htuple, &oids, &ix_type, &nkeys, &keys);
-		MemoryContextSwitchTo(tree_cxt);
-
-		if (ix_type == REWIND_CHECK_OXIDS_TYPE)
+		while (true)
 		{
-			if (tree.keys)
-				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-								errmsg("OrioleDB rewind transaction list must precede tree keys")));
-			check_rewind_source_oxids(nkeys, keys);
-			continue;
+			RewindKeysRow row = {0};
+			Pointer		keys = NULL;
+			bool		has_row;
+
+			CHECK_FOR_INTERRUPTS();
+			MemoryContextReset(row_cxt);
+			MemoryContextSwitchTo(row_cxt);
+			has_row = read_target_keys_row(&offset, &row, &keys);
+			MemoryContextSwitchTo(tree_cxt);
+
+			if (tree.keys &&
+				(!has_row || row.ix_type != tree.ix_type ||
+				 !ORelOidsIsEqual(row.oids, tree.oids)))
+			{
+				bool		found;
+
+				(void) hash_search(done, &tree, HASH_ENTER, &found);
+				process_tree(&out, &tree);
+				MemoryContextReset(tree_cxt);
+				memset(&tree, 0, sizeof(tree));
+			}
+			if (!has_row)
+				break;
+
+			if (!tree.keys)
+			{
+				TreeKeys	probe = {0};
+
+				probe.oids = row.oids;
+				probe.ix_type = row.ix_type;
+				if (hash_search(done, &probe, HASH_FIND, NULL) != NULL)
+					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+									errmsg("the keys of tree (%u, %u, %u) are not consecutive",
+										   row.oids.datoid, row.oids.reloid,
+										   row.oids.relnode)));
+				tree.oids = row.oids;
+				tree.ix_type = row.ix_type;
+			}
+			add_tree_keys(&tree, row.nkeys, keys, row.len);
 		}
-
-		if (tree.keys &&
-			(!htuple || ix_type != tree.ix_type ||
-			 !ORelOidsIsEqual(oids, tree.oids)))
-		{
-			bool		found;
-
-			(void) hash_search(done, &tree, HASH_ENTER, &found);
-			process_tree(&out, &tree);
-			MemoryContextReset(tree_cxt);
-			memset(&tree, 0, sizeof(tree));
-		}
-		if (!htuple)
-			break;
-
-		if (!tree.keys)
-		{
-			TreeKeys	probe = {0};
-
-			probe.oids = oids;
-			probe.ix_type = ix_type;
-			if (hash_search(done, &probe, HASH_FIND, NULL) != NULL)
-				ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
-								errmsg("the keys of tree (%u, %u, %u) are not consecutive",
-									   oids.datoid, oids.reloid,
-									   oids.relnode)));
-			tree.oids = oids;
-			tree.ix_type = ix_type;
-		}
-		add_tree_keys(&tree, nkeys, keys);
 	}
+	PG_FINALLY();
+	{
+		close_target_keys();
+	}
+	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);
 	MemoryContextDelete(tree_cxt);
 	MemoryContextDelete(row_cxt);
 	hash_destroy(done);
-
-	table_endscan(scan);
-	table_close(rel, AccessShareLock);
 
 	rewind_output_flush(&out, true);
 	pfree(out.buf.data);

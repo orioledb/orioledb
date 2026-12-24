@@ -19,16 +19,19 @@ and the rewound server applies them when it starts.
 * The patched PostgreSQL `pg_rewind`, which loads plugins with
   `-e`/`--extension`.
 * The old primary (the target) is shut down cleanly.
-* The new primary (the source) is running, and `pg_rewind` connects to a
-  database where `CREATE EXTENSION orioledb` was run: put `dbname=` in the
-  connection string.  With `--source-pgdata` instead of `--source-server` the
-  OrioleDB files are copied in full.
+* The source is running: the new primary or a standby of it.  `pg_rewind`
+  connects to a database where `CREATE EXTENSION orioledb` was run: put
+  `dbname=` in the connection string.  With `--source-pgdata` instead of
+  `--source-server` the OrioleDB files are copied in full.
 * The role `pg_rewind` connects as can run `pg_rewind` (see the PostgreSQL
-  documentation) and, in addition, can create a temporary table and execute
-  `orioledb_pg_rewind_new_row_versions(oid)`,
+  documentation) and, in addition, can execute
+  `orioledb_pg_rewind_add_keys(int4, oid, oid, oid, oid, int4, bytea)`,
+  `orioledb_pg_rewind_new_row_versions()`,
   `orioledb_pg_rewind_divergence_keys(pg_lsn)` and
   `orioledb_pg_rewind_divergence_timeline(pg_lsn)`.  These functions are
   revoked from `PUBLIC`; grant `EXECUTE` on them to a non-superuser role.
+  The target's keys wait in a temporary file of the session on the source,
+  subject to `temp_file_limit`.
 * The rewound server can read the source's WAL from the last common
   checkpoint, through streaming or `restore_command`, as with heap tables.
 
@@ -43,7 +46,7 @@ pg_rewind --extension pg_rewind_orioledb.so \
 Then configure the target as a standby of the source and start it.  It applies
 the source's rows before it replays WAL; the log shows `orioledb rewind
 started` and `orioledb rewind ended`.  `--dry-run` reads the target's WAL and
-checks the keys described below, but neither asks the source for rows nor
+makes the checks described below, but neither asks the source for rows nor
 writes anything to the target.
 
 If a transaction holds a conflicting lock on an OrioleDB tree that
