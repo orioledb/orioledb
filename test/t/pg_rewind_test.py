@@ -36,59 +36,75 @@ class PgRewindTest(PgRewindBase):
 				check(target, source)
 
 	def test_pg_rewind_composite_key_preserves_other_row(self):
+
 		def check(target, source):
 			query = "SELECT count(*) FROM t"
 			target_count = target.execute(query)
-			self.assertEqual(target.execute(
-			    "SELECT a,b,v FROM t WHERE (a,b) IN ((1,2),(2,1)) ORDER BY a"),
-			    [(1, 2, 'orig'), (2, 1, 'orig')])
+			self.assertEqual(
+			    target.execute(
+			        "SELECT a,b,v FROM t WHERE (a,b) IN ((1,2),(2,1)) ORDER BY a"
+			    ), [(1, 2, 'orig'), (2, 1, 'orig')])
 			source_count = source.execute(query)
 			self.assertEqual(target_count, source_count)
 
-		self.check_rewind_row_layout("""
+		self.check_rewind_row_layout(
+		    """
 			CREATE TABLE t(a int, b int, v text, PRIMARY KEY (b,a)) USING orioledb;
 			INSERT INTO t SELECT a,b,'orig' FROM generate_series(1,30) a, generate_series(1,30) b;
 		""", "UPDATE t SET v='master' WHERE a=1 AND b=2", check)
 
 	def check_stale_index(self, layout, selector):
+
 		def check(target, source):
 			query = "SELECT count(*) FROM t WHERE val >= 'master' AND val < 'mastes'"
 			with target.connect() as con:
-				con.execute("SET enable_indexscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=off")
+				con.execute(
+				    "SET enable_indexscan=off; SET enable_bitmapscan=off; SET enable_indexonlyscan=off"
+				)
 				seq = con.execute(query)
-				con.execute("SET enable_seqscan=off; SET enable_indexscan=on; SET enable_indexonlyscan=on")
+				con.execute(
+				    "SET enable_seqscan=off; SET enable_indexscan=on; SET enable_indexonlyscan=on"
+				)
 				idx = con.execute(query)
 			self.assertEqual(seq, idx)
 
-		self.check_rewind_row_layout(layout + "CREATE INDEX t_val ON t(val);",
-						 f"UPDATE t SET val='master' || {selector} WHERE {selector} % 10 = 1", check)
+		self.check_rewind_row_layout(
+		    layout + "CREATE INDEX t_val ON t(val);",
+		    f"UPDATE t SET val='master' || {selector} WHERE {selector} % 10 = 1",
+		    check)
 
 	def test_pg_rewind_non_leading_key_secondary_index(self):
-		self.check_stale_index("""
+		self.check_stale_index(
+		    """
 			CREATE TABLE t(val text, pad text, a int, b text, PRIMARY KEY(b,a)) USING orioledb;
 			INSERT INTO t SELECT 'orig', 'p', i, 'k'||i FROM generate_series(1,1000) i;
 		""", "a")
 
 	def test_pg_rewind_bridged_secondary_index(self):
-		self.check_stale_index("""
+		self.check_stale_index(
+		    """
 			CREATE TABLE t(id int PRIMARY KEY, val text, arr int[]) USING orioledb WITH (index_bridging=true);
 			CREATE INDEX t_gin ON t USING gin (arr);
 			INSERT INTO t SELECT i, 'orig', ARRAY[i] FROM generate_series(1,1000) i;
 		""", "id")
 
 	def test_pg_rewind_mixed_composite_key(self):
+
 		def check(target, source):
 			self.assertEqual(target.execute("SELECT * FROM t ORDER BY k,id"),
-							 source.execute("SELECT * FROM t ORDER BY k,id"))
+			                 source.execute("SELECT * FROM t ORDER BY k,id"))
 
-		self.check_rewind_row_layout("""
+		self.check_rewind_row_layout(
+		    """
 			CREATE TYPE mood AS ENUM ('happy', 'sad');
 			CREATE TABLE t(id int, k text, m mood, val text, PRIMARY KEY(k,id)) USING orioledb;
 			CREATE INDEX t_val ON t(val,m);
 			INSERT INTO t SELECT i,'k'||i,'happy','orig' FROM generate_series(1,1000) i;
-		""", ["UPDATE t SET val='master' WHERE id%10=1",
-			   "DELETE FROM t WHERE id%10=2",
-			   "INSERT INTO t VALUES (1001,'new','sad','inserted')"], check)
+		""", [
+		        "UPDATE t SET val='master' WHERE id%10=1",
+		        "DELETE FROM t WHERE id%10=2",
+		        "INSERT INTO t VALUES (1001,'new','sad','inserted')"
+		    ], check)
 
 	def test_pg_rewind_remove_rows(self):
 		with self.node as master:

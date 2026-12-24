@@ -538,8 +538,7 @@ class PgRewindSysTreesTest(PgRewindBase):
 				tests: List[self._RewindTest] = [
 				    self._SecondaryIndexRevivalTest(self),
 				    self._PrimaryIndexRevivalTest(self),
-				    self._TableRevivalTest(self),
-				    in_progress,
+				    self._TableRevivalTest(self), in_progress,
 				    self._ReplicaTableDropTest(self),
 				    self._NewTablesOnTargetAfterPromoteTest(self),
 				    self._ToastAfterSysTreeRevivalTest(self)
