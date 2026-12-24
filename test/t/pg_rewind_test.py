@@ -7,6 +7,7 @@ from shutil import rmtree
 import socket
 import struct
 import subprocess
+import threading
 import time
 from tempfile import mkdtemp
 from typing import List
@@ -929,6 +930,64 @@ class PgRewindTest(PgRewindBase):
 				    os.path.exists(
 				        os.path.join(master.data_dir, 'orioledb_data',
 				                     'rewind')))
+
+	def test_pg_rewind_waits_for_source_lock(self):
+		"""
+        With lock_timeout set for its connections, pg_rewind waits for a
+        conflicting lock of the source instead of failing at once.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 100))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				master.safe_psql("UPDATE o_test SET val = 'master'")
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				con = replica.connect()
+				con.begin()
+				con.execute("LOCK TABLE o_test IN ACCESS EXCLUSIVE MODE")
+
+				rewind_ended = threading.Event()
+
+				def unlock():
+					# the plugin asks for the lock after it has read the WAL
+					while not (rewind_ended.is_set() or replica.execute(
+					    "SELECT count(*) FROM pg_locks WHERE NOT granted")[0]
+					           [0]):
+						time.sleep(0.1)
+					con.rollback()
+
+				unlocker = threading.Thread(target=unlock)
+				unlocker.start()
+				os.environ['PGOPTIONS'] = '-c lock_timeout=5min'
+				try:
+					self.pg_rewind_master(master, replica.port, 'origin')
+				finally:
+					del os.environ['PGOPTIONS']
+					rewind_ended.set()
+					unlocker.join()
+					con.close()
+				primary_conninfo = {
+				    "host": replica.host,
+				    "port": replica.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(master, replica, primary_conninfo,
+				                             'origin')
+				self.catchup_orioledb(master)
+				self.assert_same_tables(master, replica)
 
 	def test_pg_rewind_non_leading_primary_key(self):
 		"""
