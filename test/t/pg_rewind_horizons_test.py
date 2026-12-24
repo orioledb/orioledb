@@ -154,6 +154,165 @@ class PgRewindHorizonsTest(PgRewindBase):
 				self.rewind_and_follow(master, replica)
 				self.exercise_rewound(master, replica)
 
+	SKIP_SCAN_SETUP = """
+        CREATE TABLE o_test (
+            id integer NOT NULL PRIMARY KEY,
+            val text,
+            pad text,
+            cnt integer DEFAULT 0
+        ) USING orioledb;
+        INSERT INTO o_test
+            SELECT id, 'orig', repeat('x', 60) FROM generate_series(1, 2000) id;
+        CREATE INDEX o_test_val ON o_test (val);
+        CREATE INDEX o_test_cnt ON o_test (cnt);
+        CREATE TABLE o_other (id integer PRIMARY KEY, val text) USING orioledb;
+        INSERT INTO o_other SELECT id, 'orig' FROM generate_series(1, 100) id;
+    """
+
+	def skipped_scans(self, node):
+		with open(node.pg_log_file) as log:
+			return re.findall(
+			    r"orioledb rewind skipped secondary scan of (\w+)", log.read())
+
+	def test_pg_rewind_skips_scan_after_online_checkpoint(self):
+		"""
+        The usual failover: the last common checkpoint is an online one, with
+        transactions open at it, and a transaction is in progress at the
+        divergence point.  The index whose inputs the target's WAL does not
+        change is not walked, though it has entries deleted before the
+        checkpoint by transactions whose oxids the replay passes again.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf(log_min_messages='debug1')
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(self.SKIP_SCAN_SETUP)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+
+				def trx(sql):
+					con = master.connect()
+					con.begin()
+					con.execute(sql)
+					con.execute("SELECT orioledb_flush_local_wal()")
+					return con
+
+				# In progress at the divergence point, on another table: the
+				# lowest oxid the target's WAL names after the checkpoint
+				straddler = trx("UPDATE o_other SET val = 'trx' WHERE id = 1")
+				# Finished before the checkpoint
+				master.safe_psql("""
+                    UPDATE o_test SET val = 'b1' WHERE id = 5;
+                    UPDATE o_test SET val = 'b2' WHERE id = 5;
+                """)
+				# Open at the checkpoint, finished before the divergence point
+				committed = trx("""
+                    UPDATE o_test SET val = 'c1' WHERE id = 9;
+                    UPDATE o_test SET val = 'c2' WHERE id = 9;
+                """)
+				aborted = trx("""
+                    UPDATE o_test SET val = 'd1' WHERE id = 11;
+                    UPDATE o_test SET val = 'd2' WHERE id = 11;
+                """)
+				master.safe_psql("CHECKPOINT;")
+				committed.commit()
+				committed.close()
+				aborted.rollback()
+				aborted.close()
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				straddler.commit()
+				straddler.close()
+				master.safe_psql(
+				    "UPDATE o_test SET cnt = cnt + 1 WHERE id IN (7, 11);")
+
+				# The source puts rows under the keys deleted on the target
+				replica.safe_psql("""
+                    UPDATE o_test SET val = 'orig' WHERE id IN (5, 9);
+                    UPDATE o_test SET val = 'b1' WHERE id = 5;
+                    UPDATE o_test SET val = 'c1' WHERE id = 9;
+                    UPDATE o_test SET val = 'd1' WHERE id = 11;
+                    BEGIN;
+                    UPDATE o_test SET val = 'b2' WHERE id IN (5, 9, 11);
+                    ROLLBACK;
+                    UPDATE o_test SET val = 'src' WHERE id = 7;
+                """)
+				self.horizon_workload(replica, 20, 'src', rollback_every=3)
+
+				self.rewind_and_follow(master, replica)
+				self.assertEqual(self.skipped_scans(master), ['o_test_val'])
+				self.assert_same_tables(master, replica, ('o_test', 'o_other'))
+				self.check_scans_agree(master, [
+				    "SELECT id, val FROM o_test WHERE val > '' ORDER BY id",
+				    "SELECT id, cnt FROM o_test WHERE cnt >= 0 ORDER BY id"
+				])
+				self.exercise_rewound(master, replica)
+				self.check_scans_agree(
+				    master,
+				    ["SELECT id, val FROM o_test WHERE val > '' ORDER BY id"])
+
+	def test_pg_rewind_walks_index_of_rolled_back_rows(self):
+		"""
+        A transaction in progress at the divergence point changed an indexed
+        column before the last common checkpoint.  The target's WAL scan
+        does not see that, the rollback keys of the promotion do: the index
+        is walked.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.append_conf(log_min_messages='debug1')
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(self.SKIP_SCAN_SETUP)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+
+				straddler = master.connect()
+				straddler.begin()
+				straddler.execute("""
+                    UPDATE o_test SET val = 't1' WHERE id = 5;
+                    UPDATE o_test SET val = 't2' WHERE id = 5;
+                    SELECT orioledb_flush_local_wal();
+                """)
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+
+				straddler.commit()
+				straddler.close()
+				master.safe_psql(
+				    "UPDATE o_test SET cnt = cnt + 1 WHERE id = 7;")
+				# The keys the transaction deleted stay deleted on the source
+				replica.safe_psql(
+				    "UPDATE o_test SET val = 'src' WHERE id = 5;")
+				self.horizon_workload(replica, 20, 'src', rollback_every=3)
+
+				self.rewind_and_follow(master, replica)
+				self.assertEqual(self.skipped_scans(master), [])
+				scans = [
+				    "SELECT id, val FROM o_test WHERE val > '' ORDER BY id"
+				]
+				self.assert_same_tables(master, replica)
+				self.check_scans_agree(master, scans)
+				for val in ('t1', 'orig', 't2'):
+					replica.safe_psql(
+					    f"UPDATE o_test SET val = '{val}' WHERE id = 5;")
+					self.catchup_orioledb(master)
+					self.check_scans_agree(master, scans)
+				self.exercise_rewound(master, replica)
+
 	def test_pg_rewind_keys_crash_after_capture(self):
 		self.check_rewind_keys_promotion_crash('pg_rewind_keys_after_capture')
 

@@ -42,7 +42,6 @@
 #include "catalog/pg_control.h"
 #include "catalog/pg_type_d.h"
 #include "common/connect.h"
-#include "common/controldata_utils.h"
 #include "common/file_perm.h"
 #include "common/hashfn.h"
 #include "common/logging.h"
@@ -150,6 +149,20 @@ typedef struct OrioledbKeyMap
 	OXid		minReplayXid;
 	OrioledbTree *trees;
 	bool		fill_map;
+
+	/*
+	 * Whether the target may skip the walk of the secondary indexes the
+	 * target's WAL cannot have left deleted entries in, see
+	 * rewind_freeze_secondary().  The walk is for the entries of the
+	 * transactions whose oxids the source's WAL gives to other transactions,
+	 * or finishes another way: the ones the target ran after the divergence
+	 * point, all in the WAL we scan, and the ones in progress at the
+	 * divergence point, whose rows are the rollback keys.  The scan hints
+	 * name the tables where both are known to change no input of an index. A
+	 * transaction that finished before the divergence point is the same on
+	 * both servers, so are the entries it deleted, before the last common
+	 * checkpoint as well as after it.
+	 */
 	bool		can_skip_secondary_scans;
 	OrioledbTreeKey tree_key;
 
@@ -973,8 +986,6 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		if (end - ptr < (ptrdiff_t) REWIND_KEY_ENTRY_HEADER_SIZE)
 			pg_fatal("%s is truncated", what);
 
-		/* Some earlier changes of this transaction may be before our scan. */
-		map->can_skip_secondary_scans = false;
 		rolled_back_oxid = read_ntoh64(&ptr);
 		tree_key.type = (OIndexType) read_ntoh32(&ptr);
 		tree_key.datoid = read_ntoh32(&ptr);
@@ -1006,6 +1017,15 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		map->tree_key = tree_key;
 		orioledb_key_map_add_key(map,
 								 create_orioledb_key(0, len, ptr, formatFlags));
+
+		/*
+		 * The transaction changed this row before our scan, maybe its indexed
+		 * columns.  Only a table row names its table.
+		 */
+		if (!IS_SYS_TREE_OIDS(tree_oids) && tree_key.type == oIndexInvalid)
+			orioledb_key_map_current_tree(map)->unknown_changes = true;
+		else
+			map->can_skip_secondary_scans = false;
 
 		if (from_target)
 		{
@@ -1851,15 +1871,6 @@ extract_row_info(XLogReaderState *record, void *arg)
 
 		memcpy(&checkpoint, XLogRecGetData(record), sizeof(CheckPoint));
 		map->chkptredo = checkpoint.redo;
-
-		/*
-		 * A shutdown checkpoint on the original timeline has no open
-		 * transactions. Tombstones preceding it have older OXids than the
-		 * transactions in our WAL scan. An online checkpoint can omit work of
-		 * a transaction still open there.
-		 */
-		map->can_skip_secondary_scans &=
-			info == XLOG_CHECKPOINT_SHUTDOWN && checkpoint.redo == map->chkptrec;
 	}
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
@@ -1903,8 +1914,6 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	char	   *schema;
 	OXid		targetLastXid;
 	uint32		targetCheckpointNumber;
-	ControlFileData *target_control;
-	bool		target_control_valid;
 	PGresult   *res;
 
 	/*
@@ -1941,11 +1950,7 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	pg_log_debug("target lastXid from control file: %lu",
 				 (unsigned long) targetLastXid);
 
-	target_control = get_controlfile(datadir_target, &target_control_valid);
-	orioledb_map->can_skip_secondary_scans = target_control_valid &&
-		target_control->checkPointCopy.ThisTimeLineID == 1;
-	pg_free(target_control);
-
+	orioledb_map->can_skip_secondary_scans = true;
 	orioledb_map->fill_map = true;
 	orioledb_map->divergerec = divergerec;
 	orioledb_map->chkptrec = chkptrec;
