@@ -40,6 +40,7 @@
 #include "access/xlogreader.h"
 #include "catalog/pg_class_d.h"
 #include "catalog/pg_control.h"
+#include "catalog/pg_type_d.h"
 #include "common/connect.h"
 #include "common/controldata_utils.h"
 #include "common/file_perm.h"
@@ -370,14 +371,6 @@ orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
 }
 
 static void
-appendHton16StringInfo(StringInfo str, uint16 data)
-{
-	uint16		u16data = pg_hton16(data);
-
-	appendBinaryStringInfoNT(str, (const char *) &u16data, sizeof(u16data));
-}
-
-static void
 appendHton32StringInfo(StringInfo str, uint32 data)
 {
 	uint32		u32data = pg_hton32(data);
@@ -385,40 +378,47 @@ appendHton32StringInfo(StringInfo str, uint32 data)
 	appendBinaryStringInfoNT(str, (const char *) &u32data, sizeof(u32data));
 }
 
-static void
-appendOidStringInfo(StringInfo str, Oid oid)
-{
-	appendHton32StringInfo(str, sizeof(Oid));
-	appendHton32StringInfo(str, oid);
-}
-
 /*
- * Sends a row of the target_keys table in the binary COPY format: the tree,
- * the number of keys and the keys.
+ * Sends a row of the target's keys to the source: the tree, the number of
+ * keys and the keys, see orioledb_pg_rewind_add_keys().
  */
 static void
-send_key_row(PGconn *connection, OrioledbTreeKey *tree_key, uint32 nkeys,
-			 StringInfo keys)
+send_key_row(PGconn *connection, const char *schema,
+			 OrioledbTreeKey *tree_key, uint32 nkeys, StringInfo keys)
 {
-	StringInfoData row;
+	static const Oid types[7] = {INT4OID, OIDOID, OIDOID, OIDOID, OIDOID,
+	INT4OID, BYTEAOID};
+	static const int formats[7] = {1, 1, 1, 1, 1, 1, 1};
+	uint32		numbers[6];
+	const char *values[7];
+	int			lengths[7];
+	char		query[NAMEDATALEN * 2 + 128];
+	PGresult   *res;
+	int			i;
 
-	initStringInfo(&row);
-	/* type, datoid, reloid, relnode, spcoid, nkeys, keys */
-	appendHton16StringInfo(&row, 7);
-	appendHton32StringInfo(&row, sizeof(uint32));
-	appendHton32StringInfo(&row, (uint32) tree_key->type);
-	appendOidStringInfo(&row, tree_key->datoid);
-	appendOidStringInfo(&row, tree_key->reloid);
-	appendOidStringInfo(&row, tree_key->relnode);
-	appendOidStringInfo(&row, tree_key->spcoid);
-	appendHton32StringInfo(&row, sizeof(uint32));
-	appendHton32StringInfo(&row, nkeys);
-	appendHton32StringInfo(&row, keys->len);
-	appendBinaryStringInfoNT(&row, keys->data, keys->len);
+	numbers[0] = pg_hton32((uint32) tree_key->type);
+	numbers[1] = pg_hton32(tree_key->datoid);
+	numbers[2] = pg_hton32(tree_key->reloid);
+	numbers[3] = pg_hton32(tree_key->relnode);
+	numbers[4] = pg_hton32(tree_key->spcoid);
+	numbers[5] = pg_hton32(nkeys);
+	for (i = 0; i < 6; i++)
+	{
+		values[i] = (const char *) &numbers[i];
+		lengths[i] = sizeof(uint32);
+	}
+	values[6] = keys->data;
+	lengths[6] = keys->len;
 
-	if (PQputCopyData(connection, row.data, row.len) != 1)
-		pg_fatal("could not send COPY data: %s", PQerrorMessage(connection));
-	pfree(row.data);
+	snprintf(query, sizeof(query),
+			 "SELECT %s.orioledb_pg_rewind_add_keys($1, $2, $3, $4, $5, $6, $7)",
+			 schema);
+	res = PQexecParams(connection, query, 7, types, values, lengths, formats,
+					   0);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not send the target's keys to the source server: %s",
+				 PQresultErrorMessage(res));
+	PQclear(res);
 }
 
 static int
@@ -430,9 +430,12 @@ compare_oxids(const void *a, const void *b)
 	return (left > right) - (left < right);
 }
 
-/* Upload the distinct common-history transactions before any tree keys. */
+/*
+ * Sends the distinct common-history transactions, before any tree keys: the
+ * source refuses the rewind while one of them is still open there.
+ */
 static void
-send_source_oxids(PGconn *connection, OrioledbKeyMap *map)
+send_source_oxids(PGconn *connection, const char *schema, OrioledbKeyMap *map)
 {
 	OrioledbTreeKey row = {.type = REWIND_CHECK_OXIDS_TYPE};
 	StringInfoData data;
@@ -450,13 +453,14 @@ send_source_oxids(PGconn *connection, OrioledbKeyMap *map)
 			continue;
 		if (data.len == REWIND_KEYS_ROW_SIZE)
 		{
-			send_key_row(connection, &row, data.len / sizeof(oxid), &data);
+			send_key_row(connection, schema, &row, data.len / sizeof(oxid),
+						 &data);
 			resetStringInfo(&data);
 		}
 		oxid = pg_hton64(map->source_oxids[i]);
 		appendBinaryStringInfoNT(&data, (const char *) &oxid, sizeof(oxid));
 	}
-	send_key_row(connection, &row, data.len / sizeof(uint64), &data);
+	send_key_row(connection, schema, &row, data.len / sizeof(uint64), &data);
 	pfree(data.data);
 }
 
@@ -465,7 +469,7 @@ send_source_oxids(PGconn *connection, OrioledbKeyMap *map)
  * bytea.  The source takes consecutive rows of a tree as one.
  */
 static void
-send_tree(PGconn *connection, OrioledbTree *tree)
+send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
 {
 	StringInfoData keys;
 	uint32		nkeys = 0;
@@ -488,7 +492,7 @@ send_tree(PGconn *connection, OrioledbTree *tree)
 			keys.len + REWIND_KEY_HEADER_SIZE + key->dataLength >
 			REWIND_KEYS_ROW_SIZE)
 		{
-			send_key_row(connection, &tree->tree_key, nkeys, &keys);
+			send_key_row(connection, schema, &tree->tree_key, nkeys, &keys);
 			resetStringInfo(&keys);
 			nkeys = 0;
 		}
@@ -498,78 +502,20 @@ send_tree(PGconn *connection, OrioledbTree *tree)
 		appendBinaryStringInfoNT(&keys, key->data, key->dataLength);
 		nkeys++;
 	}
-	send_key_row(connection, &tree->tree_key, nkeys, &keys);
+	send_key_row(connection, schema, &tree->tree_key, nkeys, &keys);
 	pfree(keys.data);
 }
 
-/*
- * Runs a command.
- * In the event of a failure, exit immediately.
- */
+/* Sends the keys of the map to the source */
 static void
-run_simple_command(PGconn *connection, const char *sql)
+libpq_send_key_map(PGconn *connection, const char *schema,
+				   OrioledbKeyMap *map)
 {
-	PGresult   *res;
-
-	res = PQexec(connection, sql);
-
-	if (PQresultStatus(res) != PGRES_COMMAND_OK)
-		pg_fatal("error running query (%s) in source server: %s",
-				 sql, PQresultErrorMessage(res));
-
-	PQclear(res);
-}
-
-/*
- * Fills a temporary table of the source with the keys of the map.  It is a
- * heap table whatever default_table_access_method is: the source reads it
- * with the heap API.
- */
-static void
-libpq_send_key_map(PGconn *connection, OrioledbKeyMap *map)
-{
-	PGresult   *res;
-	int			flag = 0;
-	int			extension = 0;
-	uint16		trailer = pg_hton16((uint16) -1);
 	int			i;
 
-	run_simple_command(connection, "CREATE TEMPORARY TABLE target_keys("
-					   "	ix_type pg_catalog.int4,"
-					   "	datoid pg_catalog.oid,"
-					   "	reloid pg_catalog.oid,"
-					   "	relnode pg_catalog.oid,"
-					   "	spcoid pg_catalog.oid,"
-					   "	nkeys pg_catalog.int4,"
-					   "	keys pg_catalog.bytea"
-					   ") USING heap;");
-	res = PQexec(connection,
-				 "COPY pg_temp.target_keys FROM STDIN (FORMAT binary);");
-	if (PQresultStatus(res) != PGRES_COPY_IN)
-		pg_fatal("could not send key map: %s", PQresultErrorMessage(res));
-	PQclear(res);
-
-	if (PQputCopyData(connection, copy_header, sizeof(copy_header)) != 1 ||
-		PQputCopyData(connection, (const char *) &flag, sizeof(flag)) != 1 ||
-		PQputCopyData(connection, (const char *) &extension,
-					  sizeof(extension)) != 1)
-		pg_fatal("could not send COPY data: %s", PQerrorMessage(connection));
-	send_source_oxids(connection, map);
+	send_source_oxids(connection, schema, map);
 	for (i = 0; i < map->ntrees; i++)
-		send_tree(connection, &map->trees[i]);
-	if (PQputCopyData(connection, (const char *) &trailer,
-					  sizeof(trailer)) != 1)
-		pg_fatal("could not send COPY data: %s", PQerrorMessage(connection));
-	if (PQputCopyEnd(connection, NULL) != 1)
-		pg_fatal("could not send end-of-COPY: %s", PQerrorMessage(connection));
-	res = PQgetResult(connection);
-	if (PQresultStatus(res) != PGRES_COMMAND_OK)
-		pg_fatal("unexpected result while sending key map: %s",
-				 PQresultErrorMessage(res));
-	PQclear(res);
-	res = PQgetResult(connection);
-	if (res != NULL)
-		pg_fatal("unexpected result after sending key map");
+		send_tree(connection, schema, &map->trees[i]);
 }
 
 /* Writes to the rewind file, adding to its CRC */
@@ -852,8 +798,8 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 
 	mark_target_indices(orioledb_map);
 
-	pg_log_debug("Copying sorted rows to source");
-	libpq_send_key_map(conn, orioledb_map);
+	pg_log_debug("Sending the target's keys to source");
+	libpq_send_key_map(conn, schema, orioledb_map);
 
 	/*
 	 * Write the file under a temporary name and rename it, so that the target
@@ -887,8 +833,8 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 	query_len = strlen(schema) + 256;
 	query = pg_malloc(query_len);
 	snprintf(query, query_len,
-			 "COPY (SELECT r FROM %s.orioledb_pg_rewind_new_row_versions("
-			 "'pg_temp.target_keys'::pg_catalog.regclass) r) TO STDOUT (FORMAT binary);",
+			 "COPY (SELECT r FROM %s.orioledb_pg_rewind_new_row_versions() r) "
+			 "TO STDOUT (FORMAT binary);",
 			 schema);
 	libpq_copy_out_to_file(conn, query, fd, path, &crc);
 	pg_free(query);
@@ -1336,7 +1282,7 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 		 * already identify unrelated transactions on its new timeline, so
 		 * check their status only on the original timeline.
 		 */
-		if (map->nsource_oxids > 0 && !dry_run &&
+		if (map->nsource_oxids > 0 &&
 			source_promotion_timeline(conn, schema, divergerec) != 0)
 			map->nsource_oxids = 0;
 		return;
@@ -1983,8 +1929,12 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	if (debug)
 		orioledb_key_map_print(orioledb_map);
 	if (dry_run)
+	{
+		/* The check the real run fails on, see check_rewind_source_oxids() */
+		send_source_oxids(source_conn, schema, orioledb_map);
 		pg_log_info("dry run: the OrioleDB rows of %d trees are not fetched",
 					orioledb_map->ntrees);
+	}
 	else
 		orioledb_process_row_map(orioledb_map, datadir_target, source_conn,
 								 schema, chkptrec, orioledb_map->chkptredo,
