@@ -1117,3 +1117,52 @@ class PgRewindTest(PgRewindBase):
 				    master,
 				    ["SELECT id, val FROM o_test WHERE val > 'm' ORDER BY id"])
 				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_repeated_keys(self):
+		"""
+        A row the target changed many times: the plugin sends equal keys
+        once, and the source reduces the different tuples of a row to its
+        key while it reads them.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				replica_sql, master_sql = self.divergence_sql('o_test')
+				master_sql += [
+				    """
+                    DO $$ BEGIN
+                        FOR i IN 1..3000 LOOP
+                            UPDATE o_hot SET pad = 'hot' || i WHERE id = 7;
+                            DELETE FROM o_hot WHERE id = 8;
+                            INSERT INTO o_hot VALUES (8, 'new' || i, 'pad');
+                        END LOOP;
+                    END $$;
+                    """
+				]
+				replica_sql += [
+				    "ALTER SYSTEM SET log_min_messages = debug1;",
+				    "SELECT pg_reload_conf();"
+				]
+				self.rewind_diverged(master,
+				                     replica,
+				                     self.create_table_sql('o_test', 1000) +
+				                     self.create_table_sql('o_hot', 10),
+				                     replica_sql,
+				                     master_sql,
+				                     verbose=True,
+				                     rewind_log_file=master.pg_log_file)
+				reloid = replica.execute("SELECT 'o_hot'::regclass::oid")[0][0]
+				# the key of the deletes, the tuples of the updates and inserts
+				with open(master.pg_log_file) as f:
+					self.assertRegex(
+					    f.read(),
+					    rf"send_tree: \(\d+ {reloid} \d+\): nkeys: 6001\n")
+				with open(replica.pg_log_file) as f:
+					self.assertRegex(
+					    f.read(),
+					    rf"orioledb rewind tree \(\d+, {reloid}, \d+\): "
+					    "2 distinct keys of 6001 received")
+				self.exercise_rewound(master,
+				                      replica,
+				                      tables=('o_test', 'o_hot'))

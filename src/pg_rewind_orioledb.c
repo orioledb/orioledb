@@ -44,6 +44,7 @@
 #include "common/connect.h"
 #include "common/controldata_utils.h"
 #include "common/file_perm.h"
+#include "common/hashfn.h"
 #include "common/logging.h"
 #include "fe_utils/archive.h"
 #include "fe_utils/string_utils.h"
@@ -61,6 +62,55 @@ typedef struct OrioledbKey
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } OrioledbKey;
 
+/*
+ * The distinct keys of a tree.  A row changed many times leaves one entry per
+ * distinct image of it in the WAL: the plugin cannot make keys of whole tuples
+ * (it has no tuple descriptors), so only equal bytes are recognized as
+ * duplicates, the source does the rest.
+ */
+typedef struct OrioledbKeyEntry
+{
+	OrioledbKey *key;
+	uint32		hash;
+	char		status;
+} OrioledbKeyEntry;
+
+static inline uint32
+orioledb_key_hash(const OrioledbKey *key)
+{
+	uint32		hash = 2166136261u ^ key->flags;
+	uint32		i;
+
+	/* FNV-1a: pg_rewind does not export hash_bytes() */
+	hash = (hash * 16777619u) ^ key->tupleFormatFlags;
+	for (i = 0; i < key->dataLength; i++)
+		hash = (hash * 16777619u) ^ (uint8) key->data[i];
+	return murmurhash32(hash);
+}
+
+static inline bool
+orioledb_key_equal(const OrioledbKey *a, const OrioledbKey *b)
+{
+	return a->flags == b->flags &&
+		a->tupleFormatFlags == b->tupleFormatFlags &&
+		a->dataLength == b->dataLength &&
+		memcmp(a->data, b->data, a->dataLength) == 0;
+}
+
+#define SH_PREFIX		keyset
+#define SH_ELEMENT_TYPE	OrioledbKeyEntry
+#define SH_KEY_TYPE		OrioledbKey *
+#define SH_KEY			key
+#define SH_HASH_KEY(tb, key)	orioledb_key_hash(key)
+#define SH_EQUAL(tb, a, b)		orioledb_key_equal(a, b)
+#define SH_STORE_HASH
+#define SH_GET_HASH(tb, a)		(a)->hash
+#define SH_SCOPE		static inline
+#define SH_RAW_ALLOCATOR	pg_malloc0
+#define SH_DECLARE
+#define SH_DEFINE
+#include "lib/simplehash.h"
+
 typedef struct
 {
 	OIndexType	type;
@@ -76,6 +126,7 @@ typedef struct OrioledbTree
 	uint32		nkeys;
 	int			allocated;
 	OrioledbKey **keys;
+	keyset_hash *keyset;
 	bool		seen_partial;
 	bool		unknown_changes;
 	uint32		table_version;
@@ -240,6 +291,8 @@ free_orioledb_key_map(OrioledbKeyMap *map)
 		for (j = 0; j < tree->nkeys; j++)
 			pfree(tree->keys[j]);
 		pfree(tree->keys);
+		if (tree->keyset)
+			keyset_destroy(tree->keyset);
 	}
 	pfree(map->trees);
 	pfree(map);
@@ -357,9 +410,21 @@ orioledb_key_map_print(OrioledbKeyMap *map)
 	}
 }
 
+/* Adds the key to the tree, or frees it if the tree already has it */
 static void
 orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
 {
+	bool		found;
+
+	if (tree->keyset == NULL)
+		tree->keyset = keyset_create(64, NULL);
+	(void) keyset_insert(tree->keyset, key, &found);
+	if (found)
+	{
+		pfree(key);
+		return;
+	}
+
 	tree->keys[tree->nkeys] = key;
 	tree->nkeys++;
 	if (tree->nkeys == tree->allocated)
@@ -1475,6 +1540,9 @@ mark_target_created(OrioledbKeyMap *map)
 				for (j = 0; j < tree->nkeys; j++)
 					pfree(tree->keys[j]);
 				tree->nkeys = 0;
+				if (tree->keyset)
+					keyset_destroy(tree->keyset);
+				tree->keyset = NULL;
 				break;
 			}
 		}
