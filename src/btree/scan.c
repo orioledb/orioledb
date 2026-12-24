@@ -87,6 +87,8 @@ typedef struct
 	bool		fullyInRange;
 } BTreeSeqScanDiskDownlink;
 
+#define SEQ_SCAN_SMALL_BATCH 8
+
 struct BTreeSeqScan
 {
 	BTreeDescr *desc;
@@ -258,8 +260,14 @@ struct BTreeSeqScan
 	bool		cacheLeaves;
 	OBTreeFindPageContext *leafLoadContext; /* for loading those leaves */
 
-	/* Rows handed out at once by btree_seq_scan_getnext_batch() */
+	/*
+	 * Rows handed out at once by btree_seq_scan_getnext_batch().  A batch
+	 * starts small and grows as the scan goes on, so that a scan stopped
+	 * after a few rows does not pay for the rest of its leaf.
+	 */
 	OTuple	   *batch;
+	int			batchLimit;
+	OTuple		batchSmall[SEQ_SCAN_SMALL_BATCH];
 	OTuple		singleRow;
 #ifdef USE_ASSERT_CHECKING
 
@@ -3269,6 +3277,7 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 	scan->cacheLeaves = false;
 	scan->leafLoadContext = NULL;
 	scan->batch = NULL;
+	scan->batchLimit = SEQ_SCAN_SMALL_BATCH;
 	scan->diskDownlinks = (BTreeSeqScanDiskDownlink *) MemoryContextAlloc(btree_seqscan_context,
 																		  sizeof(scan->diskDownlinks[0]) * scan->allocatedDownlinks);
 	scan->mctx = CurrentMemoryContext;
@@ -3972,10 +3981,12 @@ btree_seq_scan_getnext(BTreeSeqScan *scan, MemoryContext mctx,
  * checks.
  */
 static int
-seq_scan_fill_batch(BTreeSeqScan *scan)
+seq_scan_fill_batch(BTreeSeqScan *scan, OTuple **tuples)
 {
 	Page		img = scan->leafImg;
 	OXid		xmin = scan->oSnapshot.xmin;
+	int			limit = scan->batchLimit;
+	OTuple	   *batch;
 	int			n = 0;
 
 	if (scan->status == BTreeSeqScanFinished || scan->iter ||
@@ -3986,9 +3997,15 @@ seq_scan_fill_batch(BTreeSeqScan *scan)
 		!BTREE_PAGE_LOCATOR_IS_VALID(img, &scan->leafLoc))
 		return 0;
 
-	if (scan->batch == NULL)
-		scan->batch = MemoryContextAlloc(btree_seqscan_context,
-										 sizeof(OTuple) * BTREE_PAGE_MAX_ITEMS);
+	if (limit <= SEQ_SCAN_SMALL_BATCH)
+		batch = scan->batchSmall;
+	else
+	{
+		if (scan->batch == NULL)
+			scan->batch = MemoryContextAlloc(btree_seqscan_context,
+											 sizeof(OTuple) * BTREE_PAGE_MAX_ITEMS);
+		batch = scan->batch;
+	}
 
 	do
 	{
@@ -4002,10 +4019,13 @@ seq_scan_fill_batch(BTreeSeqScan *scan)
 			XACT_INFO_IS_LOCK_ONLY(tuphdr->xactInfo) ||
 			!(oxid < xmin || oxid == BootstrapTransactionId))
 			break;
-		scan->batch[n++] = tuple;
+		batch[n++] = tuple;
 		seq_leaf_locator_advance(scan);
-	} while (BTREE_PAGE_LOCATOR_IS_VALID(img, &scan->leafLoc));
+	} while (n < limit && BTREE_PAGE_LOCATOR_IS_VALID(img, &scan->leafLoc));
 
+	if (n == limit && limit < BTREE_PAGE_MAX_ITEMS)
+		scan->batchLimit = Min(limit * 4, BTREE_PAGE_MAX_ITEMS);
+	*tuples = batch;
 	return n;
 }
 
@@ -4022,13 +4042,12 @@ btree_seq_scan_getnext_batch(BTreeSeqScan *scan, MemoryContext mctx,
 {
 	int			n;
 
-	if (scan->initialized && (n = seq_scan_fill_batch(scan)) > 0)
+	if (scan->initialized && (n = seq_scan_fill_batch(scan, tuples)) > 0)
 	{
 		*tupleCsn = COMMITSEQNO_IS_NORMAL(scan->oSnapshot.csn) ?
 			scan->oSnapshot.csn : COMMITSEQNO_MAX_NORMAL - 1;
 		*hint = scan->hint;
 		*borrowed = true;
-		*tuples = scan->batch;
 		return n;
 	}
 
