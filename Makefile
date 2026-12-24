@@ -216,6 +216,7 @@ ISOLATIONCHECKS = bitmap_hist_scan \
 				  skipundo \
 				  table_lock_test \
 				  concurrent_truncate \
+				  seqscan_descr_inval \
 				  seqscan_own_writes \
 				  toast_skip_update \
 				  uniq
