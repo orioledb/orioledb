@@ -629,8 +629,10 @@ class PgRewindBase(BaseTest):
 		self.assert_same_tables(master, replica, tables)
 		self.check_horizons_order(master)
 		self.check_undo_order(master)
+		# The next oxid stays where the target left it, with the oxids up to
+		# it settled, but the horizons follow the source
 		self.assertLessEqual(
-		    self.xid_meta(master)['nextxid'],
+		    self.xid_meta(master)['runxmin'],
 		    self.xid_meta(replica)['nextxid'])
 
 		master.stop(['-m', 'immediate'])
