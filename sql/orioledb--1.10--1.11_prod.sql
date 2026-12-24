@@ -15,6 +15,12 @@ AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
 REVOKE ALL ON FUNCTION orioledb_pg_rewind_new_row_versions() FROM PUBLIC;
 
+CREATE FUNCTION orioledb_pg_rewind_leaf_attlens(datoid oid, reloid oid, relnode oid, spcoid oid, version int4)
+RETURNS int2[]
+AS 'MODULE_PATHNAME'
+VOLATILE STRICT LANGUAGE C;
+REVOKE ALL ON FUNCTION orioledb_pg_rewind_leaf_attlens(datoid oid, reloid oid, relnode oid, spcoid oid, version int4) FROM PUBLIC;
+
 CREATE FUNCTION orioledb_pg_rewind_divergence_timeline(switchpoint pg_lsn)
 RETURNS bigint
 AS 'MODULE_PATHNAME'

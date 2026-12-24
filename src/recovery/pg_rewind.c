@@ -39,6 +39,7 @@
 #include "access/xloginsert.h"
 #include "access/xlogrecovery.h"
 #include "access/xlogutils.h"
+#include "catalog/pg_type_d.h"
 #include "commands/tablespace.h"
 #include "fmgr.h"
 #include "funcapi.h"
@@ -48,6 +49,7 @@
 #include "port/pg_crc32c.h"
 #include "storage/fd.h"
 #include "storage/proc.h"
+#include "utils/array.h"
 #include "utils/memutils.h"
 #include "utils/page_pool.h"
 #include "utils/pg_lsn.h"
@@ -59,6 +61,7 @@
 
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_add_keys);
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_new_row_versions);
+PG_FUNCTION_INFO_V1(orioledb_pg_rewind_leaf_attlens);
 
 typedef struct KeyArrayElement
 {
@@ -997,6 +1000,48 @@ finish_tree(RewindOutput *out, TreeKeys *tree)
 		appendStringInfoChar(str, REWIND_LIST_END);
 	}
 	rewind_output_flush(out, false);
+}
+
+/*
+ * Tells the plugin the lengths of the primary index leaf fields of a table
+ * version: it needs them to walk the fields of a WAL_REC_UPDATE_PARTIAL
+ * payload, see src/recovery/wal_partial.c.  NULL if this server has no such
+ * version of the table, or the table gets no such records.
+ */
+Datum
+orioledb_pg_rewind_leaf_attlens(PG_FUNCTION_ARGS)
+{
+	ORelOids	oids;
+	OTableFetchContext ctx = {.snapshot = &o_non_deleted_snapshot};
+	OTable	   *table;
+	Datum	   *lens;
+	int			i;
+
+	oids.datoid = PG_GETARG_OID(0);
+	oids.reloid = PG_GETARG_OID(1);
+	oids.relnode = PG_GETARG_OID(2);
+	oids.spcoid = PG_GETARG_OID(3);
+	ctx.version = (uint32) PG_GETARG_INT32(4);
+
+	if (IS_SYS_TREE_OIDS(oids))
+		PG_RETURN_NULL();
+	table = o_tables_get_extended(oids, ctx);
+	if (table == NULL)
+		PG_RETURN_NULL();
+	/* the leaf fields are the table's columns unless these add one */
+	if (table->version != ctx.version || !table->has_primary ||
+		table->index_bridging)
+	{
+		o_table_free(table);
+		PG_RETURN_NULL();
+	}
+
+	lens = palloc(sizeof(Datum) * table->nfields);
+	for (i = 0; i < table->nfields; i++)
+		lens[i] = Int16GetDatum(table->fields[i].typlen);
+	i = table->nfields;
+	o_table_free(table);
+	PG_RETURN_ARRAYTYPE_P(construct_array_builtin(lens, i, INT2OID));
 }
 
 /*
