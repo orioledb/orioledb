@@ -1032,7 +1032,7 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 
 		/* Get the length of key and check the rest of block.  */
 		len = read_ntoh32(&ptr);
-		if (end - ptr < (int) len)
+		if ((size_t) (end - ptr) < len)
 			pg_fatal("%s is truncated", what);
 
 		orioledb_key_map_add_tree(map, tree_key);
@@ -1836,6 +1836,9 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 	{
 		case WAL_REC_RELATION:
 			{
+				/* WAL_REC_RELREPLIDENT follows if the relation has another */
+				rec->relreplident = REPLICA_IDENTITY_DEFAULT;
+
 				if (orioledb_map->fill_map)
 				{
 					orioledb_map->tree_key.type = rec->u.relation.treeType;

@@ -1075,6 +1075,26 @@ class PgRewindTest(PgRewindBase):
 		    ],
 		    conf={'wal_level': 'logical'})
 
+	def test_pg_rewind_replica_identity_full_then_default(self):
+		"""
+        One transaction changes a REPLICA IDENTITY FULL table and then a
+        table with the default identity: the records of the second one carry
+        keys and single tuples again.
+        """
+		replica_sql, _ = self.divergence_sql('o_test')
+		self.check_diverged_rows(
+		    self.create_table_sql('o_test', 1000) +
+		    self.create_table_sql('o_full', 100) +
+		    "ALTER TABLE o_full REPLICA IDENTITY FULL;",
+		    replica_sql, [
+		        "BEGIN;"
+		        "UPDATE o_full SET val = 'master' WHERE id = 1;"
+		        "UPDATE o_test SET val = 'master' WHERE id % 100 = 1;"
+		        "DELETE FROM o_test WHERE id % 100 = 2;"
+		        "COMMIT;"
+		    ],
+		    conf={'wal_level': 'logical'})
+
 	def test_pg_rewind_extension_in_other_database(self):
 		"""
         The extension is not in the database pg_rewind connects to: a clear
