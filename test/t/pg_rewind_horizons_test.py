@@ -399,7 +399,16 @@ class PgRewindHorizonsTest(PgRewindBase):
 		self.check_skip_of_unaffected_indexes(
 		    self.ROWS_SETUP, [], self.source_reinserts_sql(),
 		    ["UPDATE o_test SET pad = 'target' WHERE id BETWEEN 100 AND 700"] +
-		    self.target_deletes_sql(), ['o_test_val', 'o_test_u'],
+		    self.target_deletes_sql(),
+		    ['o_test_val', 'o_test_expr', 'o_test_part', 'o_test_u'],
+		    self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_with_changed_expression_or_predicate(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [
+		        "UPDATE o_test SET cnt = 1 WHERE id = 149",
+		        "UPDATE o_test SET cnt = 0 WHERE id = 149"
+		    ], [], [], ['o_test_pad', 'o_test_val', 'o_test_u'],
 		    self.ROWS_SCANS)
 
 	def test_pg_rewind_skips_scans_after_inserting_and_deleting_new_keys(self):
