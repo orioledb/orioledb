@@ -52,6 +52,12 @@
 #include "replication/message.h"
 #include "varatt.h"
 
+/* Kept in the target hint, never uploaded as a source lookup key. */
+#define REWIND_KEY_LOCAL_OLD_ROW (1 << 7)
+
+/* Probe sparse changes without letting old row images dominate memory. */
+#define REWIND_OLD_ROW_BUFFER_LIMIT (64 * 1024 * 1024)
+
 typedef struct OrioledbKey
 {
 	uint8		flags;			/* REWIND_KEY_* */
@@ -129,10 +135,13 @@ typedef struct OrioledbTree
 
 	/*
 	 * What the target's WAL does to the rows of a table, for the scan hints:
-	 * whether all of it is inserts, deletes and partial updates, and the
-	 * columns those updates change in which version of the table.
+	 * which old index entries can be probed and which columns were changed by
+	 * partial updates, all in one version of the table.
 	 */
-	bool		seen_partial;
+	bool		has_scan_hint_version;
+	uint64		old_row_bytes;
+	bool		has_covered_deletes;
+	bool		has_uncovered_deletes;
 	bool		unknown_changes;
 	uint32		table_version;
 	uint64		changed_leaf_attrs;
@@ -161,9 +170,9 @@ typedef struct OrioledbKeyMap
 	 * source's WAL gives to other transactions, or finishes another way: the
 	 * ones the target ran after the divergence point, all in the WAL we scan,
 	 * and the ones in progress at the divergence point, whose rows are the
-	 * rollback keys.  The scan hints name the tables where the WAL we scan
-	 * only inserts rows, deletes them and updates the listed columns, and
-	 * whose rollback keys only name fresh inserts.  A transaction that finished before the
+	 * rollback keys.  The scan hints name the tables where we know the old
+	 * rows or the columns partial updates changed, and whose rollback keys
+	 * only name fresh inserts.  A transaction that finished before the
 	 * divergence point is the same on both servers, so are the entries it
 	 * deleted, before the last common checkpoint as well as after it.
 	 */
@@ -183,6 +192,8 @@ typedef struct OrioledbKeyMap
 	int			metadata_tables_allocated;
 
 	OrioledbTreeKey tree_key;
+	uint32		wal_table_version;	/* from the current relation record */
+	uint64		old_row_bytes;
 
 	/* the source, to ask for what the WAL scan needs to know */
 	PGconn	   *source_conn;
@@ -472,6 +483,9 @@ orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
 		return;
 	}
 
+	if (key->flags & REWIND_KEY_LOCAL_OLD_ROW)
+		tree->old_row_bytes += sizeof(key->dataLength) +
+			sizeof(key->tupleFormatFlags) + key->dataLength;
 	tree->keys[tree->nkeys] = key;
 	tree->nkeys++;
 	if (tree->nkeys == tree->allocated)
@@ -601,6 +615,9 @@ send_tree(PGconn * connection, const char *schema, OrioledbTree *tree)
 	{
 		OrioledbKey *key = tree->keys[j];
 		uint8		flags = key->flags;
+
+		if (flags & REWIND_KEY_LOCAL_OLD_ROW)
+			continue;
 
 		if (nkeys > 0 &&
 			keys.len + REWIND_KEY_HEADER_SIZE + key->dataLength >
@@ -854,7 +871,7 @@ tree_has_scan_hint(const OrioledbTree *tree)
 
 static void
 write_rewind_scan_hints(OrioledbKeyMap *map, int fd, const char *path,
-						pg_crc32c *crc)
+						pg_crc32c *crc, uint32 version)
 {
 	uint32		count = 0;
 	int			i;
@@ -872,6 +889,7 @@ write_rewind_scan_hints(OrioledbKeyMap *map, int fd, const char *path,
 	{
 		const OrioledbTree *tree = &map->trees[i];
 		RewindScanHint hint;
+		uint8		all_deletes_covered;
 
 		if (!tree_has_scan_hint(tree))
 			continue;
@@ -881,10 +899,30 @@ write_rewind_scan_hints(OrioledbKeyMap *map, int fd, const char *path,
 		hint.reloid = tree->tree_key.reloid;
 		hint.relnode = tree->tree_key.relnode;
 		hint.spcoid = tree->tree_key.spcoid;
-		hint.table_version = tree->seen_partial ? tree->table_version :
+		hint.table_version = tree->has_scan_hint_version ? tree->table_version :
 			O_TABLE_INVALID_VERSION;
 		hint.changed_leaf_attrs = tree->changed_leaf_attrs;
 		write_rewind_file(fd, path, &hint, sizeof(hint), crc);
+		if (version == REWIND_FILE_LEGACY_VERSION)
+			continue;
+
+		all_deletes_covered = tree->has_covered_deletes && !tree->has_uncovered_deletes;
+		write_rewind_file(fd, path, &all_deletes_covered, sizeof(all_deletes_covered), crc);
+		write_rewind_file(fd, path, &tree->old_row_bytes,
+						  sizeof(tree->old_row_bytes), crc);
+		if (tree->old_row_bytes != 0)
+		{
+			for (uint32 j = 0; j < tree->nkeys; j++)
+			{
+				const OrioledbKey *row = tree->keys[j];
+
+				if (!(row->flags & REWIND_KEY_LOCAL_OLD_ROW))
+					continue;
+				write_rewind_file(fd, path, &row->dataLength, sizeof(row->dataLength), crc);
+				write_rewind_file(fd, path, &row->tupleFormatFlags, sizeof(row->tupleFormatFlags), crc);
+				write_rewind_file(fd, path, row->data, row->dataLength, crc);
+			}
+		}
 	}
 }
 
@@ -904,7 +942,8 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 	char		final_path[MAXPGPATH];
 	char	   *query;
 	uint32		magic = REWIND_FILE_MAGIC;
-	uint32		version = REWIND_FILE_VERSION;
+	uint32		version = orioledb_map->old_row_bytes > 0 ?
+		REWIND_FILE_VERSION : REWIND_FILE_LEGACY_VERSION;
 	uint32		nwiped = orioledb_map->ncreated;
 	pg_crc32c	crc;
 	size_t		query_len;
@@ -940,7 +979,7 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 		write_rewind_file(fd, path, orioledb_map->created,
 						  sizeof(ORelOids) * nwiped, &crc);
 
-	write_rewind_scan_hints(orioledb_map, fd, path, &crc);
+	write_rewind_scan_hints(orioledb_map, fd, path, &crc, version);
 
 	pg_log_debug("Getting new versions of changed rows from source");
 	query_len = strlen(schema) + 256;
@@ -1054,9 +1093,9 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 								 create_orioledb_key(0, len, ptr, formatFlags));
 
 		/*
-		 * Changes before our scan can leave secondary tombstones. An
-		 * insert that added a fresh primary tuple leaves none, but an
-		 * update or delete of it would have its own rollback key.
+		 * Changes before our scan can leave secondary tombstones. An insert
+		 * that added a fresh primary tuple leaves none, but an update or
+		 * delete of it would have its own rollback key.
 		 */
 		if (!IS_SYS_TREE_OIDS(tree_oids) && tree_key.type == oIndexInvalid)
 		{
@@ -1804,6 +1843,42 @@ skip_partial_field(int16 attlen, char **ptr, char *end)
 }
 
 /*
+ * Old row images and partial update masks must use one table definition.
+ */
+static bool
+set_scan_hint_version(OrioledbTree *tree, uint32 version)
+{
+	if (tree->unknown_changes)
+		return false;
+	if (version == O_TABLE_INVALID_VERSION ||
+		(tree->has_scan_hint_version && tree->table_version != version))
+	{
+		tree->unknown_changes = true;
+		return false;
+	}
+	tree->has_scan_hint_version = true;
+	tree->table_version = version;
+	return true;
+}
+
+static bool
+record_wal_old_row(OrioledbKeyMap *map, OrioledbTree *tree, OTuple row, uint32 len)
+{
+	uint64		previous_bytes = tree->old_row_bytes;
+
+	if (len == 0 || len > REWIND_OLD_ROW_MAX_SIZE ||
+		map->old_row_bytes + len + sizeof(len) + sizeof(row.formatFlags) >
+		REWIND_OLD_ROW_BUFFER_LIMIT ||
+		!set_scan_hint_version(tree, map->wal_table_version))
+		return false;
+
+	orioledb_tree_add(tree, create_orioledb_key(REWIND_KEY_LOCAL_OLD_ROW, len,
+												row.data, row.formatFlags));
+	map->old_row_bytes += tree->old_row_bytes - previous_bytes;
+	return true;
+}
+
+/*
  * Notes the columns a WAL_REC_UPDATE_PARTIAL payload changes.  The fields
  * follow each other with no lengths, so all but a single field take the
  * lengths of the table's fields to find; the payload must then end where
@@ -1817,15 +1892,8 @@ record_partial_update_columns(OrioledbKeyMap *map, OrioledbTree *tree,
 	uint64		changed = 0;
 	uint32		i;
 
-	if (tree->unknown_changes)
+	if (!set_scan_hint_version(tree, version))
 		return;
-	if (tree->seen_partial && tree->table_version != version)
-	{
-		tree->unknown_changes = true;
-		return;
-	}
-	tree->seen_partial = true;
-	tree->table_version = version;
 
 	nfields = read_partial_varint(&ptr, end);
 	for (i = 0; i < nfields; i++)
@@ -1885,10 +1953,10 @@ record_meta_unlock(OrioledbKeyMap *map, const WalRecord *rec)
 	map->meta_lock_oxid = InvalidOXid;
 
 	/*
-	 * TRUNCATE first replaces the relfilenode, then reindexes the table.
-	 * The replacement's marker has both relnodes invalid. A subsequent
-	 * window can use that scope if the same transaction still names the
-	 * same table, even when some index chunks do not name their owner.
+	 * TRUNCATE first replaces the relfilenode, then reindexes the table. The
+	 * replacement's marker has both relnodes invalid. A subsequent window can
+	 * use that scope if the same transaction still names the same table, even
+	 * when some index chunks do not name their owner.
 	 */
 	truncate_marker = !OidIsValid(oids.relnode) &&
 		!OidIsValid(rec->u.unlock.oldRelnode);
@@ -2027,6 +2095,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					orioledb_map->tree_key.reloid = rec->oids.reloid;
 					orioledb_map->tree_key.relnode = rec->oids.relnode;
 					orioledb_map->tree_key.spcoid = rec->oids.spcoid;
+					orioledb_map->wal_table_version = rec->u.relation.version;
 
 					orioledb_key_map_add_tree(orioledb_map, orioledb_map->tree_key);
 				}
@@ -2095,14 +2164,29 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 
 				if (orioledb_map->can_skip_secondary_scans)
 				{
-					/*
-					 * The target finds the secondary index entries an insert
-					 * or a delete of a table row leaves through the row.  It
-					 * cannot for the others: an update does not tell the old
-					 * values of the columns.
-					 */
-					if (table_row && rec->type == WAL_REC_UPDATE)
-						orioledb_key_map_current_tree(orioledb_map)->unknown_changes = true;
+					if (table_row && rec->type != WAL_REC_INSERT)
+					{
+						OrioledbTree *tree = orioledb_key_map_current_tree(orioledb_map);
+						bool		saved = false;
+
+						if (full)
+						{
+							OTuple		old_row = rec->type == WAL_REC_DELETE ?
+								rec->u.modify.t1 : rec->u.modify.t2;
+							uint32		old_len = rec->type == WAL_REC_DELETE ?
+								rec->u.modify.len1 : rec->u.modify.len2;
+
+							saved = record_wal_old_row(orioledb_map, tree, old_row, old_len);
+						}
+
+						if (rec->type == WAL_REC_UPDATE)
+							tree->unknown_changes |= !saved;
+						else
+						{
+							tree->has_covered_deletes |= saved;
+							tree->has_uncovered_deletes |= !saved;
+						}
+					}
 					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
 						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
 						 orioledb_map->tree_key.relnode == SYS_TREES_O_INDICES))

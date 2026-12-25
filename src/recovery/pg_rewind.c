@@ -1388,28 +1388,14 @@ rewind_deleted_row_index_needs_scan(int ix)
 	return bms_is_member(ix, rewind_old_indexes_unknown);
 }
 
-/*
- * Gives the caller the deleted row its delete of a primary index tuple met,
- * and records the indexes whose keys or predicate results cannot be recovered.
- */
-bool
-rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
+static Bitmapset *
+rewind_toasted_attrs(OIndexDescr *primary, OTuple row)
 {
-	OIndexDescr *primary = GET_PRIMARY(descr);
 	OTupleReaderState reader;
 	Bitmapset  *toasted = NULL;
 	int			i;
 
-	Assert(rewind_old_indexes_unknown == NULL);
-	if (O_TUPLE_IS_NULL(rewind_deleted_row))
-	{
-		rewind_old_row_unknown = true;
-		return false;
-	}
-	*row = rewind_deleted_row;
-	O_TUPLE_SET_NULL(rewind_deleted_row);
-
-	o_tuple_init_reader(&reader, *row, primary->leafTupdesc,
+	o_tuple_init_reader(&reader, row, primary->leafTupdesc,
 						&primary->leafSpec);
 	for (i = 0; i < primary->leafTupdesc->natts; i++)
 	{
@@ -1421,6 +1407,31 @@ rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
 			IS_TOAST_POINTER(DatumGetPointer(value)))
 			toasted = bms_add_member(toasted, i + 1 - FirstLowInvalidHeapAttributeNumber);
 	}
+
+	return toasted;
+}
+
+/*
+ * Gives the caller the deleted row its delete of a primary index tuple met,
+ * and records the indexes whose keys or predicate results cannot be recovered.
+ */
+bool
+rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
+{
+	OIndexDescr *primary = GET_PRIMARY(descr);
+	Bitmapset  *toasted;
+	int			i;
+
+	Assert(rewind_old_indexes_unknown == NULL);
+	if (O_TUPLE_IS_NULL(rewind_deleted_row))
+	{
+		rewind_old_row_unknown = true;
+		return false;
+	}
+	*row = rewind_deleted_row;
+	O_TUPLE_SET_NULL(rewind_deleted_row);
+
+	toasted = rewind_toasted_attrs(primary, *row);
 
 	if (bms_is_empty(toasted))
 		return true;
@@ -1451,6 +1462,9 @@ typedef struct RewindScanHintEntry
 	ORelOids	oids;
 	uint32		table_version;
 	uint64		changed_leaf_attrs;
+	off_t		old_rows_start;
+	off_t		old_rows_end;
+	bool		all_deletes_covered;
 } RewindScanHintEntry;
 
 /*
@@ -1458,23 +1472,21 @@ typedef struct RewindScanHintEntry
  * the implicit CTID key adds a field. Index descriptors store all their leaf
  * fields, including INCLUDE columns and the primary-key suffix.
  */
-static uint64
-rewind_changed_index_inputs(OTableDescr *table, HTAB *scan_hints)
+static RewindScanHintEntry *
+rewind_get_scan_hint(OTableDescr *table, HTAB *scan_hints)
 {
 	RewindScanHintEntry *hint;
 	OIndexDescr *primary = table->indices[PrimaryIndexNumber];
 
 	if (scan_hints == NULL || primary->bridging || primary->primaryIsCtid ||
 		primary->leafTupdesc->natts != table->tupdesc->natts)
-		return PG_UINT64_MAX;
+		return NULL;
 	hint = hash_search(scan_hints, &table->oids, HASH_FIND, NULL);
-	if (!hint)
-		return PG_UINT64_MAX;
-	if (hint->changed_leaf_attrs == 0)
-		return 0;
-	if (hint->table_version != table->version)
-		return PG_UINT64_MAX;
-	return hint->changed_leaf_attrs;
+	if (hint &&
+		(hint->changed_leaf_attrs != 0 || hint->old_rows_start != hint->old_rows_end) &&
+		hint->table_version != table->version)
+		return NULL;
+	return hint;
 }
 
 static bool
@@ -2538,6 +2550,56 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 					 (flags & REWIND_KEYS_LAST) ? ", last" : "");
 }
 
+/* Probe index entries using the old images already present in target WAL. */
+static bool
+rewind_probe_old_rows(File rewind_file, OTableDescr *descr,
+					  RewindScanHintEntry *hint)
+{
+	off_t		offset = hint->old_rows_start;
+	off_t		end = hint->old_rows_end;
+	OTuple		row;
+	bool		known = true;
+
+	if (offset == end)
+		return true;
+
+	row.data = palloc(REWIND_OLD_ROW_MAX_SIZE);
+	while (offset < end)
+	{
+		uint32		len;
+		Bitmapset  *toasted;
+
+		rewind_file_read(rewind_file, &offset, &len, sizeof(len), "old row length");
+		row.formatFlags = rewind_file_read_u8(rewind_file, &offset, "old row flags");
+		if (len == 0 || len > REWIND_OLD_ROW_MAX_SIZE || len > end - offset)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid old row in rewind file %s",
+								   FilePathName(rewind_file))));
+		rewind_file_read(rewind_file, &offset, row.data, len, "old row");
+		if (o_btree_len(&GET_PRIMARY(descr)->desc, row, OTupleLength) != len)
+		{
+			known = false;
+			break;
+		}
+		toasted = rewind_toasted_attrs(GET_PRIMARY(descr), row);
+		known = bms_is_empty(toasted);
+		bms_free(toasted);
+		if (!known)
+			break;
+
+		if (rewind_rows_in_oxid == 0)
+			start_rewind_oxid();
+		apply_rewind_old_row(descr, row, REWIND_OXID);
+		if (++rewind_rows_in_oxid >= REWIND_ROWS_PER_OXID)
+		{
+			finish_rewind_oxid();
+			rewind_rows_in_oxid = 0;
+		}
+	}
+	pfree(row.data);
+	return known;
+}
+
 /*
  * Reads the trees of the rewind file from offset and applies them, see
  * replay_rewind() for the two passes and finish_tree() for the format.
@@ -2653,11 +2715,20 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 
 		if (descr && !insert_pass)
 		{
-			uint64		changed = rewind_changed_index_inputs(descr, scan_hints);
+			RewindScanHintEntry *hint = rewind_get_scan_hint(descr, scan_hints);
+			uint64		changed = PG_UINT64_MAX;
 			int			ix;
 
-			if (!old_rows_known)
-				changed = PG_UINT64_MAX;
+			if (hint && (old_rows_known || hint->all_deletes_covered) &&
+				rewind_probe_old_rows(rewind_file, descr, hint))
+			{
+				changed = hint->changed_leaf_attrs;
+				if (hint->all_deletes_covered)
+				{
+					bms_free(indexes_needing_scan);
+					indexes_needing_scan = NULL;
+				}
+			}
 
 			for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
 			{
@@ -2723,7 +2794,7 @@ check_rewind_file_crc(File rewind_file, char *read_buf)
 }
 
 static HTAB *
-read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end)
+read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end, uint32 version)
 {
 	HASHCTL		ctl = {0};
 	HTAB	   *hints;
@@ -2747,8 +2818,25 @@ read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end)
 		RewindScanHint hint;
 		RewindScanHintEntry *entry;
 		ORelOids	oids = {0};
+		uint64		old_row_bytes = 0;
+		uint8		all_deletes_covered = 0;
 
+		if (*offset > end || sizeof(hint) > end - *offset)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid scan hint in rewind file %s",
+								   FilePathName(rewind_file))));
 		rewind_file_read(rewind_file, offset, &hint, sizeof(hint), "scan hint");
+		if (version > REWIND_FILE_LEGACY_VERSION)
+		{
+			all_deletes_covered = rewind_file_read_u8(rewind_file, offset, "old row coverage");
+			rewind_file_read(rewind_file, offset, &old_row_bytes, sizeof(old_row_bytes),
+							 "old row bytes");
+		}
+		if (*offset > end || old_row_bytes > end - *offset ||
+			all_deletes_covered > 1 || (all_deletes_covered && old_row_bytes == 0))
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid old row list in rewind file %s",
+								   FilePathName(rewind_file))));
 		oids.datoid = hint.datoid;
 		oids.reloid = hint.reloid;
 		oids.relnode = hint.relnode;
@@ -2756,6 +2844,10 @@ read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end)
 		entry = hash_search(hints, &oids, HASH_ENTER, NULL);
 		entry->table_version = hint.table_version;
 		entry->changed_leaf_attrs = hint.changed_leaf_attrs;
+		entry->all_deletes_covered = all_deletes_covered;
+		entry->old_rows_start = *offset;
+		*offset += old_row_bytes;
+		entry->old_rows_end = *offset;
 	}
 	return hints;
 }
@@ -2793,7 +2885,8 @@ replay_rewind(void)
 	rewind_file_read(rewind_file, &offset, &magic, sizeof(magic), "magic");
 	rewind_file_read(rewind_file, &offset, &version, sizeof(version),
 					 "version");
-	if (magic != REWIND_FILE_MAGIC || version != REWIND_FILE_VERSION)
+	if (magic != REWIND_FILE_MAGIC ||
+		(version != REWIND_FILE_VERSION && version != REWIND_FILE_LEGACY_VERSION))
 		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("rewind file %s has magic %08X version %u, expected "
 							   "magic %08X version %u",
@@ -2854,7 +2947,7 @@ replay_rewind(void)
 		cleanup_btree(key, true, true);
 	}
 
-	scan_hints = read_rewind_scan_hints(rewind_file, &offset, end);
+	scan_hints = read_rewind_scan_hints(rewind_file, &offset, end, version);
 	rewind_rows_applying = true;
 
 	/*

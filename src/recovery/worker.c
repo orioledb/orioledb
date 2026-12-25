@@ -1230,6 +1230,54 @@ apply_tbl_insert(OTableDescr *descr, OTuple tuple,
 }
 
 static void
+apply_tbl_delete_secondary(OIndexDescr *index, TupleTableSlot *slot,
+						   OXid oxid, CommitSeqNo csn, bool deleted_row)
+{
+	BTreeModifyCallbackInfo callbackInfo = {
+		.waitCallback = NULL,
+		.modifyCallback = deleted_row ? recovery_keep_callback :
+		recovery_delete_overwrite_callback,
+		.modifyDeletedCallback = NULL,
+		.needsUndoForSelfCreated = false,
+		.arg = NULL
+	};
+	OBTreeKeyBound key_bound;
+	OTuple		null_tuple;
+
+	Assert(!TTS_EMPTY(slot));
+	if (!o_is_index_predicate_satisfied(index, slot, index->econtext))
+		return;
+
+	O_TUPLE_SET_NULL(null_tuple);
+	tts_orioledb_fill_key_bound(slot, index, &key_bound);
+	o_btree_modify(&index->desc, BTreeOperationDelete,
+				   null_tuple, BTreeKeyNone,
+				   (Pointer) &key_bound, BTreeKeyBound,
+				   oxid, csn, RowLockUpdate, NULL, &callbackInfo);
+}
+
+void
+apply_rewind_old_row(OTableDescr *descr, OTuple row, OXid oxid)
+{
+	TupleTableSlot *slot = descr->newTuple;
+	int			i;
+
+	Assert(rewind_rows_applying);
+	o_set_syscache_hooks();
+	tts_orioledb_store_tuple(slot, row, descr, COMMITSEQNO_INPROGRESS,
+							 PrimaryIndexNumber, false, NULL);
+	for (i = PrimaryIndexNumber + 1; i < descr->nIndices; i++)
+	{
+		OIndexDescr *index = descr->indices[i];
+
+		if (index->state == OINDEX_STATE_VALID && !rewind_tree_revived(index->oids))
+			apply_tbl_delete_secondary(index, slot, oxid, COMMITSEQNO_INPROGRESS, true);
+	}
+	ExecClearTuple(slot);
+	o_unset_syscache_hooks();
+}
+
+static void
 apply_tbl_delete(OTableDescr *descr, OTuple key,
 				 OXid oxid, CommitSeqNo csn)
 {
@@ -1302,29 +1350,8 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 									 tupCopy.csn, PrimaryIndexNumber,
 									 true, NULL);
 		}
-		else
-		{
-			BTreeModifyCallbackInfo callbackInfo = {
-				.waitCallback = NULL,
-				.modifyCallback = deletedRow ? recovery_keep_callback :
-				recovery_delete_overwrite_callback,
-				.modifyDeletedCallback = NULL,
-				.needsUndoForSelfCreated = false,
-				.arg = NULL
-			};
-
-			Assert(!TTS_EMPTY(slot));
-			if (deletedRow && rewind_deleted_row_index_needs_scan(i))
-				continue;
-			if (!o_is_index_predicate_satisfied(id, slot, id->econtext))
-				continue;
-			tts_orioledb_fill_key_bound(slot, id, &keyBound);
-			o_btree_modify(&id->desc, BTreeOperationDelete,
-						   nullTup, BTreeKeyNone,
-						   (Pointer) &keyBound, BTreeKeyBound,
-						   oxid, csn, RowLockUpdate,
-						   NULL, &callbackInfo);
-		}
+		else if (!deletedRow || !rewind_deleted_row_index_needs_scan(i))
+			apply_tbl_delete_secondary(id, slot, oxid, csn, deletedRow);
 	}
 
 	clear_pending_sk_marker();

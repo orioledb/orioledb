@@ -419,6 +419,22 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    ], [], [], ['o_test_pad', 'o_test_val', 'o_test_u'],
 		    self.ROWS_SCANS)
 
+	def test_pg_rewind_skips_scans_for_full_updates_with_old_rows(self):
+		self.node.append_conf(wal_level='logical')
+		setup = self.ROWS_SETUP + "ALTER TABLE o_test REPLICA IDENTITY FULL;"
+		self.check_skip_of_unaffected_indexes(setup, [
+		    "UPDATE o_test SET val = 'first', cnt = 1 WHERE id = 149",
+		    "UPDATE o_test SET val = 'second', u = -149 WHERE id = 149",
+		    "UPDATE o_test SET val = 'first', cnt = 0 WHERE id = 149"
+		], [], [], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_for_full_updates_without_old_rows(self):
+		self.node.append_conf(wal_level='logical')
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [
+		    "UPDATE o_test SET val = 'first' WHERE id = 149",
+		    "UPDATE o_test SET val = 'second' WHERE id = 149"
+		], [], [], [], self.ROWS_SCANS)
+
 	def test_pg_rewind_skips_scans_after_inserting_and_deleting_new_keys(self):
 		# Spread the new keys across populated leaves so page compaction
 		# does not remove their deleted tuples. There are enough keys to
@@ -445,16 +461,28 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    "ROLLBACK TO keep_row; COMMIT;"
 		], self.ROWS_INDEXES, self.ROWS_SCANS)
 
-	def test_pg_rewind_walks_indexes_after_new_key_tombstones_are_removed(self):
+	def check_rewind_after_new_key_tombstones_are_removed(self, full_identity):
+		self.node.append_conf(wal_level='logical')
 		# The new rows occupy nearly empty rightmost leaves after the delete.
 		# Merging those leaves removes their primary tombstones.
+		setup = self.ROWS_SETUP
+		if full_identity:
+			setup += "ALTER TABLE o_test REPLICA IDENTITY FULL;"
 		same = [
 		    "INSERT INTO o_test SELECT 'both', 'p', 0, i, i "
 		    "FROM generate_series(6001, 6600) i",
 		    "DELETE FROM o_test WHERE id BETWEEN 6001 AND 6600"
 		]
-		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, same, [], [],
-		                                     [], self.ROWS_SCANS)
+		self.check_skip_of_unaffected_indexes(
+		    setup, same, [], [], self.ROWS_INDEXES if full_identity else [],
+		    self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_for_compacted_deletes_without_old_rows(
+	        self):
+		self.check_rewind_after_new_key_tombstones_are_removed(False)
+
+	def test_pg_rewind_skips_scans_for_compacted_deletes_with_old_rows(self):
+		self.check_rewind_after_new_key_tombstones_are_removed(True)
 
 	def test_pg_rewind_walks_indexes_after_repeated_deletes_of_a_new_key(self):
 		# Both deletes have the same WAL key. Frontend deduplication must
