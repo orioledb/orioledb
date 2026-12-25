@@ -373,11 +373,19 @@ class PgRewindHorizonsTest(PgRewindBase):
 		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
 		    ], tables=('o_test', 'o_truncated'))
 
+	def test_pg_rewind_skips_scans_on_other_table_after_add_column(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		        "ALTER TABLE o_truncated ADD COLUMN extra int DEFAULT 3",
+		        "UPDATE o_truncated SET extra = 4 WHERE id = 1"
+		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS,
+		    tables=('o_test', 'o_truncated'))
+
 	def test_pg_rewind_keeps_global_scan_after_other_ddl(self):
 		self.check_skip_of_unaffected_indexes(
 		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
 		        "TRUNCATE o_truncated",
-		        "ALTER TABLE o_truncated ADD COLUMN extra int"
+		        "DROP TABLE o_truncated"
 		    ] + self.target_deletes_sql(), [], self.ROWS_SCANS,
 		    tables=('o_test', 'o_truncated'))
 
