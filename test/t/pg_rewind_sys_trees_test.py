@@ -624,7 +624,8 @@ class PgRewindSysTreesTest(PgRewindBase):
 					                                  replica.port,
 					                                  master_slot,
 					                                  expect_error=True)
-					self.assertIn(b'could not lock OrioleDB source tree', err)
+					self.assertIn(b'is changing a table or index definition',
+					              err)
 				finally:
 					in_progress.rollback_source_ddl()
 				self.pg_rewind_master(master,
@@ -784,6 +785,76 @@ class PgRewindSysTreesTest(PgRewindBase):
 		    "ALTER TABLE o_test ALTER COLUMN pad TYPE varchar(100)",
 		    self.DDL_SOURCE_DML
 		], [self.DDL_TARGET_DML], promote_and_update)
+
+	def check_open_source_ddl(self, ddl, commit):
+		"""
+        The source runs ddl in a transaction open during pg_rewind.  The
+        tree it builds is in neither the committed definitions nor the
+        replay before the consistency point, so pg_rewind refuses and
+        succeeds once the transaction is over.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(
+				    master,
+				    self.create_table_sql('o_test', 1000) + self.DDL_SETUP)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				master.safe_psql(self.DDL_TARGET_DML)
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				con = replica.connect()
+				con.begin()
+				con.execute(ddl)
+				_, _, err = self.pg_rewind_master(master,
+				                                  replica.port,
+				                                  'origin',
+				                                  expect_error=True)
+				self.assertIn(b'is changing a table or index definition', err)
+				self.assertFalse(
+				    os.path.exists(
+				        os.path.join(master.data_dir, 'orioledb_data',
+				                     'rewind')))
+				if commit:
+					con.commit()
+				else:
+					con.rollback()
+				con.close()
+				self.pg_rewind_master(master, replica.port, 'origin')
+				self.start_master_as_standby(
+				    master, replica, {
+				        "host": replica.host,
+				        "port": replica.port,
+				        "gssencmode": 'disable',
+				        "target_session_attrs": 'any'
+				    }, 'origin')
+				replica.safe_psql(self.DDL_SOURCE_DML)
+				self.catchup_orioledb(master)
+				expected = self.ddl_scans(replica)['seq']
+				self.assertEqual(len(expected), 1000)
+				for node in (master, replica):
+					for name, rows in self.ddl_scans(node).items():
+						self.assertEqual(rows, expected,
+						                 f"{name} scan on port {node.port}")
+
+	def test_pg_rewind_sys_trees_source_open_create_index(self):
+		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, True)
+
+	def test_pg_rewind_sys_trees_source_open_reindex_index(self):
+		self.check_open_source_ddl("REINDEX INDEX o_test_val_idx", True)
+
+	def test_pg_rewind_sys_trees_source_open_ddl_rolled_back(self):
+		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, False)
 
 	def test_pg_rewind_sys_trees_source_new_table_index(self):
 		"""

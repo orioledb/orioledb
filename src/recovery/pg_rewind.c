@@ -875,6 +875,57 @@ get_tup_oxid_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 	return OTupleFetchMatch;
 }
 
+static TupleFetchCallbackResult
+open_definition_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
+						 bool deleted, void *arg, bool oxidIsFinished)
+{
+	OXid	   *open_oxid = arg;
+
+	if (!oxidIsFinished && !OXidIsValid(*open_oxid) &&
+		tupOxid != get_current_oxid_if_any() &&
+		COMMITSEQNO_IS_INPROGRESS(oxid_get_csn(tupOxid, false)))
+		*open_oxid = tupOxid;
+	return OTupleFetchMatch;
+}
+
+/*
+ * A table or index definition the source is changing in a transaction still
+ * open.  The tree it builds is neither in the committed definitions sent to
+ * the target nor rebuilt by the target's replay before the consistency
+ * point, so the rewound index would be empty or stale.
+ */
+static void
+check_rewind_source_definitions(void)
+{
+	static const int trees[] = {SYS_TREES_O_TABLES, SYS_TREES_O_INDICES};
+	int			i;
+
+	for (i = 0; i < lengthof(trees); i++)
+	{
+		BTreeDescr *td = get_sys_tree(trees[i]);
+		BTreeIterator *iter;
+		OXid		open_oxid = InvalidOXid;
+
+		iter = o_btree_iterator_create(td, NULL, BTreeKeyNone,
+									   &o_non_deleted_snapshot,
+									   ForwardScanDirection);
+		o_btree_iterator_set_callback(iter, open_definition_callback,
+									  &open_oxid);
+		while (!OXidIsValid(open_oxid) &&
+			   !O_TUPLE_IS_NULL(o_btree_iterator_fetch(iter, NULL, NULL,
+													   BTreeKeyNone, true,
+													   NULL)))
+			CHECK_FOR_INTERRUPTS();
+		btree_iterator_free(iter);
+
+		if (OXidIsValid(open_oxid))
+			ereport(ERROR,
+					(errcode(ERRCODE_OBJECT_IN_USE),
+					 errmsg("OrioleDB rewind source transaction " UINT64_FORMAT " is changing a table or index definition", open_oxid),
+					 errhint("Finish the transaction on the source, then retry pg_rewind.")));
+	}
+}
+
 /*
  * Keep the tree from being dropped or rewritten while it is read.  A source
  * transaction may hold a conflicting lock for as long as it likes, so do not
@@ -1608,6 +1659,7 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 
 	PG_TRY();
 	{
+		check_rewind_source_definitions();
 		rewind_defs_start(oldcxt);
 		while (true)
 		{
