@@ -596,7 +596,7 @@ send_source_oxids(PGconn *connection, const char *schema, OrioledbKeyMap *map)
  * order of the first occurrence of each key.
  */
 static void
-send_tree(PGconn * connection, const char *schema, OrioledbTree *tree)
+send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
 {
 	StringInfoData keys;
 	uint32		nkeys = 0;
@@ -1934,8 +1934,8 @@ record_metadata_scope(OrioledbKeyMap *map, OrioledbTreeKey scope)
 		map->metadata_tables_allocated = map->metadata_tables_allocated ?
 			map->metadata_tables_allocated * 2 : 8;
 		map->metadata_tables = pg_realloc_array(map->metadata_tables,
-											 OrioledbTreeKey,
-											 map->metadata_tables_allocated);
+												OrioledbTreeKey,
+												map->metadata_tables_allocated);
 	}
 	map->metadata_tables[map->nmetadata_tables++] = scope;
 }

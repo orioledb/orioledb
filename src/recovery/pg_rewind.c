@@ -1478,7 +1478,8 @@ rewind_get_scan_hint(OTableDescr *table, HTAB *scan_hints)
 	RewindScanHintEntry *hint;
 	OIndexDescr *primary = table->indices[PrimaryIndexNumber];
 
-	if (scan_hints == NULL || primary->bridging || primary->primaryIsCtid ||
+	if (scan_hints == NULL || primary == NULL ||
+		primary->bridging || primary->primaryIsCtid ||
 		primary->leafTupdesc->natts != table->tupdesc->natts)
 		return NULL;
 	hint = hash_search(scan_hints, &table->oids, HASH_FIND, NULL);
@@ -2982,8 +2983,8 @@ replay_rewind(void)
 	Assert(OXidIsValid(lastXid));
 
 	/*
-	 * Seed the xid horizons from divXid (lastXid), a lower bound on the
-	 * OXids in the source's WAL (see pg_rewind_orioledb.c).
+	 * Seed the xid horizons from divXid (lastXid), a lower bound on the OXids
+	 * in the source's WAL (see pg_rewind_orioledb.c).
 	 *
 	 * These replace the horizons checkpoint_shmem_init() took from the
 	 * target's own control file; the rows applied above already used them, so
@@ -3014,8 +3015,8 @@ replay_rewind(void)
 	 * ones. A transaction in this range that finished before the common
 	 * checkpoint can be absent from the source WAL. Replay would take its
 	 * tuples for unfinished ones and look for their undo, which is gone.
-	 * Settle these OXids. Replay puts the ones the WAL names back in progress,
-	 * see unsettle_oxid().
+	 * Settle these OXids. Replay puts the ones the WAL names back in
+	 * progress, see unsettle_oxid().
 	 */
 	settle_oxids(targetNextXid);
 

@@ -27,7 +27,9 @@ from .pg_rewind_base import PgRewindBase
 
 class PgRewindHorizonsTest(PgRewindBase):
 
-	def check_rewind_target_row_locks(self, target_updates, wal_level='replica'):
+	def check_rewind_target_row_locks(self,
+	                                  target_updates,
+	                                  wal_level='replica'):
 		with self.node as target:
 			self.enable_archive(target)
 			target.append_conf(wal_level=wal_level)
@@ -47,9 +49,11 @@ class PgRewindHorizonsTest(PgRewindBase):
 				source.safe_psql("CHECKPOINT;")
 
 				if target_updates:
-					target.safe_psql("UPDATE o_test SET val = 1 WHERE id = 200;")
+					target.safe_psql(
+					    "UPDATE o_test SET val = 1 WHERE id = 200;")
 				for key in range(100, 112):
-					target.safe_psql(f"SELECT id FROM o_test WHERE id = {key} FOR UPDATE;")
+					target.safe_psql(
+					    f"SELECT id FROM o_test WHERE id = {key} FOR UPDATE;")
 				if not target_updates:
 					target.safe_psql("CHECKPOINT;")
 
@@ -79,7 +83,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 		self.check_rewind_target_row_locks(target_updates=True)
 
 	def test_pg_rewind_target_row_locks_full_wal(self):
-		self.check_rewind_target_row_locks(target_updates=True, wal_level='logical')
+		self.check_rewind_target_row_locks(target_updates=True,
+		                                   wal_level='logical')
 
 	def test_pg_rewind_target_only_locks(self):
 		self.check_rewind_target_row_locks(target_updates=False)
@@ -177,8 +182,13 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    "orioledb rewind skipped secondary scan of o_test_include",
 				    messages)
 
-	def check_skip_of_unaffected_indexes(self, setup, both, source_sql,
-	                                     target_sql, skipped, scans,
+	def check_skip_of_unaffected_indexes(self,
+	                                     setup,
+	                                     both,
+	                                     source_sql,
+	                                     target_sql,
+	                                     skipped,
+	                                     scans,
 	                                     tables=('o_test', )):
 		"""
         Both servers run the statements of both after the divergence point,
@@ -365,13 +375,17 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 	def test_pg_rewind_skips_scans_on_other_table_after_truncate(self):
 		self.check_skip_of_unaffected_indexes(
-		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
-		        "DELETE FROM o_truncated WHERE id = 1",
-		        "TRUNCATE o_truncated",
+		    self.TRUNCATE_SETUP, [],
+		    self.source_reinserts_sql(),
+		    [
+		        "DELETE FROM o_truncated WHERE id = 1", "TRUNCATE o_truncated",
 		        "INSERT INTO o_truncated VALUES (3, 'target')"
-		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS + [
+		    ] + self.target_deletes_sql(),
+		    self.ROWS_INDEXES,
+		    self.ROWS_SCANS + [
 		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
-		    ], tables=('o_test', 'o_truncated'))
+		    ],
+		    tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_skips_other_scans_after_in_place_truncate(self):
 		truncate_again = """
@@ -393,36 +407,49 @@ class PgRewindHorizonsTest(PgRewindBase):
             CREATE TABLE o_truncated (id int, val text) USING orioledb;
             INSERT INTO o_truncated VALUES (1, 'source');
         """
-		self.check_skip_of_unaffected_indexes(
-		    setup, [], self.source_reinserts_sql(),
-		    [truncate_again] + self.target_deletes_sql(),
-		    self.ROWS_INDEXES, self.ROWS_SCANS, tables=('o_test', 'o_truncated'))
+		self.check_skip_of_unaffected_indexes(setup, [],
+		                                      self.source_reinserts_sql(),
+		                                      [truncate_again] +
+		                                      self.target_deletes_sql(),
+		                                      self.ROWS_INDEXES,
+		                                      self.ROWS_SCANS,
+		                                      tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_skips_scans_on_other_table_after_add_column(self):
 		self.check_skip_of_unaffected_indexes(
-		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		    self.TRUNCATE_SETUP, [],
+		    self.source_reinserts_sql(),
+		    [
 		        "ALTER TABLE o_truncated ADD COLUMN extra int DEFAULT 3",
 		        "UPDATE o_truncated SET extra = 4 WHERE id = 1"
-		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS,
+		    ] + self.target_deletes_sql(),
+		    self.ROWS_INDEXES,
+		    self.ROWS_SCANS,
 		    tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_keeps_global_scan_after_other_ddl(self):
 		self.check_skip_of_unaffected_indexes(
-		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
-		        "TRUNCATE o_truncated",
-		        "DROP TABLE o_truncated"
-		    ] + self.target_deletes_sql(), [], self.ROWS_SCANS,
+		    self.TRUNCATE_SETUP, [],
+		    self.source_reinserts_sql(),
+		    ["TRUNCATE o_truncated", "DROP TABLE o_truncated"] +
+		    self.target_deletes_sql(), [],
+		    self.ROWS_SCANS,
 		    tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_skips_other_scans_after_rolled_back_truncate(self):
 		self.check_skip_of_unaffected_indexes(
-		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		    self.TRUNCATE_SETUP, [],
+		    self.source_reinserts_sql(),
+		    [
 		        "DELETE FROM o_truncated WHERE id = 1",
 		        "BEGIN; SAVEPOINT before_truncate; TRUNCATE o_truncated; "
 		        "ROLLBACK TO before_truncate; COMMIT;"
-		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS + [
+		    ] + self.target_deletes_sql(),
+		    self.ROWS_INDEXES,
+		    self.ROWS_SCANS + [
 		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
-		    ], tables=('o_test', 'o_truncated'))
+		    ],
+		    tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_skips_scan_after_updates_and_deletes(self):
 		"""
@@ -436,13 +463,12 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    ['o_test_val', 'o_test_expr', 'o_test_part', 'o_test_u'],
 		    self.ROWS_SCANS)
 
-	def test_pg_rewind_walks_indexes_with_changed_expression_or_predicate(self):
-		self.check_skip_of_unaffected_indexes(
-		    self.ROWS_SETUP, [
-		        "UPDATE o_test SET cnt = 1 WHERE id = 149",
-		        "UPDATE o_test SET cnt = 0 WHERE id = 149"
-		    ], [], [], ['o_test_pad', 'o_test_val', 'o_test_u'],
-		    self.ROWS_SCANS)
+	def test_pg_rewind_walks_indexes_with_changed_expression_or_predicate(
+	        self):
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [
+		    "UPDATE o_test SET cnt = 1 WHERE id = 149",
+		    "UPDATE o_test SET cnt = 0 WHERE id = 149"
+		], [], [], ['o_test_pad', 'o_test_val', 'o_test_u'], self.ROWS_SCANS)
 
 	def test_pg_rewind_skips_scans_for_full_updates_with_old_rows(self):
 		self.node.append_conf(wal_level='logical')
@@ -474,7 +500,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    "DELETE FROM o_test WHERE id BETWEEN 31 AND 18001 AND id % 30 = 1"
 		]
 		self.check_skip_of_unaffected_indexes(setup, same, [], [],
-		                                     self.ROWS_INDEXES, self.ROWS_SCANS)
+		                                      self.ROWS_INDEXES,
+		                                      self.ROWS_SCANS)
 
 	def test_pg_rewind_skips_scans_after_rolling_back_the_delete_of_a_new_key(
 	        self):
@@ -521,21 +548,19 @@ class PgRewindHorizonsTest(PgRewindBase):
 		                                      [], self.ROWS_SCANS)
 
 	def test_pg_rewind_skips_scans_after_primary_key_changes(self):
-		self.check_skip_of_unaffected_indexes(
-		    self.ROWS_SETUP, [
-		        "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
-		        "UPDATE o_test SET id = 5002 WHERE id = 251"
-		    ], [], [
-		        "BEGIN; SAVEPOINT keep_key; UPDATE o_test SET id = 5003 "
-		        "WHERE id = 351; ROLLBACK TO keep_key; COMMIT;"
-		    ], self.ROWS_INDEXES, self.ROWS_SCANS)
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [
+		    "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
+		    "UPDATE o_test SET id = 5002 WHERE id = 251"
+		], [], [
+		    "BEGIN; SAVEPOINT keep_key; UPDATE o_test SET id = 5003 "
+		    "WHERE id = 351; ROLLBACK TO keep_key; COMMIT;"
+		], self.ROWS_INDEXES, self.ROWS_SCANS)
 
 	def test_pg_rewind_walks_indexes_after_primary_key_reuse(self):
-		self.check_skip_of_unaffected_indexes(
-		    self.ROWS_SETUP, [
-		        "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
-		        "UPDATE o_test SET id = 149, val = 'back' WHERE id = 5001"
-		    ], [], [], [], self.ROWS_SCANS)
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [
+		    "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
+		    "UPDATE o_test SET id = 149, val = 'back' WHERE id = 5001"
+		], [], [], [], self.ROWS_SCANS)
 
 	def test_pg_rewind_walks_index_of_deleted_and_inserted_rows(self):
 		"""
@@ -573,9 +598,11 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 	def test_pg_rewind_skips_scan_after_deletes_with_unindexed_toast(self):
 		"""Deleted rows can have TOASTed fields outside the index inputs."""
-		self.check_skip_of_unaffected_indexes(
-		    self.TOAST_DELETES_SETUP, [], self.source_reinserts_sql(),
-		    self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS)
+		self.check_skip_of_unaffected_indexes(self.TOAST_DELETES_SETUP, [],
+		                                      self.source_reinserts_sql(),
+		                                      self.target_deletes_sql(),
+		                                      self.ROWS_INDEXES,
+		                                      self.ROWS_SCANS)
 
 	def test_pg_rewind_walks_index_of_deleted_toasted_rows(self):
 		"""An index predicate can need a deleted row's reclaimed TOAST value."""
@@ -594,11 +621,11 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    self.TOAST_DELETES_SETUP + """
                 CREATE INDEX o_test_toast_expr ON o_test ((length(big)));
             """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
-		    self.ROWS_INDEXES, self.ROWS_SCANS + [
-		        "SELECT id FROM o_test WHERE length(big) > 100 ORDER BY id"
-		    ])
+		    self.ROWS_INDEXES, self.ROWS_SCANS +
+		    ["SELECT id FROM o_test WHERE length(big) > 100 ORDER BY id"])
 
-	def test_pg_rewind_combines_index_scans_needed_by_different_deleted_rows(self):
+	def test_pg_rewind_combines_index_scans_needed_by_different_deleted_rows(
+	        self):
 		"""Different deleted rows can need full scans of different indexes."""
 		self.check_skip_of_unaffected_indexes(
 		    self.TOAST_DELETES_SETUP + """
@@ -858,8 +885,7 @@ class PgRewindHorizonsTest(PgRewindBase):
 					source.safe_psql("CHECKPOINT;")
 					insert.commit()
 				source.safe_psql(
-				    "INSERT INTO o_test VALUES ('source', 'p', 0, 5001, 5001)"
-				)
+				    "INSERT INTO o_test VALUES ('source', 'p', 0, 5001, 5001)")
 				self.rewind_and_follow(target, source)
 				self.assertEqual(self.skipped_scans(target), self.ROWS_INDEXES)
 				self.assert_same_tables(target, source)
