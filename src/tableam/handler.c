@@ -1077,13 +1077,17 @@ orioledb_relation_set_new_filenode(Relation rel,
 		o_tables_drop_by_oids(old_oids, oxid, COMMITSEQNO_INPROGRESS);
 		o_tables_add(new_o_table, oxid, oSnapshot.csn);
 
-		/*
-		 * Pass NULL and InvalidOid as we don't want recovery to trigger an
-		 * index (re)build.  But take care we don't issue a WAL-record if
-		 * o_tables_table_meta_lock() didn't
-		 */
 		if (new_o_table->persistence != RELPERSISTENCE_TEMP)
-			o_tables_table_meta_unlock(NULL, InvalidOid);
+		{
+			ORelOids	scope = new_oids;
+
+			/*
+			 * Give pg_rewind the logical table OIDs of this TRUNCATE.  Both
+			 * relnodes stay invalid so recovery skips the index rebuild.
+			 */
+			scope.relnode = InvalidOid;
+			o_tables_meta_unlock(scope, InvalidOid);
+		}
 		else
 			o_tables_meta_unlock_no_wal();
 

@@ -167,6 +167,19 @@ typedef struct OrioledbKeyMap
 	 * deleted, before the last common checkpoint as well as after it.
 	 */
 	bool		can_skip_secondary_scans;
+
+	/* The open metadata WAL window and the table named by its catalog rows. */
+	OXid		meta_lock_oxid;
+	Oid			meta_datoid;
+	Oid			meta_reloid;
+	bool		meta_indices_changed;
+
+	/* The most recent scoped TRUNCATE and the tables to exclude from hints. */
+	OXid		truncate_oxid;
+	OrioledbTreeKey *truncated_tables;
+	int			ntruncated_tables;
+	int			truncated_tables_allocated;
+
 	OrioledbTreeKey tree_key;
 
 	/* the source, to ask for what the WAL scan needs to know */
@@ -256,6 +269,8 @@ create_orioledb_key_map(void)
 	result->ntrees = 0;
 	result->divXid = InvalidOXid;
 	result->minCommonXid = InvalidOXid;
+	result->meta_lock_oxid = InvalidOXid;
+	result->truncate_oxid = InvalidOXid;
 	result->fill_map = false;
 	result->divergerec = InvalidXLogRecPtr;
 	result->chkptrec = InvalidXLogRecPtr;
@@ -318,6 +333,7 @@ free_orioledb_key_map(OrioledbKeyMap *map)
 			pfree(tree->attlens);
 	}
 	pfree(map->trees);
+	pg_free(map->truncated_tables);
 	pfree(map);
 }
 
@@ -1830,6 +1846,116 @@ record_partial_update_columns(OrioledbKeyMap *map, OrioledbTree *tree,
 	tree->changed_leaf_attrs |= changed;
 }
 
+static void
+record_meta_unlock(OrioledbKeyMap *map, const WalRecord *rec)
+{
+	ORelOids	oids = rec->u.unlock.oids;
+	OrioledbTreeKey scope = {
+		.type = oIndexInvalid,
+		.datoid = oids.datoid,
+		.reloid = oids.reloid
+	};
+	bool		truncate_marker;
+
+	if (!map->can_skip_secondary_scans)
+		return;
+
+	if (!OXidIsValid(map->meta_lock_oxid) ||
+		rec->oxid != map->meta_lock_oxid ||
+		oids.datoid <= SYS_TREES_DATOID || !OidIsValid(oids.reloid) ||
+		(OidIsValid(map->meta_reloid) &&
+		 (oids.datoid != map->meta_datoid || oids.reloid != map->meta_reloid)) ||
+		(map->meta_indices_changed && !OidIsValid(map->meta_reloid)))
+	{
+		map->can_skip_secondary_scans = false;
+		return;
+	}
+	map->meta_lock_oxid = InvalidOXid;
+
+	/*
+	 * TRUNCATE first replaces the relfilenode, then reindexes the table. The
+	 * replacement's marker has both relnodes invalid.  A subsequent window
+	 * can use that scope if the same transaction still names the same table.
+	 * Unscoped DDL (including old TRUNCATE WAL) stays global.
+	 */
+	truncate_marker = !OidIsValid(oids.relnode) &&
+		!OidIsValid(rec->u.unlock.oldRelnode);
+	if (!truncate_marker)
+	{
+		if (!OidIsValid(oids.relnode) || rec->oxid != map->truncate_oxid ||
+			orioledb_key_cmp(&scope, &map->truncated_tables[map->ntruncated_tables - 1]) != 0)
+			map->can_skip_secondary_scans = false;
+		return;
+	}
+
+	if (map->ntruncated_tables == map->truncated_tables_allocated)
+	{
+		map->truncated_tables_allocated = map->truncated_tables_allocated ?
+			map->truncated_tables_allocated * 2 : 8;
+		map->truncated_tables = pg_realloc_array(map->truncated_tables,
+												 OrioledbTreeKey,
+												 map->truncated_tables_allocated);
+	}
+	map->truncated_tables[map->ntruncated_tables++] = scope;
+	map->truncate_oxid = rec->oxid;
+}
+
+static void
+record_metadata_change(OrioledbKeyMap *map, const WalRecord *rec)
+{
+	OTableChunkKey key;
+
+	if (!OXidIsValid(map->meta_lock_oxid) || rec->oxid != map->meta_lock_oxid)
+	{
+		map->can_skip_secondary_scans = false;
+		return;
+	}
+
+	if (map->tree_key.relnode == SYS_TREES_O_INDICES)
+	{
+		map->meta_indices_changed = true;
+		return;
+	}
+
+	if (rec->type == WAL_REC_REINSERT || rec->u.modify.len1 < sizeof(key))
+	{
+		map->can_skip_secondary_scans = false;
+		return;
+	}
+	memcpy(&key, rec->u.modify.t1.data, sizeof(key));
+	if (key.oids.datoid <= SYS_TREES_DATOID || !OidIsValid(key.oids.reloid) ||
+		(OidIsValid(map->meta_reloid) &&
+		 (map->meta_reloid != key.oids.reloid || map->meta_datoid != key.oids.datoid)))
+		map->can_skip_secondary_scans = false;
+	map->meta_datoid = key.oids.datoid;
+	map->meta_reloid = key.oids.reloid;
+}
+
+static void
+mark_truncated_tables(OrioledbKeyMap *map)
+{
+	if (OXidIsValid(map->meta_lock_oxid))
+		map->can_skip_secondary_scans = false;
+	if (!map->can_skip_secondary_scans || map->ntruncated_tables == 0)
+		return;
+
+	/* Apply the fallback to every physical generation of a truncated table. */
+	qsort(map->truncated_tables, map->ntruncated_tables,
+		  sizeof(OrioledbTreeKey), orioledb_key_cmp);
+	for (int i = 0; i < map->ntrees; i++)
+	{
+		OrioledbTree *tree = &map->trees[i];
+		OrioledbTreeKey scope = tree->tree_key;
+
+		if (scope.type != oIndexInvalid)
+			continue;
+		scope.relnode = scope.spcoid = InvalidOid;
+		if (bsearch(&scope, map->truncated_tables, map->ntruncated_tables,
+					sizeof(OrioledbTreeKey), orioledb_key_cmp) != NULL)
+			tree->unknown_changes = true;
+	}
+}
+
 static WalParseResult
 pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 {
@@ -1858,6 +1984,33 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 			break;
 
 		case WAL_REC_O_TABLES_META_LOCK:
+			/* Ambiguous or overlapping windows still require the global scan. */
+			if (OXidIsValid(orioledb_map->meta_lock_oxid) ||
+				!OXidIsValid(rec->oxid))
+				orioledb_map->can_skip_secondary_scans = false;
+			else
+			{
+				orioledb_map->meta_lock_oxid = rec->oxid;
+				orioledb_map->meta_datoid = InvalidOid;
+				orioledb_map->meta_reloid = InvalidOid;
+				orioledb_map->meta_indices_changed = false;
+			}
+			break;
+
+		case WAL_REC_O_TABLES_META_UNLOCK:
+			record_meta_unlock(orioledb_map, rec);
+			break;
+
+		case WAL_REC_COMMIT:
+		case WAL_REC_JOINT_COMMIT:
+		case WAL_REC_ROLLBACK:
+		case WAL_REC_ROLLBACK_TO_SAVEPOINT:
+			if (rec->oxid == orioledb_map->meta_lock_oxid)
+				orioledb_map->can_skip_secondary_scans = false;
+			if (rec->oxid == orioledb_map->truncate_oxid)
+				orioledb_map->truncate_oxid = InvalidOXid;
+			break;
+
 		case WAL_REC_TRUNCATE:
 		case WAL_REC_DATABASE_COPY:
 		case WAL_REC_DATABASE_CREATE_COPY:
@@ -1903,7 +2056,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
 						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
 						 orioledb_map->tree_key.relnode == SYS_TREES_O_INDICES))
-						orioledb_map->can_skip_secondary_scans = false;
+						record_metadata_change(orioledb_map, rec);
 				}
 
 				t1_flags = (rec->type != WAL_REC_DELETE || full) ?
@@ -2110,6 +2263,7 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	add_divergence_rewind_keys(orioledb_map, source_conn, schema,
 							   datadir_target, restoreCommand);
 	mark_target_created(orioledb_map);
+	mark_truncated_tables(orioledb_map);
 
 	/*
 	 * The promotion supplies a floor for both timelines after divergence.
