@@ -711,6 +711,40 @@ class PgRewindSysTreesTest(PgRewindBase):
 	DDL_SOURCE_DML = "UPDATE o_test SET val = 'replica' WHERE id % 100 = 0"
 	DDL_TARGET_DML = ("UPDATE o_test SET val = 'master' WHERE id % 100 = 1;"
 	                  "DELETE FROM o_test WHERE id % 100 = 2;")
+	DDL_CREATE_PAD_IDX = "CREATE INDEX o_test_pad_idx ON o_test (pad)"
+
+	def ddl_scans(self, node):
+		con = node.connect()
+		con.execute("SET enable_bitmapscan = off")
+		result = {}
+		for name, qual in [('seq', 'true'), ('pkey', 'id > 0'),
+		                   ('val', "val >= ''"), ('pad', "pad >= ''")]:
+			idx = 'off' if name == 'seq' else 'on'
+			con.execute(
+			    f"SET enable_seqscan = {'on' if name == 'seq' else 'off'};"
+			    f"SET enable_indexscan = {idx};"
+			    f"SET enable_indexonlyscan = {idx}")
+			result[name] = sorted(
+			    con.execute(f"SELECT id, val FROM o_test WHERE {qual}"))
+		con.close()
+		return result
+
+	def check_ddl_rewind(self, source_sql, target_sql, after_rewind=None):
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica,
+				    self.create_table_sql('o_test', 1000) + self.DDL_SETUP,
+				    source_sql, target_sql)
+				expected = self.ddl_scans(replica)['seq']
+				for node in (master, replica):
+					for name, rows in self.ddl_scans(node).items():
+						self.assertEqual(rows, expected,
+						                 f"{name} scan on port {node.port}")
+				if after_rewind:
+					after_rewind(master, replica)
 
 	def test_pg_rewind_sys_trees_opclass_after_common_checkpoint(self):
 		"""
@@ -737,6 +771,30 @@ class PgRewindSysTreesTest(PgRewindBase):
 				master.safe_psql(self.DDL_TARGET_DML)
 				self.rewind_and_follow(master, replica)
 				self.assert_same_tables(master, replica)
+
+	def check_target_rolled_back_ddl(self, ddl):
+		"""
+        The target inserts a row and then rolls back DDL that would have
+        replaced the table's trees.  The source sends those trees whole; the
+        target's row must not survive in them.
+        """
+		self.check_ddl_rewind([self.DDL_SOURCE_DML], [
+		    "INSERT INTO o_test VALUES (7001, 'target', 'p')",
+		    f"BEGIN; {ddl}; ROLLBACK;"
+		])
+
+	def test_pg_rewind_sys_trees_target_rolled_back_drop_index(self):
+		self.check_target_rolled_back_ddl("DROP INDEX o_test_val_idx")
+
+	def test_pg_rewind_sys_trees_target_rolled_back_truncate(self):
+		self.check_target_rolled_back_ddl("TRUNCATE o_test")
+
+	def test_pg_rewind_sys_trees_target_rolled_back_create_index(self):
+		self.check_target_rolled_back_ddl(self.DDL_CREATE_PAD_IDX)
+
+	def test_pg_rewind_sys_trees_target_rolled_back_savepoint(self):
+		self.check_target_rolled_back_ddl(
+		    "SAVEPOINT s; DROP INDEX o_test_val_idx; ROLLBACK TO SAVEPOINT s")
 
 	def check_replica_identity_full_toast(self, target_sql):
 		"""

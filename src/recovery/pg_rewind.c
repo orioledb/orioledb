@@ -31,6 +31,7 @@
 #include "recovery/recovery.h"
 #include "recovery/wal.h"
 #include "tableam/descr.h"
+#include "tableam/handler.h"
 #include "tableam/toast.h"
 #include "tuple/format.h"
 #include "tuple/toast.h"
@@ -1843,6 +1844,16 @@ replay_revived_indices(File rewind_file, char *read_buf, off_t *offset,
 
 		if (apply)
 		{
+			OIndexKey	key = {.oids = oids};
+
+			/*
+			 * The source's tree replaces the target's one, if any, together
+			 * with the target's own rows in it: a delete or truncate the
+			 * target rolled back leaves the tree in place, see
+			 * mark_target_indices() of the plugin.  Doing it again after a
+			 * crash is harmless.
+			 */
+			cleanup_btree(key, true, true);
 			indexDescr = o_fetch_index_descr(oids, type, false, NULL);
 			if (indexDescr == NULL)
 				ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
