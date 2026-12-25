@@ -1799,3 +1799,146 @@ class PgRewindHorizonsTest(PgRewindBase):
 				                             master_slot)
 				self.assertEqual(
 				    master.execute("SELECT COUNT(*) FROM test_table")[0][0], 5)
+
+	TARGET_ROW_LOCKS = [
+	    "BEGIN;"
+	    f"SELECT * FROM o_test WHERE id = {100 + i} FOR {mode};"
+	    "COMMIT;" for mode in ('UPDATE', 'SHARE') for i in range(12)
+	]
+
+	def test_pg_rewind_target_row_locks_of_own_oxid(self):
+		"""
+        The source's transactions with the oxids of the target's lockers
+        change, lock and delete the locked rows themselves.
+        """
+		source_sql = []
+		for i in range(6):
+			source_sql += [
+			    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111",
+			    "BEGIN;"
+			    f"UPDATE o_test SET val = 'r{i}' WHERE id BETWEEN 100 AND 111;"
+			    "ROLLBACK;", "BEGIN;"
+			    "SELECT * FROM o_test WHERE id BETWEEN 100 AND 111 FOR UPDATE;"
+			    f"DELETE FROM o_test WHERE id = {100 + i};"
+			    "COMMIT;"
+			]
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica, self.create_table_sql('o_test',
+				                                           1000), source_sql,
+				    ["UPDATE o_test SET val = 'm' WHERE id = 500;"] +
+				    self.TARGET_ROW_LOCKS)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_target_oxids_without_wal_first(self):
+		"""
+        The lowest oxid of the target's WAL after the divergence point is
+        above the ones the source's WAL names: the transactions before it
+        only locked rows.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica, self.create_table_sql('o_test', 1000), [
+				        f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111"
+				        for i in range(6)
+				    ], self.TARGET_ROW_LOCKS +
+				    ["UPDATE o_test SET val = 'm' WHERE id = 500;"])
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def rewind_replica_onto_master(self, master, replica):
+		master_slot = 'origin'
+		master.safe_psql(
+		    f"SELECT pg_create_physical_replication_slot('{master_slot}');")
+		self.pg_rewind_master(replica, master.port, master_slot)
+		primary_conninfo = {
+		    "host": master.host,
+		    "port": master.port,
+		    "gssencmode": 'disable',
+		    "target_session_attrs": 'any'
+		}
+		self.start_master_as_standby(replica, master, primary_conninfo,
+		                             master_slot)
+		self.catchup_orioledb(replica)
+		self.assert_same_tables(replica, master)
+
+	def test_pg_rewind_promoted_target_oxids_without_wal(self):
+		"""
+        A promoted replica whose transactions only locked rows is rewound
+        onto the master: its own promotion logged the oxid floor.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				self.run_sql(replica, self.TARGET_ROW_LOCKS)
+				for i in range(6):
+					master.safe_psql(
+					    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111"
+					)
+
+				# Stay on the master's timeline, not the replica's own one
+				replica.append_conf(recovery_target_timeline='current')
+				self.rewind_replica_onto_master(master, replica)
+				self.exercise_rewound(replica, master)
+
+	def test_pg_rewind_source_promoted_without_replay(self):
+		"""
+        The source's promotion had no record to replay, so no recovery
+        process gave it the oxid floor.  The target went on as a primary on
+        the old timeline.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				end_lsn = master.execute("SELECT pg_current_wal_lsn()")[0][0]
+				master.stop()
+				replica.poll_query_until(
+				    f"SELECT pg_last_wal_replay_lsn() > '{end_lsn}'::pg_lsn")
+				replica.stop()
+
+				os.remove(os.path.join(replica.data_dir, "standby.signal"))
+				replica.start()
+				replica.safe_psql(
+				    "UPDATE o_test SET val = 't' WHERE id BETWEEN 100 AND 111")
+
+				signal_name = os.path.join(master.data_dir, "standby.signal")
+				with open(signal_name, 'a'):
+					os.utime(signal_name, None)
+				master.start()
+				master.promote()
+				master.safe_psql("CHECKPOINT;")
+				for i in range(6):
+					master.safe_psql(
+					    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 200 AND 211"
+					)
+
+				self.rewind_replica_onto_master(master, replica)

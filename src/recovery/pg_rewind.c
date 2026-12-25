@@ -2357,8 +2357,11 @@ rewind_keys_save(XLogRecPtr switchpoint)
 			/*
 			 * Recovery that replayed no records at all never ran
 			 * rewind_keys_captured_all(), but it still forks a timeline: it
-			 * has no keys, and no files.
+			 * has no keys, and no files.  Nor did it move the horizon the
+			 * control file gave, which is the OXid floor then.
 			 */
+			if (!rewind_keys_captured)
+				rewind_keys_xid_floor = pg_atomic_read_u64(&xid_meta->globalXmin);
 			STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
 			if (log_rewind_keys(switchpoint))
 				STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
