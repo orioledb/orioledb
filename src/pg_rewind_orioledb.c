@@ -56,6 +56,7 @@ typedef struct OrioledbKey
 {
 	uint8		flags;			/* REWIND_KEY_* */
 	uint8		tupleFormatFlags;
+	bool		repeated;		/* exact WAL image occurred more than once */
 	uint32		dataLength;
 	char		data[FLEXIBLE_ARRAY_MEMBER];
 } OrioledbKey;
@@ -464,13 +465,15 @@ orioledb_key_map_print(OrioledbKeyMap *map)
 static void
 orioledb_tree_add(OrioledbTree *tree, OrioledbKey *key)
 {
+	OrioledbKeyEntry *entry;
 	bool		found;
 
 	if (tree->keyset == NULL)
 		tree->keyset = keyset_create(64, NULL);
-	(void) keyset_insert(tree->keyset, key, &found);
+	entry = keyset_insert(tree->keyset, key, &found);
 	if (found)
 	{
+		entry->key->repeated = true;
 		pfree(key);
 		return;
 	}
@@ -581,10 +584,11 @@ send_source_oxids(PGconn *connection, const char *schema, OrioledbKeyMap *map)
 
 /*
  * Sends the keys of a tree, as many rows as needed for every row to fit a
- * bytea.  The source takes consecutive rows of a tree as one.
+ * bytea.  The source takes consecutive rows of a tree as one and uses the
+ * order of the first occurrence of each key.
  */
 static void
-send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
+send_tree(PGconn * connection, const char *schema, OrioledbTree *tree)
 {
 	StringInfoData keys;
 	uint32		nkeys = 0;
@@ -602,6 +606,7 @@ send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
 	for (j = 0; j < tree->nkeys; j++)
 	{
 		OrioledbKey *key = tree->keys[j];
+		uint8		flags = key->flags;
 
 		if (nkeys > 0 &&
 			keys.len + REWIND_KEY_HEADER_SIZE + key->dataLength >
@@ -611,7 +616,9 @@ send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
 			resetStringInfo(&keys);
 			nkeys = 0;
 		}
-		appendStringInfoChar(&keys, key->flags);
+		if (!key->repeated && (flags & (REWIND_KEY_DELETED | REWIND_KEY_INSERTED)))
+			flags |= REWIND_KEY_SINGLE_CHANGE;
+		appendStringInfoChar(&keys, flags);
 		appendStringInfoChar(&keys, key->tupleFormatFlags);
 		appendHton32StringInfo(&keys, key->dataLength);
 		appendBinaryStringInfoNT(&keys, key->data, key->dataLength);

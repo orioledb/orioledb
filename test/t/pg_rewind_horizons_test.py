@@ -345,6 +345,54 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    self.target_deletes_sql(), ['o_test_val', 'o_test_u'],
 		    self.ROWS_SCANS)
 
+	def test_pg_rewind_skips_scans_after_inserting_and_deleting_new_keys(self):
+		# Spread the new keys across populated leaves so page compaction
+		# does not remove their deleted tuples. There are enough keys to
+		# exercise the source's intermediate deduplication pass.
+		setup = self.ROWS_SETUP.replace("0, i, i", "0, 2 * i, 2 * i").replace(
+		    "generate_series(1, 2000)", "generate_series(1, 20000)")
+		same = [
+		    "INSERT INTO o_test SELECT 'both', 'p', 0, i, i "
+		    "FROM generate_series(31, 18001, 30) i",
+		    "BEGIN; INSERT INTO o_test VALUES ('both', 'p', 0, 20001, 20001); "
+		    "DELETE FROM o_test WHERE id = 20001; COMMIT;",
+		    "DELETE FROM o_test WHERE id BETWEEN 31 AND 18001 AND id % 30 = 1"
+		]
+		self.check_skip_of_unaffected_indexes(setup, same, [], [],
+		                                     self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_skips_scans_after_rolling_back_the_delete_of_a_new_key(
+	        self):
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [], [
+		    "INSERT INTO o_test VALUES ('source', 'p', 0, 5001, 5001)"
+		], [
+		    "BEGIN; INSERT INTO o_test VALUES ('target', 'q', 0, 5001, 5001); "
+		    "SAVEPOINT keep_row; DELETE FROM o_test WHERE id = 5001; "
+		    "ROLLBACK TO keep_row; COMMIT;"
+		], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_after_new_key_tombstones_are_removed(self):
+		# The new rows occupy nearly empty rightmost leaves after the delete.
+		# Merging those leaves removes their primary tombstones.
+		same = [
+		    "INSERT INTO o_test SELECT 'both', 'p', 0, i, i "
+		    "FROM generate_series(6001, 6600) i",
+		    "DELETE FROM o_test WHERE id BETWEEN 6001 AND 6600"
+		]
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, same, [], [],
+		                                     [], self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_after_repeated_deletes_of_a_new_key(self):
+		# Both deletes have the same WAL key. Frontend deduplication must
+		# not turn them into proof that there was just one delete.
+		same = [
+		    "INSERT INTO o_test VALUES ('both', 'p', 0, 5001, 5001)",
+		    "BEGIN; SAVEPOINT before_delete; DELETE FROM o_test WHERE id = 5001; "
+		    "ROLLBACK TO before_delete; DELETE FROM o_test WHERE id = 5001; COMMIT;"
+		]
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, same, [], [],
+		                                      [], self.ROWS_SCANS)
+
 	def test_pg_rewind_walks_index_of_deleted_and_inserted_rows(self):
 		"""
         An insert of a row the target's WAL also deletes may have replaced the

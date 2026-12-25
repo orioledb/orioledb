@@ -68,6 +68,9 @@ PG_FUNCTION_INFO_V1(orioledb_pg_rewind_leaf_attlens);
 
 typedef struct KeyArrayElement
 {
+	/* A single insert/delete's position in the upload, or 0 if unproven. */
+	uint64		insert_position;
+	uint64		delete_position;
 	uint8		flags;			/* REWIND_KEY_KEPT_FLAGS only, once made a key */
 	uint8		tupleFormatFlags;
 	uint32		dataLength;
@@ -214,6 +217,8 @@ make_key_element(uint8 flags, uint8 formatFlags, Pointer data, uint32 len)
 {
 	KeyArrayElement *key = palloc(offsetof(KeyArrayElement, data) + len);
 
+	key->insert_position = 0;
+	key->delete_position = 0;
 	key->flags = flags;
 	key->tupleFormatFlags = formatFlags;
 	key->dataLength = len;
@@ -327,6 +332,7 @@ add_tree_keys(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
 		uint8		flags;
 		uint8		formatFlags;
 		uint32		len;
+		KeyArrayElement *key;
 
 		if (end - ptr < (ptrdiff_t) REWIND_KEY_HEADER_SIZE)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -351,8 +357,15 @@ add_tree_keys(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
 				palloc_extended(sizeof(KeyArrayElement *) * tree->allocated,
 								MCXT_ALLOC_HUGE);
 		}
-		tree->keys[tree->nkeys++] = make_key_element(flags, formatFlags,
-													 ptr, len);
+		key = make_key_element(flags, formatFlags, ptr, len);
+		if (flags & REWIND_KEY_SINGLE_CHANGE)
+		{
+			if (flags & REWIND_KEY_INSERTED)
+				key->insert_position = tree->nreceived + i + 1;
+			if (flags & REWIND_KEY_DELETED)
+				key->delete_position = tree->nreceived + i + 1;
+		}
+		tree->keys[tree->nkeys++] = key;
 		ptr += len;
 	}
 	if (ptr != end)
@@ -461,6 +474,8 @@ make_tree_keys(TreeKeys *tree)
 		tree->keys[i] = make_key_element(elem->flags & REWIND_KEY_KEPT_FLAGS,
 										 key.formatFlags, key.data,
 										 o_btree_len(td, key, OKeyLength));
+		tree->keys[i]->insert_position = elem->insert_position;
+		tree->keys[i]->delete_position = elem->delete_position;
 		if (allocated)
 			pfree(key.data);
 		pfree(elem);
@@ -491,8 +506,18 @@ sort_key_array(KeyArrayElement **key_array, uint32 nkeys)
 		}
 		else
 		{
-			key_array[dst]->flags |= key_array[i]->flags;
-			pfree(key_array[i]);
+			KeyArrayElement *key = key_array[dst];
+			KeyArrayElement *other = key_array[i];
+
+			/* Two records of the same kind make the sequence ambiguous. */
+			if (other->flags & REWIND_KEY_INSERTED)
+				key->insert_position = (key->flags & REWIND_KEY_INSERTED) ?
+					0 : other->insert_position;
+			if (other->flags & REWIND_KEY_DELETED)
+				key->delete_position = (key->flags & REWIND_KEY_DELETED) ?
+					0 : other->delete_position;
+			key->flags |= other->flags;
+			pfree(other);
 		}
 	}
 
@@ -738,6 +763,9 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 		row_flags |= REWIND_ROW_TARGET_DELETED;
 	if (old_key->flags & REWIND_KEY_INSERTED)
 		row_flags |= REWIND_ROW_TARGET_INSERTED;
+	if (old_key->insert_position > 0 &&
+		old_key->insert_position < old_key->delete_position)
+		row_flags |= REWIND_ROW_TARGET_INSERT_THEN_DELETE;
 
 	if (O_TUPLE_IS_NULL(it->new_tup))
 		key_iterator_iterate(it);
@@ -1476,9 +1504,12 @@ rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
  * rows.  An insert leaves none.  A delete leaves the ones of the row it
  * deleted: the first pass freezes them when it meets the deleted row in the
  * primary index, see apply_tbl_delete().  That fails when the row is gone
- * from the primary index, and when the target's WAL also inserts the row:
- * the insert may have replaced a row deleted before it.  A partial update
- * leaves the old values of the columns it changes, hence the scan hints.
+ * from the primary index or the WAL also inserts the row and cannot rule
+ * out replacing it after a delete.  A single insert followed by a single
+ * delete cannot overwrite the deleted row.  If the delete was rolled back,
+ * its secondary entries were restored and the primary row can be read live.
+ * A partial update leaves old index keys for the columns it changes, hence
+ * the scan hints.
  */
 static void
 rewind_freeze_secondary(OIndexDescr *index)
@@ -2553,10 +2584,12 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 			/* See rewind_freeze_secondary() */
 			if (row_flags & REWIND_ROW_TARGET_DELETED)
 			{
-				if ((row_flags & REWIND_ROW_TARGET_INSERTED) || rewind_old_row_unknown)
+				if (rewind_old_row_unknown ||
+					((row_flags & REWIND_ROW_TARGET_INSERTED) &&
+					 !(row_flags & REWIND_ROW_TARGET_INSERT_THEN_DELETE)))
 					old_rows_known = false;
 				indexes_needing_scan = bms_join(indexes_needing_scan,
-												 rewind_old_indexes_unknown);
+												rewind_old_indexes_unknown);
 			}
 			else
 				bms_free(rewind_old_indexes_unknown);

@@ -28,15 +28,19 @@
  * the row.  The plugin cannot tell that a deleted key and an inserted tuple
  * are the same row; the source can, and returns the flags of the row, see
  * REWIND_ROW_TARGET_DELETED.
+ * REWIND_KEY_SINGLE_CHANGE: the plugin saw this exact insert or delete just
+ * once.  The source uses its position in the upload (target WAL order) to
+ * distinguish an insert followed by a delete from a replacement.
  */
 #define REWIND_KEY_TUPLE		(1 << 0)
 #define REWIND_KEY_BRIDGE_IPTR	(1 << 1)
 #define REWIND_KEY_INDEX_GONE	(1 << 2)
 #define REWIND_KEY_DELETED		(1 << 3)
 #define REWIND_KEY_INSERTED		(1 << 4)
+#define REWIND_KEY_SINGLE_CHANGE	(1 << 5)
 #define REWIND_KEY_FLAGS_MASK	(REWIND_KEY_TUPLE | REWIND_KEY_BRIDGE_IPTR | \
 								 REWIND_KEY_INDEX_GONE | REWIND_KEY_DELETED | \
-								 REWIND_KEY_INSERTED)
+								 REWIND_KEY_INSERTED | REWIND_KEY_SINGLE_CHANGE)
 /* The flags a key keeps once the source has made it of what it got */
 #define REWIND_KEY_KEPT_FLAGS	(REWIND_KEY_INDEX_GONE | REWIND_KEY_DELETED | \
 								 REWIND_KEY_INSERTED)
@@ -47,10 +51,13 @@
  * REWIND_ROW_FOUND: the source's row follows, otherwise the target's key.
  * REWIND_ROW_TARGET_DELETED, REWIND_ROW_TARGET_INSERTED: what the target's WAL
  * did to the row, see rewind_freeze_secondary().
+ * REWIND_ROW_TARGET_INSERT_THEN_DELETE: exactly one insert preceded exactly
+ * one delete of this key in the scanned target WAL.
  */
 #define REWIND_ROW_FOUND			(1 << 0)
 #define REWIND_ROW_TARGET_DELETED	(1 << 1)
 #define REWIND_ROW_TARGET_INSERTED	(1 << 2)
+#define REWIND_ROW_TARGET_INSERT_THEN_DELETE (1 << 3)
 
 /* Control rows before the tree rows carry OXids that must be resolved. */
 #define REWIND_CHECK_OXIDS_TYPE  (-1)
