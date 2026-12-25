@@ -1477,3 +1477,69 @@ class PgRewindHorizonsTest(PgRewindBase):
 				                             master_slot)
 				self.assertEqual(
 				    master.execute("SELECT COUNT(*) FROM test_table")[0][0], 5)
+
+	TARGET_ROW_LOCKS = [
+	    "BEGIN;"
+	    f"SELECT * FROM o_test WHERE id = {100 + i} FOR {mode};"
+	    "COMMIT;" for mode in ('UPDATE', 'SHARE') for i in range(12)
+	]
+
+	def check_target_row_locks(self, master_sql, source_work):
+		"""
+        The target's transactions after the divergence point only lock rows
+        100..111.  That writes no WAL, so the rewind leaves the locks in the
+        primary index, with oxids the source gives to other transactions.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(master, replica,
+				                     self.create_table_sql('o_test',
+				                                           1000), source_work,
+				                     master_sql + self.TARGET_ROW_LOCKS)
+				self.assert_same_tables(master, replica)
+				self.exercise_rewound(master, replica)
+
+	def test_pg_rewind_target_row_locks_of_running_oxids(self):
+		"""
+        The source's transactions with the oxids of the target's lockers are
+        in progress when another one changes the locked rows.
+        """
+
+		def source_work(node):
+			cons = []
+			for i in range(6):
+				con = node.connect()
+				con.begin()
+				con.execute(
+				    f"UPDATE o_test SET val = 's{i}' WHERE id = {900 + i}")
+				con.execute("SELECT orioledb_flush_local_wal()")
+				cons.append(con)
+			node.safe_psql(
+			    "UPDATE o_test SET val = 'src' WHERE id BETWEEN 100 AND 111")
+			for con in cons:
+				con.commit()
+				con.close()
+
+		self.check_target_row_locks(
+		    ["UPDATE o_test SET val = 'm' WHERE id = 500;"], source_work)
+
+	def test_pg_rewind_target_row_locks_of_own_oxid(self):
+		"""
+        The source's transactions with the oxids of the target's lockers
+        change, lock and delete the locked rows themselves.
+        """
+		source_sql = []
+		for i in range(6):
+			source_sql += [
+			    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111",
+			    "BEGIN;"
+			    f"UPDATE o_test SET val = 'r{i}' WHERE id BETWEEN 100 AND 111;"
+			    "ROLLBACK;", "BEGIN;"
+			    "SELECT * FROM o_test WHERE id BETWEEN 100 AND 111 FOR UPDATE;"
+			    f"DELETE FROM o_test WHERE id = {100 + i};"
+			    "COMMIT;"
+			]
+		self.check_target_row_locks(
+		    ["UPDATE o_test SET val = 'm' WHERE id = 500;"], source_sql)

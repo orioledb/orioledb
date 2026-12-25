@@ -2732,7 +2732,19 @@ row_lock_conflicts(BTreeLeafTuphdr *pageTuphdr,
 		{
 			OXid		oxid = XACT_INFO_GET_OXID(xactInfo);
 
-			if (oxid == my_oxid)
+			if (is_recovery_process() &&
+				UndoLocationIsValid(undoLocation) &&
+				!UNDO_REC_EXISTS(undoType, undoLocation))
+			{
+				/*
+				 * Replay takes no row locks, and the undo of a lock the
+				 * checkpoint imaged is kept.  This one pg_rewind left: its
+				 * transaction is finished, though the WAL of the source may
+				 * have given the oxid to another one, even to ours.
+				 */
+				delete_record = true;
+			}
+			else if (oxid == my_oxid)
 			{
 				/* Check if there are redundant row-level locks */
 				if (xactMode <= mode &&

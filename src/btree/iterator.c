@@ -992,6 +992,23 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 			return result;
 		}
 
+		if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo) &&
+			!UNDO_REC_EXISTS(desc->undoType, undoLocation))
+		{
+			/*
+			 * The lock went with its undo record, and the version under it is
+			 * older than that.  A transaction in progress keeps its undo, so
+			 * this is a lock pg_rewind left, whose oxid the WAL of the source
+			 * gave to another transaction.
+			 */
+			txIsFinished = true;
+			if (tupleCsn)
+				*tupleCsn = COMMITSEQNO_IS_NORMAL(oSnapshot->csn) ?
+					oSnapshot->csn : COMMITSEQNO_MAX_NORMAL - 1;
+			undoLocation = InvalidUndoLocation;
+			break;
+		}
+
 		if (tupHdr.deleted != BTreeLeafTupleNonDeleted ||
 			XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
 		{
