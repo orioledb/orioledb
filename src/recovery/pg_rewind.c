@@ -2043,9 +2043,24 @@ apply_rewind_row(OTableDescr *descr, OIndexDescr *indexDescr,
 				 bool deleted)
 {
 	if (sys_tree_num < 0)
+	{
+		/*
+		 * A row of an index tree goes to the tree without apply_tbl_insert(),
+		 * which preloads the class cache entries its comparators may look up
+		 * with a page locked.
+		 */
+		if (descr == NULL)
+		{
+			int			attnum;
+
+			for (attnum = 0; attnum < indexDescr->nonLeafTupdesc->natts; attnum++)
+				o_class_cache_preload_for_column(TupleDescAttr(indexDescr->nonLeafTupdesc,
+															   attnum)->atttypid);
+		}
 		apply_modify_record(descr, indexDescr,
 							deleted ? RecoveryMsgTypeDelete : RecoveryMsgTypeInsert,
 							rewind_row);
+	}
 	else
 	{
 		Assert(sys_tree_supports_transactions(sys_tree_num));
