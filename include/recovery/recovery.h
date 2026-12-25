@@ -47,6 +47,8 @@ extern bool rewind_tree_revived(ORelOids oids);
 extern bool rewind_rows_applying;
 extern void rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
 									BTreeLeafTuphdr *hdr);
+extern void rewind_keep_deleted_row(BTreeDescr *desc, OTuple tuple);
+extern bool rewind_take_deleted_row(OIndexDescr *primary, OTuple *row);
 #define RECOVERY_WRITTEN_BY(xactInfo, oxid) \
 	(!rewind_rows_applying && XACT_INFO_WRITTEN_BY((xactInfo), (oxid)))
 extern void rewind_keys_desc(StringInfo buf, XLogReaderState *record);

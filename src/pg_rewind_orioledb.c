@@ -125,6 +125,12 @@ typedef struct OrioledbTree
 	int			allocated;
 	OrioledbKey **keys;
 	keyset_hash *keyset;
+
+	/*
+	 * What the target's WAL does to the rows of a table, for the scan hints:
+	 * whether all of it is inserts, deletes and partial updates, and the
+	 * columns those updates change in which version of the table.
+	 */
 	bool		seen_partial;
 	bool		unknown_changes;
 	uint32		table_version;
@@ -155,17 +161,17 @@ typedef struct OrioledbKeyMap
 	bool		fill_map;
 
 	/*
-	 * Whether the target may skip the walk of the secondary indexes the
-	 * target's WAL cannot have left deleted entries in, see
-	 * rewind_freeze_secondary().  The walk is for the entries of the
-	 * transactions whose oxids the source's WAL gives to other transactions,
-	 * or finishes another way: the ones the target ran after the divergence
-	 * point, all in the WAL we scan, and the ones in progress at the
-	 * divergence point, whose rows are the rollback keys.  The scan hints
-	 * name the tables where both are known to change no input of an index. A
-	 * transaction that finished before the divergence point is the same on
-	 * both servers, so are the entries it deleted, before the last common
-	 * checkpoint as well as after it.
+	 * Whether the target may skip the walk of the secondary indexes whose
+	 * deleted entries it can find without it, see rewind_freeze_secondary().
+	 * The walk is for the entries of the transactions whose oxids the
+	 * source's WAL gives to other transactions, or finishes another way: the
+	 * ones the target ran after the divergence point, all in the WAL we scan,
+	 * and the ones in progress at the divergence point, whose rows are the
+	 * rollback keys.  The scan hints name the tables where the WAL we scan
+	 * only inserts rows, deletes them and updates the listed columns, and
+	 * that have no rollback keys.  A transaction that finished before the
+	 * divergence point is the same on both servers, so are the entries it
+	 * deleted, before the last common checkpoint as well as after it.
 	 */
 	bool		can_skip_secondary_scans;
 	OrioledbTreeKey tree_key;
@@ -432,9 +438,8 @@ orioledb_key_map_print(OrioledbKeyMap *map)
 					 key->type, key->datoid, key->reloid, key->relnode,
 					 map->trees[i].nkeys);
 		if (map->can_skip_secondary_scans && tree_has_scan_hint(&map->trees[i]))
-			pg_log_debug("(%d, %d, %d, %d): updates of table version %u changed the columns of mask %llx only",
+			pg_log_debug("(%d, %d, %d, %d): rows were only inserted, deleted and updated in the columns of mask %llx",
 						 key->type, key->datoid, key->reloid, key->relnode,
-						 map->trees[i].table_version,
 						 (unsigned long long) map->trees[i].changed_leaf_attrs);
 	}
 }
@@ -831,7 +836,7 @@ static bool
 tree_has_scan_hint(const OrioledbTree *tree)
 {
 	return tree->tree_key.type == oIndexInvalid && tree->nkeys > 0 &&
-		tree->seen_partial && !tree->unknown_changes;
+		!tree->unknown_changes;
 }
 
 static void
@@ -863,7 +868,8 @@ write_rewind_scan_hints(OrioledbKeyMap *map, int fd, const char *path,
 		hint.reloid = tree->tree_key.reloid;
 		hint.relnode = tree->tree_key.relnode;
 		hint.spcoid = tree->tree_key.spcoid;
-		hint.table_version = tree->table_version;
+		hint.table_version = tree->seen_partial ? tree->table_version :
+			O_TABLE_INVALID_VERSION;
 		hint.changed_leaf_attrs = tree->changed_leaf_attrs;
 		write_rewind_file(fd, path, &hint, sizeof(hint), crc);
 	}
@@ -1866,15 +1872,25 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 				 * one.
 				 */
 				bool		full = rec->relreplident == REPLICA_IDENTITY_FULL;
+				bool		table_row;
 				uint8		t1_flags;
 
 				if (!orioledb_map->fill_map)
 					break;
 
+				table_row = orioledb_map->tree_key.datoid > SYS_TREES_DATOID &&
+					orioledb_map->tree_key.type == oIndexInvalid;
+
 				if (orioledb_map->can_skip_secondary_scans)
 				{
-					if (orioledb_map->tree_key.datoid > SYS_TREES_DATOID &&
-						orioledb_map->tree_key.type == oIndexInvalid)
+					/*
+					 * The target finds the secondary index entries an insert
+					 * or a delete of a table row leaves through the row.  It
+					 * cannot for the others: an update does not tell the old
+					 * values of the columns.
+					 */
+					if (table_row && rec->type != WAL_REC_INSERT &&
+						rec->type != WAL_REC_DELETE)
 						orioledb_key_map_current_tree(orioledb_map)->unknown_changes = true;
 					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
 						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
@@ -1884,6 +1900,10 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 
 				t1_flags = (rec->type != WAL_REC_DELETE || full) ?
 					REWIND_KEY_TUPLE : 0;
+				if (table_row && rec->type == WAL_REC_DELETE)
+					t1_flags |= REWIND_KEY_DELETED;
+				else if (table_row && rec->type == WAL_REC_INSERT)
+					t1_flags |= REWIND_KEY_INSERTED;
 				if (rec->type == WAL_REC_DELETE)
 					remember_deleted_index(orioledb_map,
 										   rec->u.modify.t1.data,

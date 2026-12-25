@@ -95,6 +95,16 @@ set_pending_sk_marker_from_descr(UndoLocation pkUndoLoc, void *arg)
 	set_pending_sk_marker((OTableDescr *) arg, pkUndoLoc);
 }
 
+/* Leaves the tuple as it is: the caller is after a deleted one */
+static OBTreeModifyCallbackAction
+recovery_keep_callback(BTreeDescr *descr,
+					   OTuple tup, OTuple *newtup, OXid oxid,
+					   OTupleXactInfo xactInfo, UndoLocation location,
+					   RowLockMode *lock_mode, BTreeLocationHint *hint, void *arg)
+{
+	return OBTreeCallbackActionDoNothing;
+}
+
 /*
  * Callback examples which stores modified tuple as arg.
  */
@@ -1229,6 +1239,7 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 	OIndexDescr *id;
 	int			i;
 	bool		isPrimary;
+	bool		deletedRow = false;
 	TupleTableSlot *slot = descr->newTuple;
 	OTuple		nullTup;
 
@@ -1268,7 +1279,18 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 										   NULL, &callbackInfo);
 			fire_sk_modify_pending_stopevent(descr, 1, false);
 			if (modify_result != OBTreeModifyResultDeleted)
-				return;
+			{
+				/*
+				 * The row is deleted already.  pg_rewind goes on to the
+				 * secondary index entries that deletion left: deleting them
+				 * again freezes them, see rewind_freeze_secondary().
+				 */
+				if (!rewind_rows_applying ||
+					!rewind_take_deleted_row(id, &tupCopy.tuple))
+					return;
+				tupCopy.csn = COMMITSEQNO_INPROGRESS;
+				deletedRow = true;
+			}
 
 			if (descr->nIndices == 1)
 			{
@@ -1284,7 +1306,8 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 		{
 			BTreeModifyCallbackInfo callbackInfo = {
 				.waitCallback = NULL,
-				.modifyCallback = recovery_delete_overwrite_callback,
+				.modifyCallback = deletedRow ? recovery_keep_callback :
+				recovery_delete_overwrite_callback,
 				.modifyDeletedCallback = NULL,
 				.needsUndoForSelfCreated = false,
 				.arg = NULL

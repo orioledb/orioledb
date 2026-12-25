@@ -149,8 +149,9 @@ class PgRewindHorizonsTest(PgRewindBase):
 				for node in (source, target):
 					for sql in both:
 						node.safe_psql(sql)
-				source.safe_psql(source_sql)
-				target.safe_psql(target_sql)
+				for node, sqls in ((source, source_sql), (target, target_sql)):
+					for sql in ([sqls] if isinstance(sqls, str) else sqls):
+						node.safe_psql(sql)
 
 				self.rewind_and_follow(target, source)
 				self.assertEqual(self.skipped_scans(target), skipped)
@@ -208,6 +209,147 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    "UPDATE o_test SET val = 'z' WHERE id = 5", ['o_test_pad'], [
 		        "SELECT id, val FROM o_test WHERE val IN ('x', 'y', 'z') ORDER BY id"
 		    ])
+
+	ROWS_SETUP = """
+        CREATE TABLE o_test (val text, pad text, cnt int, u int,
+                             id int PRIMARY KEY, big text) USING orioledb;
+        INSERT INTO o_test SELECT 'orig', repeat('x', 60), 0, i, i
+            FROM generate_series(1, 2000) i;
+        CREATE INDEX o_test_pad ON o_test (pad);
+        CREATE INDEX o_test_val ON o_test (val);
+        CREATE INDEX o_test_expr ON o_test ((cnt + id));
+        CREATE INDEX o_test_part ON o_test (val) WHERE cnt = 0;
+        CREATE UNIQUE INDEX o_test_u ON o_test (u);
+    """
+	ROWS_INDEXES = [
+	    'o_test_pad', 'o_test_val', 'o_test_expr', 'o_test_part', 'o_test_u'
+	]
+	ROWS_SCANS = [
+	    "SELECT id, val FROM o_test WHERE val < 'zz' ORDER BY id",
+	    "SELECT id, val FROM o_test WHERE val < 'zz' AND cnt = 0 ORDER BY id",
+	    "SELECT id FROM o_test WHERE cnt + id > 0 ORDER BY id",
+	    "SELECT id, u FROM o_test WHERE u > 0 ORDER BY id"
+	]
+
+	@staticmethod
+	def target_deleted_rows(trx):
+		# the rows the target's trx'th transaction deletes
+		return [100 * trx + 50 + lane for lane in range(-2, 3)]
+
+	@classmethod
+	def target_deletes_sql(cls):
+		return [
+		    "DELETE FROM o_test WHERE id IN "
+		    f"({', '.join(str(i) for i in cls.target_deleted_rows(trx))})"
+		    for trx in range(1, 7)
+		]
+
+	@classmethod
+	def source_reinserts_sql(cls):
+		"""
+        Transactions of the source that put back the index entries the
+        target's transactions deleted, each under the oxid of the target's
+        deletion: the source's trx'th transaction takes the rows the target
+        deleted 'lane' transactions later, for every lane, so one of them fits
+        whatever the difference of the oxids of the two servers is.
+        """
+		sqls = []
+		for trx in range(3, 5):
+			sql = "BEGIN;"
+			for lane in range(-2, 3):
+				row = cls.target_deleted_rows(trx + lane)[lane + 2]
+				sql += f"""
+                    DELETE FROM o_test WHERE id = {row};
+                    INSERT INTO o_test
+                        VALUES ('orig', repeat('x', 60), 0, {row}, {row});
+                    UPDATE o_test SET val = 'source', cnt = 1, u = -{row}
+                        WHERE id = {row};
+                """
+			sqls.append(sql + "COMMIT;")
+		return sqls
+
+	def test_pg_rewind_skips_scan_after_inserts(self):
+		"""
+        An insert leaves no deleted index entries, committed or rolled back.
+        """
+		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, [
+		    "INSERT INTO o_test SELECT 'both', 'p', 0, max(id) + 1, max(id) + 1"
+		    "    FROM o_test WHERE id < 5000",
+		    "INSERT INTO o_test SELECT 'both', 'p', 1, max(id) + 1, max(id) + 1"
+		    "    FROM o_test WHERE id < 5000"
+		], [
+		    "INSERT INTO o_test VALUES ('source', 'p', 1, 5003, 5003)",
+		    "INSERT INTO o_test VALUES ('source', 'p', 0, 5004, 5004)"
+		], [
+		    "INSERT INTO o_test VALUES ('target', 'q', 0, 5003, 5003)",
+		    "BEGIN; INSERT INTO o_test VALUES ('target', 'q', 0, 5005, 5005);"
+		    "ROLLBACK;", "INSERT INTO o_test SELECT 'target', 'q', i % 2, i, i"
+		    "    FROM generate_series(6001, 6300) i"
+		], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_skips_scan_after_deletes(self):
+		"""
+        The index entries a delete leaves are frozen through the deleted row
+        the primary index still has.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [], self.source_reinserts_sql(),
+		    self.target_deletes_sql() + [
+		        "BEGIN; DELETE FROM o_test WHERE id = 1001; ROLLBACK;",
+		        "INSERT INTO o_test VALUES ('target', 'q', 0, 5001, 5001)"
+		    ], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_skips_scan_after_updates_and_deletes(self):
+		"""
+        A deleted row has the values the updates before the deletion did not
+        change: only the indexes on the updated column are walked.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [], self.source_reinserts_sql(),
+		    ["UPDATE o_test SET pad = 'target' WHERE id BETWEEN 100 AND 700"] +
+		    self.target_deletes_sql(), ['o_test_val', 'o_test_u'],
+		    self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_index_of_deleted_and_inserted_rows(self):
+		"""
+        An insert of a row the target's WAL also deletes may have replaced the
+        deleted row: nothing tells where its index entries were.
+        """
+		rows = [
+		    row for trx in range(1, 7) for row in self.target_deleted_rows(trx)
+		]
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [], self.source_reinserts_sql(),
+		    self.target_deletes_sql() + [
+		        f"INSERT INTO o_test VALUES ('target', 'q', 0, -{row}, {row})"
+		        for row in rows
+		    ], [], self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_index_of_deleted_rows_gone(self):
+		"""
+        The rows next to the deleted ones grow and their pages drop the
+        deleted rows to make room: nothing tells where the index entries of
+        those were.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [], self.source_reinserts_sql(),
+		    self.target_deletes_sql() + [
+		        "UPDATE o_test SET big = repeat('y', 500)"
+		        "    WHERE id BETWEEN 100 AND 700"
+		    ], [], self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_index_of_deleted_toasted_rows(self):
+		"""
+        A deleted row with TOASTed values cannot give its index entries: the
+        values are gone.
+        """
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP + """
+                UPDATE o_test SET big = (SELECT string_agg(md5(i::text), '')
+                                            FROM generate_series(1, 1000) i)
+                    WHERE id BETWEEN 100 AND 700;
+            """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
+		    [], self.ROWS_SCANS)
 
 	def test_pg_rewind_commit_after_checkpoint_with_open_trx(self):
 		"""

@@ -24,12 +24,33 @@
  * source makes the key of it.
  * REWIND_KEY_INDEX_GONE: a key of SYS_TREES_O_INDICES whose index the target
  * may have dropped.  The source sends the whole tree of such an index.
+ * REWIND_KEY_DELETED, REWIND_KEY_INSERTED: the target's WAL deletes or inserts
+ * the row.  The plugin cannot tell that a deleted key and an inserted tuple
+ * are the same row; the source can, and returns the flags of the row, see
+ * REWIND_ROW_TARGET_DELETED.
  */
 #define REWIND_KEY_TUPLE		(1 << 0)
 #define REWIND_KEY_BRIDGE_IPTR	(1 << 1)
 #define REWIND_KEY_INDEX_GONE	(1 << 2)
+#define REWIND_KEY_DELETED		(1 << 3)
+#define REWIND_KEY_INSERTED		(1 << 4)
 #define REWIND_KEY_FLAGS_MASK	(REWIND_KEY_TUPLE | REWIND_KEY_BRIDGE_IPTR | \
-								 REWIND_KEY_INDEX_GONE)
+								 REWIND_KEY_INDEX_GONE | REWIND_KEY_DELETED | \
+								 REWIND_KEY_INSERTED)
+/* The flags a key keeps once the source has made it of what it got */
+#define REWIND_KEY_KEPT_FLAGS	(REWIND_KEY_INDEX_GONE | REWIND_KEY_DELETED | \
+								 REWIND_KEY_INSERTED)
+
+/*
+ * The first byte of a row of the source's answer.
+ *
+ * REWIND_ROW_FOUND: the source's row follows, otherwise the target's key.
+ * REWIND_ROW_TARGET_DELETED, REWIND_ROW_TARGET_INSERTED: what the target's WAL
+ * did to the row, see rewind_freeze_secondary().
+ */
+#define REWIND_ROW_FOUND			(1 << 0)
+#define REWIND_ROW_TARGET_DELETED	(1 << 1)
+#define REWIND_ROW_TARGET_INSERTED	(1 << 2)
 
 /* Control rows before the tree rows carry OXids that must be resolved. */
 #define REWIND_CHECK_OXIDS_TYPE  (-1)
@@ -60,9 +81,13 @@
  * that wrote it.  The answer of the source is in network byte order.
  */
 #define REWIND_FILE_MAGIC		0x4F52574E	/* "ORWN" */
-#define REWIND_FILE_VERSION		2
+#define REWIND_FILE_VERSION		3
 
-/* A table whose target WAL limits the possible secondary-index changes. */
+/*
+ * A table whose target WAL limits the possible secondary-index changes: it
+ * inserts and deletes rows and updates the columns of changed_leaf_attrs,
+ * which are those of table_version.  No update leaves both unset.
+ */
 typedef struct RewindScanHint
 {
 	Oid			datoid;
