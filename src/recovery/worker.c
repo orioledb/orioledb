@@ -1314,6 +1314,8 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 			};
 
 			Assert(!TTS_EMPTY(slot));
+			if (deletedRow && rewind_deleted_row_index_needs_scan(i))
+				continue;
 			if (!o_is_index_predicate_satisfied(id, slot, id->econtext))
 				continue;
 			tts_orioledb_fill_key_bound(slot, id, &keyBound);
