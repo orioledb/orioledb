@@ -121,7 +121,8 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    messages)
 
 	def check_skip_of_unaffected_indexes(self, setup, both, source_sql,
-	                                     target_sql, skipped, scans):
+	                                     target_sql, skipped, scans,
+	                                     tables=('o_test', )):
 		"""
         Both servers run the statements of both after the divergence point,
         so the source gives the oxids of the target's deleted index entries
@@ -155,13 +156,13 @@ class PgRewindHorizonsTest(PgRewindBase):
 
 				self.rewind_and_follow(target, source)
 				self.assertEqual(self.skipped_scans(target), skipped)
-				self.assert_same_tables(target, source)
+				self.assert_same_tables(target, source, tables)
 				self.check_scans_agree(target, scans)
 				# the source's transactions pass the target's oxids again
 				for sql in both:
 					source.safe_psql(sql)
 				self.catchup_orioledb(target)
-				self.assert_same_tables(target, source)
+				self.assert_same_tables(target, source, tables)
 				self.check_scans_agree(target, scans)
 
 	def test_pg_rewind_skips_scan_after_multi_column_updates(self):
@@ -298,6 +299,40 @@ class PgRewindHorizonsTest(PgRewindBase):
 		        "BEGIN; DELETE FROM o_test WHERE id = 1001; ROLLBACK;",
 		        "INSERT INTO o_test VALUES ('target', 'q', 0, 5001, 5001)"
 		    ], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	TRUNCATE_SETUP = ROWS_SETUP + """
+        CREATE TABLE o_truncated (id int PRIMARY KEY, val text) USING orioledb;
+        INSERT INTO o_truncated VALUES (1, 'original'), (2, 'original');
+        CREATE INDEX o_truncated_val ON o_truncated (val);
+    """
+
+	def test_pg_rewind_skips_scans_on_other_table_after_truncate(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		        "DELETE FROM o_truncated WHERE id = 1",
+		        "TRUNCATE o_truncated",
+		        "INSERT INTO o_truncated VALUES (3, 'target')"
+		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS + [
+		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
+		    ], tables=('o_test', 'o_truncated'))
+
+	def test_pg_rewind_keeps_global_scan_after_other_ddl(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		        "TRUNCATE o_truncated",
+		        "ALTER TABLE o_truncated ADD COLUMN extra int"
+		    ] + self.target_deletes_sql(), [], self.ROWS_SCANS,
+		    tables=('o_test', 'o_truncated'))
+
+	def test_pg_rewind_skips_other_scans_after_rolled_back_truncate(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
+		        "DELETE FROM o_truncated WHERE id = 1",
+		        "BEGIN; SAVEPOINT before_truncate; TRUNCATE o_truncated; "
+		        "ROLLBACK TO before_truncate; COMMIT;"
+		    ] + self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS + [
+		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
+		    ], tables=('o_test', 'o_truncated'))
 
 	def test_pg_rewind_skips_scan_after_updates_and_deletes(self):
 		"""
