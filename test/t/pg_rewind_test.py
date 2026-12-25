@@ -989,6 +989,27 @@ class PgRewindTest(PgRewindBase):
 				self.catchup_orioledb(master)
 				self.assert_same_tables(master, replica)
 
+	def test_pg_rewind_keys_far_apart(self):
+		"""
+        The source finds the rows of the target's keys with a new descent of
+        the tree when the next key is far from the previous one, with or
+        without a row of its own there, and steps to a near one.
+        """
+		replica_sql = [
+		    "DELETE FROM o_test WHERE id IN (1500, 2999);"
+		    "UPDATE o_test SET val = 'replica' WHERE id IN (100, 2000);"
+		    "INSERT INTO o_test VALUES (6000, 'replica', 'x');"
+		]
+		master_sql = [
+		    "UPDATE o_test SET val = 'master'"
+		    "    WHERE id IN (1, 100, 101, 1500, 2999, 3000);"
+		    "DELETE FROM o_test WHERE id IN (700, 2000);"
+		    "INSERT INTO o_test VALUES (5000, 'master', 'x'),"
+		    "    (5001, 'master', 'x'), (9000, 'master', 'x');"
+		]
+		self.check_diverged_rows(self.create_table_sql('o_test', 3000),
+		                         replica_sql, master_sql)
+
 	def test_pg_rewind_non_leading_primary_key(self):
 		"""
         The primary key is not the leading columns of the table: the source
