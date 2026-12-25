@@ -709,6 +709,34 @@ class PgRewindSysTreesTest(PgRewindBase):
 
 	DDL_SETUP = "CREATE INDEX o_test_val_idx ON o_test (val);"
 	DDL_SOURCE_DML = "UPDATE o_test SET val = 'replica' WHERE id % 100 = 0"
+	DDL_TARGET_DML = ("UPDATE o_test SET val = 'master' WHERE id % 100 = 1;"
+	                  "DELETE FROM o_test WHERE id % 100 = 2;")
+
+	def test_pg_rewind_sys_trees_opclass_after_common_checkpoint(self):
+		"""
+        The table, the first of the database, is created after the last
+        common checkpoint: its opclasses are cached after it too.  The rewind
+        applies rows before the replay reaches those entries.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                    CHECKPOINT;
+                """)
+				master.safe_psql(self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				replica.safe_psql(self.DDL_SOURCE_DML)
+				master.safe_psql(self.DDL_TARGET_DML)
+				self.rewind_and_follow(master, replica)
+				self.assert_same_tables(master, replica)
 
 	def check_replica_identity_full_toast(self, target_sql):
 		"""
