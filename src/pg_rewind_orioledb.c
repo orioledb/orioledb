@@ -43,6 +43,7 @@
 #include "common/file_perm.h"
 #include "common/hashfn.h"
 #include "common/logging.h"
+#include "common/relpath.h"
 #include "fe_utils/archive.h"
 #include "fe_utils/string_utils.h"
 #include "fmgr.h"
@@ -639,14 +640,207 @@ send_tree(PGconn *connection, const char *schema, OrioledbTree *tree)
 	pfree(keys.data);
 }
 
+typedef struct TargetTree
+{
+	uint32		datoid;
+	uint32		relnode;
+} TargetTree;
+
+typedef struct TargetTrees
+{
+	TargetTree *trees;
+	size_t		ntrees;
+	size_t		allocated;
+} TargetTrees;
+
+static int
+target_tree_cmp(const void *a, const void *b)
+{
+	const TargetTree *ta = (const TargetTree *) a;
+	const TargetTree *tb = (const TargetTree *) b;
+
+	if (ta->datoid != tb->datoid)
+		return ta->datoid < tb->datoid ? -1 : 1;
+	if (ta->relnode != tb->relnode)
+		return ta->relnode < tb->relnode ? -1 : 1;
+	return 0;
+}
+
+/* Parses a decimal OID that starts the name, or returns false */
+static bool
+parse_name_oid(const char *name, uint32 *oid, char **end)
+{
+	unsigned long value;
+
+	if (*name < '0' || *name > '9')
+		return false;
+	errno = 0;
+	value = strtoul(name, end, 10);
+	if (errno != 0 || value == 0 || value > PG_UINT32_MAX)
+		return false;
+	*oid = (uint32) value;
+	return true;
+}
+
+/*
+ * Adds the trees that have files in prefix/<datoid>/: a tree's files are
+ * named by its relnode, followed by '.', '-' or nothing.
+ */
+static void
+collect_target_trees(const char *prefix, TargetTrees *result)
+{
+	DIR		   *dir;
+	struct dirent *de;
+
+	dir = opendir(prefix);
+	if (dir == NULL)
+	{
+		if (errno == ENOENT)
+			return;
+		pg_fatal("could not open directory \"%s\": %m", prefix);
+	}
+	while (errno = 0, (de = readdir(dir)) != NULL)
+	{
+		char		path[MAXPGPATH];
+		uint32		datoid;
+		char	   *end;
+		DIR		   *dbdir;
+		struct dirent *file;
+
+		if (!parse_name_oid(de->d_name, &datoid, &end) || *end != '\0')
+			continue;
+		snprintf(path, sizeof(path), "%s/%s", prefix, de->d_name);
+		dbdir = opendir(path);
+		if (dbdir == NULL)
+		{
+			if (errno == ENOTDIR || errno == ENOENT)
+				continue;
+			pg_fatal("could not open directory \"%s\": %m", path);
+		}
+		while (errno = 0, (file = readdir(dbdir)) != NULL)
+		{
+			uint32		relnode;
+
+			if (!parse_name_oid(file->d_name, &relnode, &end) ||
+				(*end != '\0' && *end != '.' && *end != '-'))
+				continue;
+			if (result->ntrees == result->allocated)
+			{
+				result->allocated = result->allocated ? result->allocated * 2 : 64;
+				result->trees = pg_realloc(result->trees,
+										   sizeof(TargetTree) * result->allocated);
+			}
+			result->trees[result->ntrees].datoid = datoid;
+			result->trees[result->ntrees].relnode = relnode;
+			result->ntrees++;
+		}
+		if (errno != 0)
+			pg_fatal("could not read directory \"%s\": %m", path);
+		closedir(dbdir);
+	}
+	if (errno != 0)
+		pg_fatal("could not read directory \"%s\": %m", prefix);
+	closedir(dir);
+}
+
+static void
+append_target_trees_header(StringInfo data, OrioledbKeyMap *map)
+{
+	uint64		since = pg_hton64(map->chkptredo);
+
+	appendBinaryStringInfoNT(data, (const char *) &since, sizeof(since));
+}
+
+/*
+ * Sends the trees the target has files of, see REWIND_TARGET_TREES_TYPE.
+ * The target shut down cleanly, so every tree it has is checkpointed to its
+ * files.  The trees the target created after the divergence point are left
+ * out: it removes them, see mark_target_created().
+ */
+static void
+send_target_trees(PGconn *connection, const char *schema,
+				  OrioledbKeyMap *map, const char *datadir)
+{
+	OrioledbTreeKey row = {.type = REWIND_TARGET_TREES_TYPE};
+	TargetTrees trees = {0};
+	StringInfoData data;
+	char		path[MAXPGPATH];
+	DIR		   *dir;
+	struct dirent *de;
+	uint32		nrows = 0;
+	uint32		total = 0;
+	size_t		i;
+
+	snprintf(path, sizeof(path), "%s/orioledb_data", datadir);
+	collect_target_trees(path, &trees);
+
+	snprintf(path, sizeof(path), "%s/pg_tblspc", datadir);
+	dir = opendir(path);
+	if (dir == NULL)
+		pg_fatal("could not open directory \"%s\": %m", path);
+	while (errno = 0, (de = readdir(dir)) != NULL)
+	{
+		char		prefix[MAXPGPATH];
+		uint32		spcoid;
+		char	   *end;
+
+		if (!parse_name_oid(de->d_name, &spcoid, &end) || *end != '\0')
+			continue;
+		snprintf(prefix, sizeof(prefix), "%s/%s/%s/orioledb_data", path,
+				 de->d_name, TABLESPACE_VERSION_DIRECTORY);
+		collect_target_trees(prefix, &trees);
+	}
+	if (errno != 0)
+		pg_fatal("could not read directory \"%s\": %m", path);
+	closedir(dir);
+
+	if (trees.ntrees > 0)
+		qsort(trees.trees, trees.ntrees, sizeof(TargetTree), target_tree_cmp);
+
+	initStringInfo(&data);
+	for (i = 0; i < trees.ntrees; i++)
+	{
+		TargetTree *tree = &trees.trees[i];
+		bool		created = false;
+		int			k;
+
+		if (i > 0 && target_tree_cmp(tree, &trees.trees[i - 1]) == 0)
+			continue;
+		for (k = 0; k < map->ncreated && !created; k++)
+			created = map->created[k].datoid == tree->datoid &&
+				map->created[k].relnode == tree->relnode;
+		if (created)
+			continue;
+		if (data.len + 2 * sizeof(uint32) > REWIND_KEYS_ROW_SIZE)
+		{
+			send_key_row(connection, schema, &row, nrows, &data);
+			resetStringInfo(&data);
+			nrows = 0;
+		}
+		if (data.len == 0)
+			append_target_trees_header(&data, map);
+		appendHton32StringInfo(&data, tree->datoid);
+		appendHton32StringInfo(&data, tree->relnode);
+		nrows++;
+		total++;
+	}
+	if (data.len == 0)
+		append_target_trees_header(&data, map);
+	pg_log_debug("the target has the files of %u trees", total);
+	send_key_row(connection, schema, &row, nrows, &data);
+	pfree(data.data);
+	pg_free(trees.trees);
+}
+
 /* Sends the keys of the map to the source */
 static void
 libpq_send_key_map(PGconn *connection, const char *schema,
-				   OrioledbKeyMap *map)
+				   OrioledbKeyMap *map, const char *datadir)
 {
 	int			i;
 
 	send_source_oxids(connection, schema, map);
+	send_target_trees(connection, schema, map, datadir);
 	for (i = 0; i < map->ntrees; i++)
 		send_tree(connection, schema, &map->trees[i]);
 }
@@ -951,7 +1145,7 @@ orioledb_process_row_map(OrioledbKeyMap *orioledb_map, const char *datadir,
 	mark_target_indices(orioledb_map);
 
 	pg_log_debug("Sending the target's keys to source");
-	libpq_send_key_map(conn, schema, orioledb_map);
+	libpq_send_key_map(conn, schema, orioledb_map, datadir);
 
 	/*
 	 * Write the file under a temporary name and rename it, so that the target

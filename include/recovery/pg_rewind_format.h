@@ -63,6 +63,15 @@
 #define REWIND_CHECK_OXIDS_TYPE  (-1)
 
 /*
+ * Control rows before the tree rows that list the trees the target has files
+ * of: each starts with the redo pointer of the last common checkpoint
+ * (uint64), then (datoid, relnode) pairs.  The source sends the whole of each
+ * of its trees the target does not have, and its system cache entries added
+ * since that redo pointer.
+ */
+#define REWIND_TARGET_TREES_TYPE (-2)
+
+/*
  * The promotion key action byte. Previously 0 meant any action other than
  * delete. Only a user table's primary insert can establish insert-only undo.
  */

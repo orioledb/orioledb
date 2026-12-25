@@ -23,6 +23,8 @@
 #include "btree/iterator.h"
 #include "btree/page_chunks.h"
 #include "btree/page_state.h"
+#include "catalog/o_indices.h"
+#include "catalog/o_sys_cache.h"
 #include "catalog/o_tables.h"
 #include "catalog/sys_trees.h"
 #include "checkpoint/control.h"
@@ -319,6 +321,331 @@ check_rewind_source_oxids(int32 count, const char *data, uint32 len)
 					 errmsg("OrioleDB rewind source transaction " UINT64_FORMAT " is still in progress", oxid),
 					 errhint("Finish the transaction on the source, then retry pg_rewind.")));
 	}
+}
+
+/*
+ * The trees the target has files of, see REWIND_TARGET_TREES_TYPE.  NULL if
+ * the plugin sent none.  Kept until orioledb_pg_rewind_new_row_versions().
+ */
+typedef struct RewindTreeId
+{
+	Oid			datoid;
+	Oid			relnode;
+} RewindTreeId;
+
+static HTAB *rewind_target_trees = NULL;
+
+/* The redo pointer of the last common checkpoint, sent with the tree list */
+static XLogRecPtr rewind_since_lsn = InvalidXLogRecPtr;
+
+static void
+add_rewind_target_trees(int32 count, const char *data, uint32 len)
+{
+	int32		i;
+	uint64		since;
+
+	if (count < 0 ||
+		(uint64) count * 2 * sizeof(uint32) + sizeof(since) != len)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid OrioleDB rewind target tree list")));
+	memcpy(&since, data, sizeof(since));
+	rewind_since_lsn = pg_ntoh64(since);
+	data += sizeof(since);
+	if (rewind_target_trees == NULL)
+	{
+		HASHCTL		ctl = {0};
+
+		ctl.keysize = sizeof(RewindTreeId);
+		ctl.entrysize = sizeof(RewindTreeId);
+		ctl.hcxt = TopMemoryContext;
+		rewind_target_trees = hash_create("orioledb rewind target trees",
+										  Max(count, 64), &ctl,
+										  HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+	for (i = 0; i < count; i++)
+	{
+		uint32		values[2];
+		RewindTreeId id;
+
+		memcpy(values, data + (size_t) i * sizeof(values), sizeof(values));
+		id.datoid = pg_ntoh32(values[0]);
+		id.relnode = pg_ntoh32(values[1]);
+		(void) hash_search(rewind_target_trees, &id, HASH_ENTER, NULL);
+	}
+}
+
+/* Whether the target lacks the tree; false if it sent no list */
+static bool
+rewind_target_lacks_tree(ORelOids oids)
+{
+	RewindTreeId id = {oids.datoid, oids.relnode};
+
+	if (rewind_target_trees == NULL || !ORelOidsIsValid(oids))
+		return false;
+	return hash_search(rewind_target_trees, &id, HASH_FIND, NULL) == NULL;
+}
+
+/*
+ * The definitions the source adds to the answer.  The rows of a table are the
+ * source's current ones, so the target needs the source's current definition
+ * of the table and of each of its trees to apply them.  A tree the source has
+ * and the target does not (made after the last common checkpoint: a new
+ * index, a rewritten table) cannot be rebuilt by the target's replay, which
+ * has no such tree to start from: the source sends it whole, see
+ * append_revived_tree().
+ */
+typedef struct RewindDefinitions
+{
+	/* the tables whose current entry goes to SYS_TREES_O_TABLES */
+	ORelOids   *tables;
+	uint32		ntables;
+	uint32		tables_allocated;
+	/* the index entries to add to SYS_TREES_O_INDICES */
+	OIndexChunkKey *indices;
+	uint8	   *index_flags;
+	uint32		nindices;
+	uint32		indices_allocated;
+	/* the system trees answered, see finish_definition_trees_before() */
+	bool		done[SYS_TREES_NUM + 1];
+	/* outlives the trees, whose keys are freed as each is done */
+	MemoryContext cxt;
+} RewindDefinitions;
+
+static RewindDefinitions rewind_defs;
+
+static void
+rewind_defs_add_table(ORelOids oids)
+{
+	uint32		i;
+
+	for (i = 0; i < rewind_defs.ntables; i++)
+		if (ORelOidsIsEqual(rewind_defs.tables[i], oids))
+			return;
+	if (rewind_defs.ntables == rewind_defs.tables_allocated)
+	{
+		rewind_defs.tables_allocated = rewind_defs.tables_allocated ?
+			rewind_defs.tables_allocated * 2 : 16;
+		rewind_defs.tables = rewind_defs.tables ?
+			repalloc(rewind_defs.tables,
+					 sizeof(ORelOids) * rewind_defs.tables_allocated) :
+			MemoryContextAlloc(rewind_defs.cxt,
+							   sizeof(ORelOids) * rewind_defs.tables_allocated);
+	}
+	rewind_defs.tables[rewind_defs.ntables++] = oids;
+}
+
+static void
+rewind_defs_add_index(OIndexType type, ORelOids oids, uint32 version)
+{
+	OIndexChunkKey key;
+
+	if (!ORelOidsIsValid(oids))
+		return;
+	if (rewind_defs.nindices == rewind_defs.indices_allocated)
+	{
+		rewind_defs.indices_allocated = rewind_defs.indices_allocated ?
+			rewind_defs.indices_allocated * 2 : 16;
+		rewind_defs.indices = rewind_defs.indices ?
+			repalloc(rewind_defs.indices,
+					 sizeof(OIndexChunkKey) * rewind_defs.indices_allocated) :
+			MemoryContextAlloc(rewind_defs.cxt, sizeof(OIndexChunkKey) *
+							   rewind_defs.indices_allocated);
+		rewind_defs.index_flags = rewind_defs.index_flags ?
+			repalloc(rewind_defs.index_flags, rewind_defs.indices_allocated) :
+			MemoryContextAlloc(rewind_defs.cxt, rewind_defs.indices_allocated);
+	}
+	memset(&key, 0, sizeof(key));
+	key.type = type;
+	key.oids = oids;
+	key.chunknum = 0;
+	key.version = version;
+	rewind_defs.indices[rewind_defs.nindices] = key;
+	rewind_defs.index_flags[rewind_defs.nindices] =
+		rewind_target_lacks_tree(oids) ? REWIND_KEY_INDEX_GONE : 0;
+	rewind_defs.nindices++;
+}
+
+static void
+lacking_tree_callback(OIndexType type, ORelOids treeOids, ORelOids tableOids,
+					  void *arg)
+{
+	if (rewind_target_lacks_tree(treeOids))
+		rewind_defs_add_table(tableOids);
+}
+
+/* Finds the tables with a tree the target lacks */
+static void
+rewind_defs_start(MemoryContext cxt)
+{
+	memset(&rewind_defs, 0, sizeof(rewind_defs));
+	rewind_defs.cxt = cxt;
+	if (rewind_target_trees != NULL)
+		o_indices_foreach_oids(lacking_tree_callback, NULL);
+}
+
+static void
+tree_append_key(TreeKeys *tree, KeyArrayElement *key)
+{
+	if (tree->nkeys == tree->allocated)
+	{
+		tree->allocated = tree->allocated ? tree->allocated * 2 : 64;
+		tree->keys = tree->keys ?
+			repalloc_huge(tree->keys,
+						  sizeof(KeyArrayElement *) * tree->allocated) :
+			palloc_extended(sizeof(KeyArrayElement *) * tree->allocated,
+							MCXT_ALLOC_HUGE);
+	}
+	tree->keys[tree->nkeys++] = key;
+}
+
+/*
+ * Adds to the keys of SYS_TREES_O_TABLES the current entry of every table it
+ * has keys of or that has a tree the target lacks, and remembers the entries
+ * of their trees for SYS_TREES_O_INDICES.  Temporary and unlogged tables are
+ * not rewound.
+ */
+static void
+add_definition_table_keys(TreeKeys *tree)
+{
+	uint32		nkeys = tree->nkeys;
+	uint32		i;
+
+	for (i = 0; i < nkeys; i++)
+		rewind_defs_add_table(((OTableChunkKey *) tree->keys[i]->data)->oids);
+
+	for (i = 0; i < rewind_defs.ntables; i++)
+	{
+		OTable	   *table = o_tables_get(rewind_defs.tables[i]);
+		OTableChunkKey key;
+		int			ix;
+
+		if (table == NULL)
+			continue;
+		if (table->persistence != RELPERSISTENCE_PERMANENT)
+		{
+			o_table_free(table);
+			continue;
+		}
+		memset(&key, 0, sizeof(key));
+		key.oids = table->oids;
+		key.chunknum = 0;
+		key.version = table->version;
+		tree_append_key(tree, make_key_element(0, 0, (Pointer) &key,
+											   sizeof(key)));
+
+		if (!table->has_primary)
+			rewind_defs_add_index(oIndexPrimary, table->oids,
+								  table->primary_ixversion);
+		for (ix = 0; ix < table->nindices; ix++)
+			rewind_defs_add_index(table->indices[ix].type,
+								  table->indices[ix].oids,
+								  table->indices[ix].version);
+		rewind_defs_add_index(oIndexToast, table->toast_oids,
+							  table->toast_ixversion);
+		rewind_defs_add_index(oIndexBridge, table->bridge_oids,
+							  table->bridge_ixversion);
+		o_table_free(table);
+	}
+	rewind_defs.done[SYS_TREES_O_TABLES] = true;
+}
+
+/* Adds the index entries add_definition_table_keys() remembered */
+static void
+add_definition_index_keys(TreeKeys *tree)
+{
+	uint32		i;
+
+	for (i = 0; i < rewind_defs.nindices; i++)
+		tree_append_key(tree, make_key_element(rewind_defs.index_flags[i], 0,
+											   (Pointer) &rewind_defs.indices[i],
+											   sizeof(OIndexChunkKey)));
+	rewind_defs.done[SYS_TREES_O_INDICES] = true;
+}
+
+/*
+ * The system caches, and whether their entries are split into TOAST chunks.
+ * The source's definitions may name objects the source cached after the last
+ * common checkpoint.
+ */
+static const struct
+{
+	int			num;
+	bool		is_toast;
+}			rewind_sys_caches[] =
+
+{
+	{SYS_TREES_OPCLASS_CACHE, false},
+	{SYS_TREES_ENUM_CACHE, false},
+	{SYS_TREES_ENUMOID_CACHE, false},
+	{SYS_TREES_RANGE_CACHE, false},
+	{SYS_TREES_CLASS_CACHE, true},
+	{SYS_TREES_PROC_CACHE, true},
+	{SYS_TREES_TYPE_CACHE, false},
+	{SYS_TREES_AGG_CACHE, true},
+	{SYS_TREES_OPER_CACHE, false},
+	{SYS_TREES_AMOP_CACHE, false},
+	{SYS_TREES_AMPROC_CACHE, false},
+	{SYS_TREES_COLLATION_CACHE, true},
+	{SYS_TREES_DATABASE_CACHE, true},
+	{SYS_TREES_AMOP_STRAT_CACHE, false},
+	{SYS_TREES_MULTIRANGE_CACHE, false},
+};
+
+
+static int
+rewind_sys_cache_index(int sys_tree_num)
+{
+	int			i;
+
+	for (i = 0; i < lengthof(rewind_sys_caches); i++)
+		if (rewind_sys_caches[i].num == sys_tree_num)
+			return i;
+	return -1;
+}
+
+/*
+ * Adds the keys of the entries of a system cache that the source added since
+ * the last common checkpoint.  Entries are never changed in place but added
+ * with the lsn they are valid from, so these are all the target may lack.
+ * The target's own ones are keyed by its WAL already.
+ */
+static void
+add_sys_cache_keys(TreeKeys *tree, int cache)
+{
+	BTreeIterator *iter;
+	OTuple		tup;
+
+	rewind_defs.done[tree->sys_tree_num] = true;
+	if (rewind_target_trees == NULL)
+		return;
+
+	iter = o_btree_iterator_create(tree->td, NULL, BTreeKeyNone,
+								   &o_non_deleted_snapshot,
+								   ForwardScanDirection);
+	while (!O_TUPLE_IS_NULL(tup = o_btree_iterator_fetch(iter, NULL, NULL,
+														 BTreeKeyNone, true,
+														 NULL)))
+	{
+		OSysCacheKey *key = rewind_sys_caches[cache].is_toast ?
+			&((OSysCacheToastChunkKey *) tup.data)->sys_cache_key :
+			(OSysCacheKey *) tup.data;
+
+		if (key->common.lsn >= rewind_since_lsn)
+		{
+			bool		allocated = false;
+			OTuple		k = o_btree_tuple_make_key(tree->td, tup, NULL, true,
+												   &allocated);
+
+			tree_append_key(tree,
+							make_key_element(0, k.formatFlags, k.data,
+											 o_btree_len(tree->td, k,
+														 OKeyLength)));
+			if (allocated)
+				pfree(k.data);
+		}
+		pfree(tup.data);
+	}
+	btree_iterator_free(iter);
 }
 
 /* Appends the nkeys keys of a row of the target's keys to tree.  */
@@ -1049,6 +1376,20 @@ finish_tree(RewindOutput *out, TreeKeys *tree)
 		 UINT64_FORMAT " received", tree->oids.datoid, tree->oids.reloid,
 		 tree->oids.relnode, tree->nkeys, tree->nreceived);
 
+	if (sys_tree_num == SYS_TREES_O_TABLES)
+		add_definition_table_keys(tree);
+	else if (sys_tree_num == SYS_TREES_O_INDICES)
+		add_definition_index_keys(tree);
+	else if (rewind_sys_cache_index(sys_tree_num) >= 0)
+		add_sys_cache_keys(tree, rewind_sys_cache_index(sys_tree_num));
+	tree->nkeys = sort_key_array(tree->keys, tree->nkeys);
+	if (tree->nkeys == 0)
+	{
+		/* only a tree finish_definition_tree() made can be left with none */
+		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
+		return;
+	}
+
 	if (sys_tree_num == SYS_TREES_O_TABLES ||
 		sys_tree_num == SYS_TREES_O_INDICES)
 	{
@@ -1079,6 +1420,45 @@ finish_tree(RewindOutput *out, TreeKeys *tree)
 		appendStringInfoChar(str, REWIND_LIST_END);
 	}
 	rewind_output_flush(out, false);
+}
+
+/*
+ * Answers for a system tree the target sent no keys of: the source may have
+ * entries to add to it, see RewindDefinitions and add_sys_cache_keys().
+ */
+static void
+finish_definition_tree(RewindOutput *out, int sys_tree_num)
+{
+	TreeKeys	tree = {0};
+
+	tree.oids.datoid = SYS_TREES_DATOID;
+	tree.oids.reloid = sys_tree_num;
+	tree.oids.relnode = sys_tree_num;
+	tree.ix_type = oIndexPrimary;
+	start_tree(out, &tree);
+	finish_tree(out, &tree);
+}
+
+/*
+ * The trees come in the plugin's order, the system trees first by number.
+ * Before the tree of oids (NULL at the end), answer for the system trees the
+ * target sent no keys of but the source may have entries to add to.
+ */
+static void
+finish_definition_trees_before(RewindOutput *out, ORelOids *oids)
+{
+	int			num;
+
+	for (num = 1; num <= SYS_TREES_NUM; num++)
+	{
+		if (rewind_defs.done[num] ||
+			(num != SYS_TREES_O_TABLES && num != SYS_TREES_O_INDICES &&
+			 rewind_sys_cache_index(num) < 0))
+			continue;
+		if (oids != NULL && IS_SYS_TREE_OIDS(*oids) && oids->relnode <= num)
+			break;
+		finish_definition_tree(out, num);
+	}
 }
 
 /*
@@ -1153,6 +1533,14 @@ orioledb_pg_rewind_add_keys(PG_FUNCTION_ARGS)
 		check_rewind_source_oxids(row.nkeys, VARDATA_ANY(keys), row.len);
 		PG_RETURN_VOID();
 	}
+	if (row.ix_type == REWIND_TARGET_TREES_TYPE)
+	{
+		if (rewind_target_keys_size > 0)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("OrioleDB rewind target tree list must precede tree keys")));
+		add_rewind_target_trees(row.nkeys, VARDATA_ANY(keys), row.len);
+		PG_RETURN_VOID();
+	}
 
 	if (row.ix_type < oIndexInvalid || row.ix_type > oIndexExclusion)
 		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
@@ -1220,6 +1608,7 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 
 	PG_TRY();
 	{
+		rewind_defs_start(oldcxt);
 		while (true)
 		{
 			RewindKeysRow row = {0};
@@ -1243,6 +1632,8 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 				MemoryContextReset(tree_cxt);
 				memset(&tree, 0, sizeof(tree));
 			}
+			if (!tree.started)
+				finish_definition_trees_before(&out, has_row ? &row.oids : NULL);
 			if (!has_row)
 				break;
 
@@ -1267,6 +1658,9 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 	PG_FINALLY();
 	{
 		close_target_keys();
+		if (rewind_target_trees)
+			hash_destroy(rewind_target_trees);
+		rewind_target_trees = NULL;
 	}
 	PG_END_TRY();
 	MemoryContextSwitchTo(oldcxt);
@@ -2631,6 +3025,13 @@ static void
 replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 					off_t end, bool insert_pass, HTAB *scan_hints)
 {
+	/*
+	 * Where the revived trees are, see finish_tree().  They are applied once
+	 * all the system trees are, the system caches included: the definitions
+	 * of their trees may need the source's entries.
+	 */
+	off_t		revived_offset = -1;
+
 	while (offset < end)
 	{
 		OIndexType	ix_type;
@@ -2651,6 +3052,12 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		cur_oids.reloid = rewind_file_read_u32(rewind_file, &offset, "tree header");
 		cur_oids.relnode = rewind_file_read_u32(rewind_file, &offset, "tree header");
 		cur_oids.spcoid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		if (revived_offset >= 0 && !IS_SYS_TREE_OIDS(cur_oids))
+		{
+			replay_revived_indices(rewind_file, read_buf, &revived_offset,
+								   true);
+			revived_offset = -1;
+		}
 		found = rewind_file_read_u8(rewind_file, &offset, "tree header");
 		if (!found)
 			continue;
@@ -2661,6 +3068,12 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		nkeys = rewind_file_read_u32(rewind_file, &offset, "number of rows");
 
 		sys_tree_num = fill_descrs(cur_oids, ix_type, &descr, &indexDescr);
+		if (sys_tree_num < 0 && indexDescr == NULL)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("tree (%u, %u, %u) of rewind file %s has no "
+								   "definition", cur_oids.datoid,
+								   cur_oids.reloid, cur_oids.relnode,
+								   FilePathName(rewind_file))));
 
 		/*
 		 * Only read the rows of a revived tree.  A table whose primary index
@@ -2768,9 +3181,14 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 
 		bms_free(indexes_needing_scan);
 		if (sys_tree_num == SYS_TREES_O_INDICES)
-			replay_revived_indices(rewind_file, read_buf, &offset,
-								   !insert_pass);
+		{
+			if (!insert_pass)
+				revived_offset = offset;
+			replay_revived_indices(rewind_file, read_buf, &offset, false);
+		}
 	}
+	if (revived_offset >= 0)
+		replay_revived_indices(rewind_file, read_buf, &revived_offset, true);
 	if (offset != end)
 		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
 						errmsg("rewind file %s ends in the middle of a tree",

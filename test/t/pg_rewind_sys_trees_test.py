@@ -712,6 +712,7 @@ class PgRewindSysTreesTest(PgRewindBase):
 	DDL_TARGET_DML = ("UPDATE o_test SET val = 'master' WHERE id % 100 = 1;"
 	                  "DELETE FROM o_test WHERE id % 100 = 2;")
 	DDL_CREATE_PAD_IDX = "CREATE INDEX o_test_pad_idx ON o_test (pad)"
+	DDL_ADD_COLUMN = "ALTER TABLE o_test ADD COLUMN x integer"
 
 	def ddl_scans(self, node):
 		con = node.connect()
@@ -745,6 +746,81 @@ class PgRewindSysTreesTest(PgRewindBase):
 						                 f"{name} scan on port {node.port}")
 				if after_rewind:
 					after_rewind(master, replica)
+
+	def test_pg_rewind_sys_trees_source_create_index(self):
+		"""
+        The source builds an index after the divergence point.  The target
+        has no tree of it, and its replay does not build one before it is
+        consistent: the source sends the whole tree.
+        """
+		self.check_ddl_rewind([self.DDL_CREATE_PAD_IDX, self.DDL_SOURCE_DML],
+		                      ["SELECT 1"])
+
+	def test_pg_rewind_sys_trees_source_reindex_index(self):
+		self.check_ddl_rewind(
+		    ["REINDEX INDEX o_test_val_idx", self.DDL_SOURCE_DML],
+		    [self.DDL_TARGET_DML])
+
+	def test_pg_rewind_sys_trees_source_reindex_table(self):
+		self.check_ddl_rewind(["REINDEX TABLE o_test", self.DDL_SOURCE_DML],
+		                      [self.DDL_TARGET_DML])
+
+	def test_pg_rewind_sys_trees_source_alter_type(self):
+		"""
+        A rewrite of the table on the source: the rewound master must stay
+        writable once promoted.
+        """
+
+		def promote_and_update(master, replica):
+			replica.stop()
+			master.promote()
+			master.safe_psql("UPDATE o_test SET val = 'after' "
+			                 "WHERE id % 10 = 3")
+			self.check_scans_agree(
+			    master,
+			    ["SELECT id, val FROM o_test WHERE val >= '' ORDER BY id"])
+
+		self.check_ddl_rewind([
+		    "ALTER TABLE o_test ALTER COLUMN pad TYPE varchar(100)",
+		    self.DDL_SOURCE_DML
+		], [self.DDL_TARGET_DML], promote_and_update)
+
+	def test_pg_rewind_sys_trees_source_new_table_index(self):
+		"""
+        A table the source created and indexed after the divergence point.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica, self.create_table_sql('o_test', 10), [
+				        self.create_table_sql('o_new', 500) +
+				        "CREATE INDEX o_new_val_idx ON o_new (val);"
+				        "UPDATE o_new SET val = 'v' || id WHERE id % 7 = 0;"
+				    ], ["UPDATE o_test SET val = 'master'"])
+				self.assert_same_tables(master, replica, ('o_test', 'o_new'))
+				self.check_scans_agree(
+				    master,
+				    ["SELECT id FROM o_new WHERE val >= 'v' ORDER BY id"])
+
+	def test_pg_rewind_sys_trees_both_create_index(self):
+		"""
+        Both nodes run the same migration: each side's table entry has its
+        own index.  The target applies the source's rows with the source's
+        definition.
+        """
+		self.check_ddl_rewind([self.DDL_CREATE_PAD_IDX, self.DDL_SOURCE_DML],
+		                      [self.DDL_CREATE_PAD_IDX, self.DDL_TARGET_DML])
+
+	def test_pg_rewind_sys_trees_target_index_source_column(self):
+		self.check_ddl_rewind([self.DDL_ADD_COLUMN, self.DDL_SOURCE_DML],
+		                      [self.DDL_CREATE_PAD_IDX, self.DDL_TARGET_DML])
+
+	def test_pg_rewind_sys_trees_target_drop_index_source_column(self):
+		self.check_ddl_rewind(
+		    [self.DDL_ADD_COLUMN, self.DDL_SOURCE_DML],
+		    ["DROP INDEX o_test_val_idx", self.DDL_TARGET_DML])
 
 	def test_pg_rewind_sys_trees_opclass_after_common_checkpoint(self):
 		"""
