@@ -450,6 +450,23 @@ class PgRewindHorizonsTest(PgRewindBase):
 		self.check_skip_of_unaffected_indexes(self.ROWS_SETUP, same, [], [],
 		                                      [], self.ROWS_SCANS)
 
+	def test_pg_rewind_skips_scans_after_primary_key_changes(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [
+		        "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
+		        "UPDATE o_test SET id = 5002 WHERE id = 251"
+		    ], [], [
+		        "BEGIN; SAVEPOINT keep_key; UPDATE o_test SET id = 5003 "
+		        "WHERE id = 351; ROLLBACK TO keep_key; COMMIT;"
+		    ], self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_indexes_after_primary_key_reuse(self):
+		self.check_skip_of_unaffected_indexes(
+		    self.ROWS_SETUP, [
+		        "UPDATE o_test SET id = 5001, val = 'moved' WHERE id = 149",
+		        "UPDATE o_test SET id = 149, val = 'back' WHERE id = 5001"
+		    ], [], [], [], self.ROWS_SCANS)
+
 	def test_pg_rewind_walks_index_of_deleted_and_inserted_rows(self):
 		"""
         An insert of a row the target's WAL also deletes may have replaced the

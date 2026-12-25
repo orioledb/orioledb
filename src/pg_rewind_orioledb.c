@@ -2042,6 +2042,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 				bool		full = rec->relreplident == REPLICA_IDENTITY_FULL;
 				bool		table_row;
 				uint8		t1_flags;
+				uint8		t2_flags = full ? REWIND_KEY_TUPLE : 0;
 
 				if (!orioledb_map->fill_map)
 					break;
@@ -2057,8 +2058,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					 * cannot for the others: an update does not tell the old
 					 * values of the columns.
 					 */
-					if (table_row && rec->type != WAL_REC_INSERT &&
-						rec->type != WAL_REC_DELETE)
+					if (table_row && rec->type == WAL_REC_UPDATE)
 						orioledb_key_map_current_tree(orioledb_map)->unknown_changes = true;
 					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
 						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
@@ -2070,8 +2070,11 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 					REWIND_KEY_TUPLE : 0;
 				if (table_row && rec->type == WAL_REC_DELETE)
 					t1_flags |= REWIND_KEY_DELETED;
-				else if (table_row && rec->type == WAL_REC_INSERT)
+				else if (table_row && (rec->type == WAL_REC_INSERT ||
+									   rec->type == WAL_REC_REINSERT))
 					t1_flags |= REWIND_KEY_INSERTED;
+				if (table_row && rec->type == WAL_REC_REINSERT)
+					t2_flags |= REWIND_KEY_DELETED;
 				if (rec->type == WAL_REC_DELETE)
 					remember_deleted_index(orioledb_map,
 										   rec->u.modify.t1.data,
@@ -2087,7 +2090,7 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 															 rec->u.modify.t1.formatFlags));
 				if (rec->type == WAL_REC_REINSERT)
 					orioledb_key_map_add_key(orioledb_map,
-											 create_orioledb_key(full ? REWIND_KEY_TUPLE : 0,
+											 create_orioledb_key(t2_flags,
 																 rec->u.modify.len2,
 																 rec->u.modify.t2.data,
 																 rec->u.modify.t2.formatFlags));
