@@ -357,7 +357,7 @@ class PgRewindHorizonsTest(PgRewindBase):
                 CREATE INDEX o_test_toast_pred ON o_test (val)
                     WHERE length(big) > 100;
             """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
-		    [], self.ROWS_SCANS + [
+		    self.ROWS_INDEXES, self.ROWS_SCANS + [
 		        "SELECT id, val FROM o_test WHERE val < 'zz' AND length(big) > 100 ORDER BY id"
 		    ])
 
@@ -367,8 +367,24 @@ class PgRewindHorizonsTest(PgRewindBase):
 		    self.TOAST_DELETES_SETUP + """
                 CREATE INDEX o_test_toast_expr ON o_test ((length(big)));
             """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
-		    [], self.ROWS_SCANS + [
+		    self.ROWS_INDEXES, self.ROWS_SCANS + [
 		        "SELECT id FROM o_test WHERE length(big) > 100 ORDER BY id"
+		    ])
+
+	def test_pg_rewind_combines_index_scans_needed_by_different_deleted_rows(self):
+		"""Different deleted rows can need full scans of different indexes."""
+		self.check_skip_of_unaffected_indexes(
+		    self.TOAST_DELETES_SETUP + """
+                ALTER TABLE o_test ADD COLUMN other_big text;
+                UPDATE o_test SET other_big = big, big = NULL
+                    WHERE id BETWEEN 400 AND 700;
+                CREATE INDEX o_test_toast_pred ON o_test (val)
+                    WHERE length(big) > 100;
+                CREATE INDEX o_test_other_toast_expr ON o_test ((length(other_big)));
+            """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
+		    self.ROWS_INDEXES, self.ROWS_SCANS + [
+		        "SELECT id, val FROM o_test WHERE val < 'zz' AND length(big) > 100 ORDER BY id",
+		        "SELECT id FROM o_test WHERE length(other_big) > 100 ORDER BY id"
 		    ])
 
 	def test_pg_rewind_commit_after_checkpoint_with_open_trx(self):

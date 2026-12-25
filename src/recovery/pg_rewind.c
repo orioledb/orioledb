@@ -1261,6 +1261,9 @@ static OTuple rewind_deleted_row = {0};
 /* Set when a delete of a table row could not tell what the row was */
 static bool rewind_old_row_unknown = false;
 
+/* Indexes whose old keys the current rewind row cannot supply. */
+static Bitmapset *rewind_old_indexes_unknown = NULL;
+
 /*
  * Keeps the deleted row a delete met in a primary index during the first
  * pass, for rewind_take_deleted_row().  The caller holds the leaf page lock.
@@ -1316,50 +1319,38 @@ rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
  * attribute numbering of pull_varattnos(), including its whole-row bit.
  */
 static bool
-rewind_old_indexes_need_toast(OTableDescr *descr, const Bitmapset *toasted)
+rewind_old_index_needs_toast(OIndexDescr *index, const Bitmapset *toasted)
 {
-	OIndexDescr *primary = GET_PRIMARY(descr);
-	int			ix;
+	Bitmapset  *refs = NULL;
+	bool		needs_toast;
+	int			i;
 
-	if (bms_is_empty(toasted))
-		return false;
-	if (primary->bridging || primary->primaryIsCtid ||
-		primary->leafTupdesc->natts != descr->tupdesc->natts)
-		return true;
-
-	for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
+	for (i = 0; i < index->nonLeafTupdesc->natts; i++)
 	{
-		OIndexDescr *index = descr->indices[ix];
-		Bitmapset  *refs = NULL;
-		bool		needs_toast;
-		int			i;
+		AttrNumber	attnum = index->tableAttnums[i];
 
-		if (index->state != OINDEX_STATE_VALID || rewind_tree_revived(index->oids))
-			continue;
-
-		for (i = 0; i < index->nonLeafTupdesc->natts; i++)
-		{
-			AttrNumber	attnum = index->tableAttnums[i];
-
-			if (attnum > 0 && bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
-											toasted))
-				return true;
-		}
-
-		pull_varattnos((Node *) index->expressions, 1, &refs);
-		pull_varattnos((Node *) index->predicate, 1, &refs);
-		needs_toast = bms_is_member(-FirstLowInvalidHeapAttributeNumber, refs) ||
-			bms_overlap(refs, toasted);
-		bms_free(refs);
-		if (needs_toast)
+		if (attnum > 0 && bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
+										toasted))
 			return true;
 	}
-	return false;
+
+	pull_varattnos((Node *) index->expressions, 1, &refs);
+	pull_varattnos((Node *) index->predicate, 1, &refs);
+	needs_toast = bms_is_member(-FirstLowInvalidHeapAttributeNumber, refs) ||
+		bms_overlap(refs, toasted);
+	bms_free(refs);
+	return needs_toast;
+}
+
+bool
+rewind_deleted_row_index_needs_scan(int ix)
+{
+	return bms_is_member(ix, rewind_old_indexes_unknown);
 }
 
 /*
  * Gives the caller the deleted row its delete of a primary index tuple met,
- * if its secondary keys and predicate results can still be reconstructed.
+ * and records the indexes whose keys or predicate results cannot be recovered.
  */
 bool
 rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
@@ -1367,9 +1358,9 @@ rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
 	OIndexDescr *primary = GET_PRIMARY(descr);
 	OTupleReaderState reader;
 	Bitmapset  *toasted = NULL;
-	bool		needs_toast;
 	int			i;
 
+	Assert(rewind_old_indexes_unknown == NULL);
 	if (O_TUPLE_IS_NULL(rewind_deleted_row))
 	{
 		rewind_old_row_unknown = true;
@@ -1391,15 +1382,27 @@ rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
 			toasted = bms_add_member(toasted, i + 1 - FirstLowInvalidHeapAttributeNumber);
 	}
 
-	needs_toast = rewind_old_indexes_need_toast(descr, toasted);
-	bms_free(toasted);
-	if (needs_toast)
+	if (bms_is_empty(toasted))
+		return true;
+	if (primary->bridging || primary->primaryIsCtid ||
+		primary->leafTupdesc->natts != descr->tupdesc->natts)
 	{
+		bms_free(toasted);
 		pfree(row->data);
 		O_TUPLE_SET_NULL(*row);
 		rewind_old_row_unknown = true;
 		return false;
 	}
+
+	for (i = PrimaryIndexNumber + 1; i < descr->nIndices; i++)
+	{
+		OIndexDescr *index = descr->indices[i];
+
+		if (index->state == OINDEX_STATE_VALID && !rewind_tree_revived(index->oids) &&
+			rewind_old_index_needs_toast(index, toasted))
+			rewind_old_indexes_unknown = bms_add_member(rewind_old_indexes_unknown, i);
+	}
+	bms_free(toasted);
 	return true;
 }
 
@@ -2477,6 +2480,7 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		OIndexDescr *indexDescr = NULL;
 		RewindRowMode mode = REWIND_ROW_REPLACE;
 		bool		old_rows_known = true;
+		Bitmapset  *indexes_needing_scan = NULL;
 		uint32		nkeys;
 		uint32		i;
 
@@ -2547,10 +2551,16 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 									 row_found, mode);
 
 			/* See rewind_freeze_secondary() */
-			if ((row_flags & REWIND_ROW_TARGET_DELETED) &&
-				((row_flags & REWIND_ROW_TARGET_INSERTED) ||
-				 rewind_old_row_unknown))
-				old_rows_known = false;
+			if (row_flags & REWIND_ROW_TARGET_DELETED)
+			{
+				if ((row_flags & REWIND_ROW_TARGET_INSERTED) || rewind_old_row_unknown)
+					old_rows_known = false;
+				indexes_needing_scan = bms_join(indexes_needing_scan,
+												 rewind_old_indexes_unknown);
+			}
+			else
+				bms_free(rewind_old_indexes_unknown);
+			rewind_old_indexes_unknown = NULL;
 
 			/*
 			 * The TOAST chunks of the row, see append_row_toast().  The first
@@ -2574,7 +2584,8 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 			{
 				OIndexDescr *index = descr->indices[ix];
 
-				if (rewind_index_inputs_unchanged(index, changed))
+				if (!bms_is_member(ix, indexes_needing_scan) &&
+					rewind_index_inputs_unchanged(index, changed))
 					elog(DEBUG1, "orioledb rewind skipped secondary scan of %s",
 						 NameStr(index->name));
 				else
@@ -2582,6 +2593,7 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 			}
 		}
 
+		bms_free(indexes_needing_scan);
 		if (sys_tree_num == SYS_TREES_O_INDICES)
 			replay_revived_indices(rewind_file, read_buf, &offset,
 								   !insert_pass);
