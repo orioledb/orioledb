@@ -1842,6 +1842,7 @@ o_recovery_finish_hook(bool cleanup)
 				num_workers = recovery_idx_pool_size_guc ? recovery_pool_size_guc + 1 : recovery_pool_size_guc;
 	bool		recovery_single;
 	XLogRecPtr	rewind_switchpoint = InvalidXLogRecPtr;
+	OXid		rewind_xmin = InvalidOXid;
 
 	recovery_single = *recovery_single_process;
 
@@ -1852,6 +1853,9 @@ o_recovery_finish_hook(bool cleanup)
 	if (cleanup && ArchiveRecoveryRequested)
 	{
 		rewind_switchpoint = GetXLogReplayRecPtr(NULL);
+
+		/* Before recovery_finish() ends the transactions in progress */
+		rewind_xmin = pg_atomic_read_u64(&xid_meta->globalXmin);
 		rewind_keys_remove_parts();
 	}
 	pg_atomic_write_u64(recovery_rewind_keys_switchpoint, rewind_switchpoint);
@@ -1874,7 +1878,7 @@ o_recovery_finish_hook(bool cleanup)
 	update_proc_retain_undo_location(-1);
 	recovery_finish(-1);
 	if (XLogRecPtrIsValid(rewind_switchpoint))
-		rewind_keys_captured_all(rewind_switchpoint);
+		rewind_keys_captured_all(rewind_switchpoint, rewind_xmin);
 
 	if (!recovery_single)
 	{

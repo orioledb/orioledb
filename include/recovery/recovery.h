@@ -32,7 +32,7 @@ extern void rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action,
 extern void rewind_keys_start(int worker_id);
 extern void rewind_keys_remove_parts(void);
 extern void rewind_keys_finish_process(int worker_id);
-extern void rewind_keys_captured_all(XLogRecPtr switchpoint);
+extern void rewind_keys_captured_all(XLogRecPtr switchpoint, OXid xmin);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
 extern bool rewind_tree_revived(ORelOids oids);
 

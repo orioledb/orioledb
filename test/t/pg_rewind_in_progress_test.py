@@ -801,11 +801,11 @@ class PgRewindInProgressTest(PgRewindBase):
 					self.assertNotEqual(first_switchpoint, second_switchpoint)
 					self.assertEqual(
 					    second.execute(
-					        f"SELECT orioledb_pg_rewind_divergence_keys('{first_switchpoint}'::pg_lsn)"
+					        f"SELECT keys FROM orioledb_pg_rewind_divergence_keys('{first_switchpoint}'::pg_lsn)"
 					    )[0][0].tobytes(), first_keys)
 					self.assertIsNotNone(
 					    second.execute(
-					        f"SELECT orioledb_pg_rewind_divergence_keys('{second_switchpoint}'::pg_lsn)"
+					        f"SELECT keys FROM orioledb_pg_rewind_divergence_keys('{second_switchpoint}'::pg_lsn)"
 					    )[0][0])
 
 					second.safe_psql(f"""

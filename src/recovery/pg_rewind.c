@@ -1764,6 +1764,7 @@ static int	rewind_keys_worker_id = 0;
 static bool rewind_keys_failed = false;
 static bool rewind_keys_captured = false;
 static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
+static OXid rewind_keys_xmin = InvalidOXid;
 
 /*
  * A recovery process writes its keys to the ".tmp" file and renames it to
@@ -2006,16 +2007,17 @@ rewind_keys_finish_process(int worker_id)
  * switchpoint is the end of recovery.
  */
 void
-rewind_keys_captured_all(XLogRecPtr switchpoint)
+rewind_keys_captured_all(XLogRecPtr switchpoint, OXid xmin)
 {
 	rewind_keys_switchpoint = switchpoint;
+	rewind_keys_xmin = xmin;
 	rewind_keys_captured = true;
 
 	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_CAPTURE, NULL);
 }
 
 static XLogRecPtr
-log_rewind_keys_record(XLogRecPtr switchpoint, uint16 flags,
+log_rewind_keys_record(XLogRecPtr switchpoint, OXid xmin, uint16 flags,
 					   const char *data, uint32 len)
 {
 	XLogRecPtr	lsn;
@@ -2025,6 +2027,7 @@ log_rewind_keys_record(XLogRecPtr switchpoint, uint16 flags,
 	appendHton16StringInfo(&header, REWIND_KEYS_WAL_VERSION);
 	appendHton16StringInfo(&header, flags);
 	appendHton64StringInfo(&header, switchpoint);
+	appendHton64StringInfo(&header, xmin);
 	appendHton32StringInfo(&header, len);
 	Assert(header.len == REWIND_KEYS_WAL_HEADER_SIZE);
 
@@ -2080,7 +2083,7 @@ rewind_keys_read(int fd, char *buf, size_t len, const char *path, bool *eof)
  * Returns false if a file could not be read: the set has no last record.
  */
 static bool
-log_rewind_keys(XLogRecPtr switchpoint)
+log_rewind_keys(XLogRecPtr switchpoint, OXid xmin)
 {
 	DIR		   *dir;
 	struct dirent *de;
@@ -2138,8 +2141,8 @@ log_rewind_keys(XLogRecPtr switchpoint)
 			/* Log the full chunk now that another entry follows it */
 			if (chunk.len >= REWIND_KEYS_WAL_CHUNK)
 			{
-				lsn = log_rewind_keys_record(switchpoint, flags, chunk.data,
-											 chunk.len);
+				lsn = log_rewind_keys_record(switchpoint, xmin, flags,
+											 chunk.data, chunk.len);
 				flags = 0;
 				resetStringInfo(&chunk);
 			}
@@ -2162,7 +2165,8 @@ log_rewind_keys(XLogRecPtr switchpoint)
 	FreeDir(dir);
 
 	if (ok)
-		lsn = log_rewind_keys_record(switchpoint, flags | REWIND_KEYS_LAST,
+		lsn = log_rewind_keys_record(switchpoint, xmin,
+									 flags | REWIND_KEYS_LAST,
 									 chunk.data, chunk.len);
 	pfree(chunk.data);
 	if (XLogRecPtrIsValid(lsn))
@@ -2220,10 +2224,13 @@ rewind_keys_save(XLogRecPtr switchpoint)
 			/*
 			 * Recovery that replayed no records at all never ran
 			 * rewind_keys_captured_all(), but it still forks a timeline: it
-			 * has no keys, and no files.
+			 * has no keys, and no files.  It had no transactions to end, so
+			 * the horizon is still the one of the switchpoint.
 			 */
+			if (!rewind_keys_captured)
+				rewind_keys_xmin = pg_atomic_read_u64(&xid_meta->globalXmin);
 			STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
-			if (log_rewind_keys(switchpoint))
+			if (log_rewind_keys(switchpoint, rewind_keys_xmin))
 				STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
 		}
 	}
@@ -2269,8 +2276,9 @@ orioledb_pg_rewind_divergence_timeline(PG_FUNCTION_ARGS)
  * Reads the keys the promotion that forked at switchpoint logged, for the
  * source of pg_rewind.  Returns no rows if this server is not on a timeline
  * forked at the switchpoint, so it did not promote there: pg_rewind looks
- * for the keys at the other side then.  Otherwise returns the payload of
- * each record of the complete set, in the format of rewind_keys_capture().
+ * for the keys at the other side then.  Otherwise returns the xmin and the
+ * payload of each record of the complete set, in the format of
+ * rewind_keys_capture().
  */
 Datum
 orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
@@ -2285,7 +2293,7 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 	bool		complete = false;
 	ReturnSetInfo *rsinfo;
 
-	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	InitMaterializedSRF(fcinfo, 0);
 	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
 
 	if (RecoveryInProgress())
@@ -2323,9 +2331,10 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		uint16		flags;
 		uint32		payload_len;
 		XLogRecPtr	rec_switchpoint;
+		OXid		xmin;
 		bytea	   *payload;
-		Datum		value;
-		bool		isnull = false;
+		Datum		values[2];
+		bool		nulls[2] = {false, false};
 
 		CHECK_FOR_INTERRUPTS();
 		record = XLogReadRecord(reader, &errormsg);
@@ -2343,10 +2352,12 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		memcpy(&version, rec, sizeof(version));
 		memcpy(&flags, rec + 2, sizeof(flags));
 		memcpy(&rec_switchpoint, rec + 4, sizeof(rec_switchpoint));
-		memcpy(&payload_len, rec + 12, sizeof(payload_len));
+		memcpy(&xmin, rec + 12, sizeof(xmin));
+		memcpy(&payload_len, rec + 20, sizeof(payload_len));
 		version = pg_ntoh16(version);
 		flags = pg_ntoh16(flags);
 		rec_switchpoint = pg_ntoh64(rec_switchpoint);
+		xmin = pg_ntoh64(xmin);
 		payload_len = pg_ntoh32(payload_len);
 		if (version != REWIND_KEYS_WAL_VERSION ||
 			XLogRecGetDataLen(reader) != REWIND_KEYS_WAL_HEADER_SIZE + payload_len)
@@ -2367,9 +2378,10 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		SET_VARSIZE(payload, VARHDRSZ + payload_len);
 		memcpy(VARDATA(payload), rec + REWIND_KEYS_WAL_HEADER_SIZE,
 			   payload_len);
-		value = PointerGetDatum(payload);
-		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value,
-							 &isnull);
+		values[0] = Int64GetDatum((int64) xmin);
+		values[1] = PointerGetDatum(payload);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, values,
+							 nulls);
 		pfree(payload);
 		complete = (flags & REWIND_KEYS_LAST) != 0;
 	}
@@ -2389,6 +2401,7 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 	const char *rec = XLogRecGetData(record);
 	uint16		flags;
 	XLogRecPtr	switchpoint;
+	OXid		xmin;
 
 	if (XLogRecGetDataLen(record) < REWIND_KEYS_WAL_HEADER_SIZE)
 	{
@@ -2397,10 +2410,12 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 	}
 	memcpy(&flags, rec + 2, sizeof(flags));
 	memcpy(&switchpoint, rec + 4, sizeof(switchpoint));
+	memcpy(&xmin, rec + 12, sizeof(xmin));
 	flags = pg_ntoh16(flags);
 	switchpoint = pg_ntoh64(switchpoint);
-	appendStringInfo(buf, "rewind keys of the promotion at %X/%X: %u bytes%s%s",
-					 LSN_FORMAT_ARGS(switchpoint),
+	xmin = pg_ntoh64(xmin);
+	appendStringInfo(buf, "rewind keys of the promotion at %X/%X, xmin " UINT64_FORMAT ": %u bytes%s%s",
+					 LSN_FORMAT_ARGS(switchpoint), (uint64) xmin,
 					 (unsigned) (XLogRecGetDataLen(record) - REWIND_KEYS_WAL_HEADER_SIZE),
 					 (flags & REWIND_KEYS_FIRST) ? ", first" : "",
 					 (flags & REWIND_KEYS_LAST) ? ", last" : "");
@@ -2746,9 +2761,9 @@ replay_rewind(void)
 	Assert(OXidIsValid(lastXid));
 
 	/*
-	 * Seed the xid horizons from divXid (lastXid).  divXid is the lowest xid
-	 * the source's WAL will reference (see pg_rewind_orioledb.c), so it is
-	 * the runXmin / globalXmin floor.
+	 * Seed the xid horizons from divXid (lastXid).  No xid the source's WAL
+	 * will reference is below divXid (see pg_rewind_orioledb.c), so it is the
+	 * runXmin / globalXmin floor.
 	 *
 	 * These replace the horizons checkpoint_shmem_init() took from the
 	 * target's own control file; the rows applied above already used them, so

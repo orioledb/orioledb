@@ -186,7 +186,7 @@ class PgRewindBase(BaseTest):
 		if switchpoint is None:
 			return None
 		keys = node.execute(
-		    f"SELECT orioledb_pg_rewind_divergence_keys('{switchpoint}'::pg_lsn)"
+		    f"SELECT keys FROM orioledb_pg_rewind_divergence_keys('{switchpoint}'::pg_lsn)"
 		)[0][0]
 		return None if keys is None else bytes(keys)
 

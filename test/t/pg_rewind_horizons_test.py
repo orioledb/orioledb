@@ -1484,7 +1484,7 @@ class PgRewindHorizonsTest(PgRewindBase):
 	    "COMMIT;" for mode in ('UPDATE', 'SHARE') for i in range(12)
 	]
 
-	def check_target_row_locks(self, master_sql, source_work):
+	def check_target_row_locks(self, master_sql, source_work, after_locks=()):
 		"""
         The target's transactions after the divergence point only lock rows
         100..111.  That writes no WAL, so the rewind leaves the locks in the
@@ -1494,10 +1494,10 @@ class PgRewindHorizonsTest(PgRewindBase):
 			self.enable_archive(master)
 			master.start()
 			with self.getReplica() as replica:
-				self.rewind_diverged(master, replica,
-				                     self.create_table_sql('o_test',
+				self.rewind_diverged(
+				    master, replica, self.create_table_sql('o_test',
 				                                           1000), source_work,
-				                     master_sql + self.TARGET_ROW_LOCKS)
+				    master_sql + self.TARGET_ROW_LOCKS + list(after_locks))
 				self.assert_same_tables(master, replica)
 				self.exercise_rewound(master, replica)
 
@@ -1543,3 +1543,72 @@ class PgRewindHorizonsTest(PgRewindBase):
 			]
 		self.check_target_row_locks(
 		    ["UPDATE o_test SET val = 'm' WHERE id = 500;"], source_sql)
+
+	def test_pg_rewind_target_oxids_without_wal(self):
+		"""
+        The target's WAL after the divergence point has no oxid at all: its
+        transactions only locked rows.  The oxid of its control file is
+        above the ones the source's WAL names.
+        """
+		self.check_target_row_locks([], [
+		    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111"
+		    for i in range(6)
+		])
+
+	def test_pg_rewind_target_oxids_without_wal_first(self):
+		"""
+        The lowest oxid of the target's WAL after the divergence point is
+        above the ones the source's WAL names: the transactions before it
+        only locked rows.
+        """
+		self.check_target_row_locks(
+		    [], [
+		        f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111"
+		        for i in range(6)
+		    ],
+		    after_locks=["UPDATE o_test SET val = 'm' WHERE id = 500;"])
+
+	def test_pg_rewind_promoted_target_oxids_without_wal(self):
+		"""
+        The same for a promoted replica rewound onto the master: its own
+        promotion logged the horizon.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				self.run_sql(master, self.create_table_sql('o_test', 1000))
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				self.run_sql(replica, self.TARGET_ROW_LOCKS)
+				for i in range(6):
+					master.safe_psql(
+					    f"UPDATE o_test SET val = 's{i}' WHERE id BETWEEN 100 AND 111"
+					)
+
+				master_slot = 'origin'
+				master.safe_psql(
+				    f"SELECT pg_create_physical_replication_slot('{master_slot}');"
+				)
+				self.pg_rewind_master(replica, master.port, master_slot)
+				# Stay on the master's timeline, not the replica's own one
+				replica.append_conf(recovery_target_timeline='current')
+				primary_conninfo = {
+				    "host": master.host,
+				    "port": master.port,
+				    "gssencmode": 'disable',
+				    "target_session_attrs": 'any'
+				}
+				self.start_master_as_standby(replica, master, primary_conninfo,
+				                             master_slot)
+				self.catchup_orioledb(replica)
+				self.assert_same_tables(replica, master)
+				self.exercise_rewound(replica, master)

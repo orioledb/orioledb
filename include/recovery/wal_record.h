@@ -37,13 +37,17 @@
  * the promotion rolled back, see rewind_keys_capture().  The header is
  * network byte order:
  *
- *	uint16 version, uint16 flags, uint64 switchpoint, uint32 payload length
+ *	uint16 version, uint16 flags, uint64 switchpoint, uint64 xmin,
+ *	uint32 payload length
+ *
+ * xmin is the promoted node's globalXmin at the switchpoint: no WAL after
+ * the switchpoint names an oxid below it, on either timeline.
  *
  * A promotion logs one or more records: the first one has
  * REWIND_KEYS_FIRST, the last one has REWIND_KEYS_LAST.
  */
-#define REWIND_KEYS_WAL_VERSION		2
-#define REWIND_KEYS_WAL_HEADER_SIZE	16
+#define REWIND_KEYS_WAL_VERSION		3
+#define REWIND_KEYS_WAL_HEADER_SIZE	24
 #define REWIND_KEYS_FIRST	(1 << 0)
 #define REWIND_KEYS_LAST	(1 << 1)
 
