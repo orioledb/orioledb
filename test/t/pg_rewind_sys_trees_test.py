@@ -703,3 +703,46 @@ class PgRewindSysTreesTest(PgRewindBase):
 		        "TRUNCATE o_test", "INSERT INTO o_test SELECT i, 'm', 'p' "
 		        "FROM generate_series(1, 10) i"
 		    ])
+
+	# DDL around the divergence point.  Every scan of o_test, through each
+	# of its indexes and without them, must give the source's rows.
+
+	DDL_SETUP = "CREATE INDEX o_test_val_idx ON o_test (val);"
+	DDL_SOURCE_DML = "UPDATE o_test SET val = 'replica' WHERE id % 100 = 0"
+
+	def check_replica_identity_full_toast(self, target_sql):
+		"""
+        With REPLICA IDENTITY FULL the WAL carries the old row with its
+        TOASTed values inline: longer than any stored tuple.
+        """
+		big = ("(SELECT string_agg(md5(i::text), '') "
+		       "FROM generate_series(1, 1000) i)")
+		with self.node as master:
+			master.append_conf(wal_level='logical')
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				self.rewind_diverged(
+				    master, replica,
+				    self.create_table_sql('o_test', 1000) + self.DDL_SETUP +
+				    "ALTER TABLE o_test REPLICA IDENTITY FULL;"
+				    f"UPDATE o_test SET pad = {big} WHERE id = 150;",
+				    [self.DDL_SOURCE_DML], [target_sql])
+				self.assert_same_tables(master, replica)
+
+	def test_pg_rewind_sys_trees_replica_identity_full_toast_delete(self):
+		self.check_replica_identity_full_toast(
+		    "DELETE FROM o_test WHERE id = 150")
+
+	def test_pg_rewind_sys_trees_replica_identity_full_toast_update(self):
+		self.check_replica_identity_full_toast(
+		    "UPDATE o_test SET pad = 'short' WHERE id = 150")
+
+	def test_pg_rewind_sys_trees_replica_identity_full_toast_update_other(
+	        self):
+		self.check_replica_identity_full_toast(
+		    "UPDATE o_test SET val = 'master' WHERE id = 150")
+
+	def test_pg_rewind_sys_trees_replica_identity_full_toast_update_key(self):
+		self.check_replica_identity_full_toast(
+		    "UPDATE o_test SET id = 7150 WHERE id = 150")

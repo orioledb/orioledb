@@ -342,8 +342,16 @@ add_tree_keys(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
 		memcpy(&len, ptr, sizeof(len));
 		len = pg_ntoh32(len);
 		ptr += sizeof(len);
+
+		/*
+		 * A whole tuple from the WAL can be longer than any stored one: with
+		 * REPLICA IDENTITY FULL its old tuple carries the TOASTed values
+		 * inline.  Only its key is kept, see make_tree_keys().
+		 */
 		if ((flags & ~REWIND_KEY_FLAGS_MASK) != 0 || len == 0 ||
-			len > O_BTREE_MAX_TUPLE_SIZE || end - ptr < (ptrdiff_t) len)
+			len > ((flags & REWIND_KEY_TUPLE) ? MaxAllocSize :
+				   O_BTREE_MAX_TUPLE_SIZE) ||
+			end - ptr < (ptrdiff_t) len)
 			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
 							errmsg("invalid key in the target's keys: flags %u, length %u",
 								   flags, len)));
