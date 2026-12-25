@@ -1898,19 +1898,21 @@ settle_oxids(OXid xmax)
 
 /*
  * The replayed WAL names a transaction.  If settle_oxids() covered its oxid,
- * the transaction is in progress from here on.
+ * the transaction is in progress from here on.  Returns whether it did.
  */
-void
+bool
 unsettle_oxid(OXid oxid)
 {
 	CommitSeqNo csn;
 
 	if (oxid < pg_atomic_read_u64(&xid_meta->globalXmin))
-		return;
+		return false;
 
 	map_oxid(oxid, &csn, NULL, true);
-	if (csn == SETTLED_OXID_CSN)
-		set_oxid_csn(oxid, COMMITSEQNO_INPROGRESS);
+	if (csn != SETTLED_OXID_CSN)
+		return false;
+	set_oxid_csn(oxid, COMMITSEQNO_INPROGRESS);
+	return true;
 }
 
 
