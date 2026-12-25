@@ -27,6 +27,63 @@ from .pg_rewind_base import PgRewindBase
 
 class PgRewindHorizonsTest(PgRewindBase):
 
+	def check_rewind_target_row_locks(self, target_updates, wal_level='replica'):
+		with self.node as target:
+			self.enable_archive(target)
+			target.append_conf(wal_level=wal_level)
+			target.start()
+			target.safe_psql("""
+                CREATE EXTENSION orioledb;
+                SELECT pg_create_physical_replication_slot('replica');
+                CREATE TABLE o_test (id int PRIMARY KEY, val int, pad text) USING orioledb;
+                INSERT INTO o_test SELECT i, 0, repeat('x', 500) FROM generate_series(1, 200) i;
+            """)
+			with self.getReplica() as source:
+				source.append_conf(primary_slot_name='replica')
+				source.start()
+				target.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(source)
+				source.promote()
+				source.safe_psql("CHECKPOINT;")
+
+				if target_updates:
+					target.safe_psql("UPDATE o_test SET val = 1 WHERE id = 200;")
+				for key in range(100, 112):
+					target.safe_psql(f"SELECT id FROM o_test WHERE id = {key} FOR UPDATE;")
+				if not target_updates:
+					target.safe_psql("CHECKPOINT;")
+
+				connections = []
+				try:
+					for key in range(1, 7):
+						conn = source.connect()
+						connections.append(conn)
+						conn.begin()
+						conn.execute(
+						    f"UPDATE o_test SET val = 2 WHERE id = {key};")
+						conn.execute("SELECT orioledb_flush_local_wal();")
+					first = 100 if target_updates else 120
+					source.safe_psql(f"""
+                        UPDATE o_test SET val = 3 WHERE id BETWEEN {first} AND {first + 11};
+                    """)
+					for conn in connections:
+						conn.commit()
+				finally:
+					for conn in connections:
+						conn.close()
+
+				self.rewind_and_follow(target, source)
+				self.assert_same_tables(target, source)
+
+	def test_pg_rewind_target_row_locks(self):
+		self.check_rewind_target_row_locks(target_updates=True)
+
+	def test_pg_rewind_target_row_locks_full_wal(self):
+		self.check_rewind_target_row_locks(target_updates=True, wal_level='logical')
+
+	def test_pg_rewind_target_only_locks(self):
+		self.check_rewind_target_row_locks(target_updates=False)
+
 	def test_pg_rewind_reused_delete_oxid(self):
 		"""Replaying the insert must not undo the target's deletion."""
 		same = [

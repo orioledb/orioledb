@@ -865,21 +865,19 @@ find_tuple_version(BTreeDescr *desc, Page p, BTreePageItemLocator *loc,
 	BTREE_PAGE_READ_LEAF_ITEM(tupHdrPtr, curTuple, p, loc);
 	tupHdr = *tupHdrPtr;
 
-	/*
-	 * find_non_lock_only_undo_record() does nothing unless the tuple is
-	 * lock-only.  Check that here to save a function call per tuple.
-	 */
-	if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
-		(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
-
 	Assert(COMMITSEQNO_IS_NORMAL(oSnapshot->csn) ||
 		   COMMITSEQNO_IS_INPROGRESS(oSnapshot->csn));
 
 	while (true)
 	{
-		OTupleXactInfo xactInfo = tupHdr.xactInfo;
+		OTupleXactInfo xactInfo;
 		CommitSeqNo tupcsn;
 		XLogRecPtr	tupptr = InvalidXLogRecPtr;
+
+		/* The row's visibility comes from its version, not its locker. */
+		if (XACT_INFO_IS_LOCK_ONLY(tupHdr.xactInfo))
+			(void) find_non_lock_only_undo_record(desc->undoType, &tupHdr);
+		xactInfo = tupHdr.xactInfo;
 
 		oxid_match_snapshot(XACT_INFO_GET_OXID(xactInfo), oSnapshot, &tupcsn,
 							XLogRecPtrIsInvalid(oSnapshot->xlogptr) ? NULL : &tupptr);

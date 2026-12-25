@@ -1874,7 +1874,16 @@ o_recovery_finish_hook(bool cleanup)
 	update_proc_retain_undo_location(-1);
 	recovery_finish(-1);
 	if (XLogRecPtrIsValid(rewind_switchpoint))
-		rewind_keys_captured_all(rewind_switchpoint);
+	{
+		OXid		next_oxid = pg_atomic_read_u64(&xid_meta->nextXid);
+
+		/*
+		 * The new timeline assigns OXids from next_oxid. On the old timeline,
+		 * a transaction below next_oxid may still write its first WAL record
+		 * after the fork. The replay horizon covers it.
+		 */
+		rewind_keys_captured_all(rewind_switchpoint, Min(next_oxid, recovery_xmin));
+	}
 
 	if (!recovery_single)
 	{

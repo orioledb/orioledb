@@ -1764,6 +1764,7 @@ static int	rewind_keys_worker_id = 0;
 static bool rewind_keys_failed = false;
 static bool rewind_keys_captured = false;
 static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
+static OXid rewind_keys_xid_floor = InvalidOXid;
 
 /*
  * A recovery process writes its keys to the ".tmp" file and renames it to
@@ -2006,9 +2007,10 @@ rewind_keys_finish_process(int worker_id)
  * switchpoint is the end of recovery.
  */
 void
-rewind_keys_captured_all(XLogRecPtr switchpoint)
+rewind_keys_captured_all(XLogRecPtr switchpoint, OXid xid_floor)
 {
 	rewind_keys_switchpoint = switchpoint;
+	rewind_keys_xid_floor = xid_floor;
 	rewind_keys_captured = true;
 
 	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_CAPTURE, NULL);
@@ -2026,6 +2028,7 @@ log_rewind_keys_record(XLogRecPtr switchpoint, uint16 flags,
 	appendHton16StringInfo(&header, flags);
 	appendHton64StringInfo(&header, switchpoint);
 	appendHton32StringInfo(&header, len);
+	appendHton64StringInfo(&header, rewind_keys_xid_floor);
 	Assert(header.len == REWIND_KEYS_WAL_HEADER_SIZE);
 
 	XLogBeginInsert();
@@ -2269,13 +2272,14 @@ orioledb_pg_rewind_divergence_timeline(PG_FUNCTION_ARGS)
  * Reads the keys the promotion that forked at switchpoint logged, for the
  * source of pg_rewind.  Returns no rows if this server is not on a timeline
  * forked at the switchpoint, so it did not promote there: pg_rewind looks
- * for the keys at the other side then.  Otherwise returns the payload of
- * each record of the complete set, in the format of rewind_keys_capture().
+ * for the keys at the other side then. Otherwise returns each payload, or
+ * the whole record including the promotion's OXid floor for pg_rewind.
  */
 Datum
 orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 {
 	XLogRecPtr	switchpoint = PG_GETARG_LSN(0);
+	bool		include_header = PG_GETARG_BOOL(1);
 	TimeLineID	tli;
 	List	   *history;
 	ListCell   *lc;
@@ -2322,6 +2326,7 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		uint16		version;
 		uint16		flags;
 		uint32		payload_len;
+		uint32		result_len;
 		XLogRecPtr	rec_switchpoint;
 		bytea	   *payload;
 		Datum		value;
@@ -2336,25 +2341,30 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 			continue;
 
 		rec = XLogRecGetData(reader);
-		if (XLogRecGetDataLen(reader) < REWIND_KEYS_WAL_HEADER_SIZE)
+		/* The switchpoint is at the same offset in earlier versions. */
+		if (XLogRecGetDataLen(reader) < 12)
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("truncated OrioleDB rewind keys WAL record at %X/%X",
 								   LSN_FORMAT_ARGS(reader->ReadRecPtr))));
 		memcpy(&version, rec, sizeof(version));
 		memcpy(&flags, rec + 2, sizeof(flags));
 		memcpy(&rec_switchpoint, rec + 4, sizeof(rec_switchpoint));
-		memcpy(&payload_len, rec + 12, sizeof(payload_len));
-		version = pg_ntoh16(version);
-		flags = pg_ntoh16(flags);
 		rec_switchpoint = pg_ntoh64(rec_switchpoint);
+		if (rec_switchpoint != switchpoint)
+			continue;
+		if (XLogRecGetDataLen(reader) < REWIND_KEYS_WAL_HEADER_SIZE ||
+			pg_ntoh16(version) != REWIND_KEYS_WAL_VERSION)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("OrioleDB rewind keys lack the OXid floor of the promotion at %X/%X",
+							LSN_FORMAT_ARGS(switchpoint))));
+		memcpy(&payload_len, rec + 12, sizeof(payload_len));
+		flags = pg_ntoh16(flags);
 		payload_len = pg_ntoh32(payload_len);
-		if (version != REWIND_KEYS_WAL_VERSION ||
-			XLogRecGetDataLen(reader) != REWIND_KEYS_WAL_HEADER_SIZE + payload_len)
+		if (payload_len != XLogRecGetDataLen(reader) - REWIND_KEYS_WAL_HEADER_SIZE)
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
 							errmsg("invalid OrioleDB rewind keys WAL record at %X/%X",
 								   LSN_FORMAT_ARGS(reader->ReadRecPtr))));
-		if (rec_switchpoint != switchpoint)
-			continue;
 
 		/*
 		 * A set starts at its first record.  A failure or a crash between the
@@ -2363,10 +2373,11 @@ orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
 		 */
 		if (flags & REWIND_KEYS_FIRST)
 			tuplestore_clear(rsinfo->setResult);
-		payload = (bytea *) palloc(VARHDRSZ + payload_len);
-		SET_VARSIZE(payload, VARHDRSZ + payload_len);
-		memcpy(VARDATA(payload), rec + REWIND_KEYS_WAL_HEADER_SIZE,
-			   payload_len);
+		result_len = include_header ? XLogRecGetDataLen(reader) : payload_len;
+		payload = (bytea *) palloc(VARHDRSZ + result_len);
+		SET_VARSIZE(payload, VARHDRSZ + result_len);
+		memcpy(VARDATA(payload), include_header ? rec : rec + REWIND_KEYS_WAL_HEADER_SIZE,
+			   result_len);
 		value = PointerGetDatum(payload);
 		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value,
 							 &isnull);
@@ -2746,9 +2757,8 @@ replay_rewind(void)
 	Assert(OXidIsValid(lastXid));
 
 	/*
-	 * Seed the xid horizons from divXid (lastXid).  divXid is the lowest xid
-	 * the source's WAL will reference (see pg_rewind_orioledb.c), so it is
-	 * the runXmin / globalXmin floor.
+	 * Seed the xid horizons from divXid (lastXid), a lower bound on the
+	 * OXids in the source's WAL (see pg_rewind_orioledb.c).
 	 *
 	 * These replace the horizons checkpoint_shmem_init() took from the
 	 * target's own control file; the rows applied above already used them, so
@@ -2776,12 +2786,11 @@ replay_rewind(void)
 	 * The oxids from divXid up to the target's nextXid are still on the
 	 * tuples of its trees.  The target shut down cleanly and the rows above
 	 * replaced what the source does not have, so those tuples are committed
-	 * ones.  But not every such transaction ends in the WAL to replay: one
-	 * that started after the transaction divXid belongs to and finished
-	 * before the last common checkpoint leaves no record there.  Replay would
-	 * take its tuples for unfinished ones and look for their undo, which is
-	 * gone.  So settle all these oxids; replay puts the ones the WAL names
-	 * back in progress, see unsettle_oxid().
+	 * ones. A transaction in this range that finished before the common
+	 * checkpoint can be absent from the source WAL. Replay would take its
+	 * tuples for unfinished ones and look for their undo, which is gone.
+	 * Settle these OXids. Replay puts the ones the WAL names back in progress,
+	 * see unsettle_oxid().
 	 */
 	settle_oxids(targetNextXid);
 

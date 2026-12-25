@@ -148,15 +148,8 @@ typedef struct OrioledbKeyMap
 	int			allocated;
 	OXid		divXid;
 
-	/*
-	 * Smallest OXid carried by a WAL_REC_XID record of the target's WAL from
-	 * the last common checkpoint.  Up to the divergence point that WAL is the
-	 * source's too, and after it both nodes assign oxids from the same
-	 * counter, so this is also the lowest oxid of the source's WAL the
-	 * rewound target replays: a floor for seeding globalXmin /
-	 * checkpointRetainXmin after rewind, see _PG_rewind().
-	 */
-	OXid		minReplayXid;
+	/* Smallest OXid named in the common WAL since the common checkpoint. */
+	OXid		minCommonXid;
 	OrioledbTree *trees;
 	bool		fill_map;
 
@@ -262,7 +255,7 @@ create_orioledb_key_map(void)
 	result->allocated = 8;
 	result->ntrees = 0;
 	result->divXid = InvalidOXid;
-	result->minReplayXid = InvalidOXid;
+	result->minCommonXid = InvalidOXid;
 	result->fill_map = false;
 	result->divergerec = InvalidXLogRecPtr;
 	result->chkptrec = InvalidXLogRecPtr;
@@ -783,19 +776,16 @@ libpq_orioledb_schema(PGconn *connection)
 }
 
 /*
- * Read the target's orioledb_data/control file and extract lastXid and the
- * checkpoint number.  Returns InvalidOXid and sets the number to 0 if the
- * file cannot be read or CRC is invalid.
+ * Read the target's OrioleDB checkpoint number before pg_rewind copies the
+ * source's control files. A missing control file leaves the number at zero.
  */
-static OXid
-read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
+static uint32
+read_target_checkpoint_number(const char *datadir_target)
 {
 	char		path[MAXPGPATH];
 	int			fd;
 	CheckpointControl control;
 	pg_crc32c	expected_crc;
-
-	*checkpointNumber = 0;
 
 	snprintf(path, sizeof(path), "%s/orioledb_data/control", datadir_target);
 
@@ -803,14 +793,14 @@ read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
 	if (fd < 0)
 	{
 		pg_log_debug("could not open orioledb control file \"%s\": %m", path);
-		return InvalidOXid;
+		return 0;
 	}
 
 	if (read(fd, &control, sizeof(CheckpointControl)) != sizeof(CheckpointControl))
 	{
 		pg_log_debug("could not read orioledb control file \"%s\": %m", path);
 		close(fd);
-		return InvalidOXid;
+		return 0;
 	}
 	close(fd);
 
@@ -825,11 +815,10 @@ read_target_last_xid(const char *datadir_target, uint32 *checkpointNumber)
 	if (!EQ_CRC32C(expected_crc, control.crc))
 	{
 		pg_log_debug("orioledb control file \"%s\" has invalid CRC", path);
-		return InvalidOXid;
+		return 0;
 	}
 
-	*checkpointNumber = control.lastCheckpointNumber;
-	return control.lastXid;
+	return control.lastCheckpointNumber;
 }
 
 static bool
@@ -1095,32 +1084,47 @@ reset_rewind_keys(OrioledbKeyMap *map)
  * nothing logs it again: the promotion has no keys.
  */
 static void
-extract_rewind_keys(XLogReaderState *record, OrioledbKeyMap *map,
-					const char *where, bool from_target)
+extract_rewind_keys(OrioledbKeyMap *map, char *ptr, uint32 len,
+					const char *where, bool from_target, int *source_nkeys)
 {
-	char	   *ptr = XLogRecGetData(record);
-	uint32		len = XLogRecGetDataLen(record);
 	uint16		version;
 	uint16		flags;
 	XLogRecPtr	switchpoint;
 	uint32		payload_len;
+	OXid		xid_floor;
 
-	if (len < REWIND_KEYS_WAL_HEADER_SIZE)
-		pg_fatal("truncated OrioleDB rewind keys WAL record at %X/%X",
-				 LSN_FORMAT_ARGS(record->ReadRecPtr));
+	if (len < 12)
+		pg_fatal("truncated OrioleDB rewind keys WAL record in %s", where);
 	version = read_ntoh16(&ptr);
 	flags = read_ntoh16(&ptr);
 	switchpoint = read_ntoh64(&ptr);
-	payload_len = read_ntoh32(&ptr);
-	if (version != REWIND_KEYS_WAL_VERSION ||
-		len != REWIND_KEYS_WAL_HEADER_SIZE + payload_len)
-		pg_fatal("invalid OrioleDB rewind keys WAL record at %X/%X",
-				 LSN_FORMAT_ARGS(record->ReadRecPtr));
 	if (switchpoint != map->divergerec || map->rewind_keys_found)
 		return;
+	if (version != REWIND_KEYS_WAL_VERSION || len < REWIND_KEYS_WAL_HEADER_SIZE)
+		pg_fatal("OrioleDB rewind keys lack the OXid floor of the promotion at %X/%X",
+				 LSN_FORMAT_ARGS(switchpoint));
+	payload_len = read_ntoh32(&ptr);
+	xid_floor = read_ntoh64(&ptr);
+	if (payload_len != len - REWIND_KEYS_WAL_HEADER_SIZE ||
+		xid_floor == 0 || !OXidIsValid(xid_floor))
+		pg_fatal("invalid OrioleDB rewind keys WAL record in %s", where);
 
 	if (flags & REWIND_KEYS_FIRST)
+	{
 		reset_rewind_keys(map);
+		map->divXid = xid_floor;
+	}
+	else if (map->divXid != xid_floor)
+		pg_fatal("inconsistent OXid floor in OrioleDB rewind keys in %s", where);
+
+	/* The source has already checked that it returned a complete set. */
+	if (source_nkeys != NULL)
+	{
+		*source_nkeys += add_rewind_key_entries(map, ptr, ptr + payload_len,
+												"OrioleDB rewind keys of the source", false);
+		map->rewind_keys_found = (flags & REWIND_KEYS_LAST) != 0;
+		return;
+	}
 	if (map->nrewind_keys == map->rewind_keys_allocated)
 	{
 		map->rewind_keys_allocated = map->rewind_keys_allocated ?
@@ -1337,7 +1341,8 @@ read_rewind_keys_from_archive(OrioledbKeyMap *map, PGconn *conn,
 			break;
 		if (XLogRecGetRmid(reader) == ORIOLEDB_RMGR_ID &&
 			(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
-			extract_rewind_keys(reader, map, "the archive", false);
+			extract_rewind_keys(map, XLogRecGetData(reader), XLogRecGetDataLen(reader),
+								"the archive", false, NULL);
 	}
 	XLogReaderFree(reader);
 	if (private.fd >= 0)
@@ -1396,7 +1401,7 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 	}
 
 	snprintf(query, sizeof(query),
-			 "SELECT k FROM %s.orioledb_pg_rewind_divergence_keys($1::pg_catalog.pg_lsn) k",
+			 "SELECT k FROM %s.orioledb_pg_rewind_divergence_keys($1::pg_catalog.pg_lsn, true) k",
 			 schema);
 	res = PQexecParams(conn, query, 1, NULL, params, NULL, NULL, 1);
 	if (PQresultStatus(res) != PGRES_TUPLES_OK)
@@ -1426,18 +1431,18 @@ add_divergence_rewind_keys(OrioledbKeyMap *map, PGconn *conn,
 		int			nkeys = 0;
 		int			i;
 
-		/* A row is a record of whole entries */
+		/* A row is one WAL record of the complete set. */
 		for (i = 0; i < PQntuples(res); i++)
 		{
 			char	   *keys = PQgetvalue(res, i, 0);
 
 			if (PQgetisnull(res, i, 0))
 				pg_fatal("null OrioleDB rewind keys from the source server");
-			nkeys += add_rewind_key_entries(map, keys,
-											keys + PQgetlength(res, i, 0),
-											"OrioleDB rewind keys of the source", false);
+			extract_rewind_keys(map, keys, PQgetlength(res, i, 0),
+								"the source's WAL", false, &nkeys);
 		}
-		map->rewind_keys_found = true;
+		if (!map->rewind_keys_found)
+			pg_fatal("incomplete OrioleDB rewind keys from the source server");
 		pg_log_info("added %d keys of rows rolled back at the divergence point, "
 					"found on the source", nkeys);
 	}
@@ -1986,17 +1991,8 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 			break;
 
 		case WAL_REC_XID:
-			{
-				/*
-				 * Track the lowest oxid of the target's WAL, see
-				 * minReplayXid.  rec->oxid is freshly parsed for every
-				 * WAL_REC_XID record (the first record of each transaction
-				 * container).
-				 */
-				if (!OXidIsValid(orioledb_map->minReplayXid) ||
-					rec->oxid < orioledb_map->minReplayXid)
-					orioledb_map->minReplayXid = rec->oxid;
-			}
+			if (orioledb_map->cur_lsn < orioledb_map->divergerec)
+				orioledb_map->minCommonXid = Min(orioledb_map->minCommonXid, rec->oxid);
 			break;
 		default:
 			break;
@@ -2027,7 +2023,8 @@ extract_row_info(XLogReaderState *record, void *arg)
 	}
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
-		extract_rewind_keys(record, (OrioledbKeyMap *) arg, "the target's WAL", true);
+		extract_rewind_keys(map, XLogRecGetData(record), XLogRecGetDataLen(record),
+							"the target's WAL", true, NULL);
 	/* Only containers carry changes */
 	else if (rmid == ORIOLEDB_RMGR_ID &&
 			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)
@@ -2065,7 +2062,6 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	OrioledbKeyMap *orioledb_map;
 	PGconn	   *source_conn;
 	char	   *schema;
-	OXid		targetLastXid;
 	uint32		targetCheckpointNumber;
 	PGresult   *res;
 
@@ -2097,11 +2093,7 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	PQclear(res);
 	schema = libpq_orioledb_schema(source_conn);
 
-	/* Read target's control file NOW, before source files overwrite it */
-	targetLastXid = read_target_last_xid(datadir_target,
-										 &targetCheckpointNumber);
-	pg_log_debug("target lastXid from control file: %lu",
-				 (unsigned long) targetLastXid);
+	targetCheckpointNumber = read_target_checkpoint_number(datadir_target);
 
 	orioledb_map->can_skip_secondary_scans = true;
 	orioledb_map->source_conn = source_conn;
@@ -2120,40 +2112,13 @@ _PG_rewind(const char *datadir_target, char *datadir_source,
 	mark_target_created(orioledb_map);
 
 	/*
-	 * Choose the xid floor (divXid) used to seed globalXmin /
-	 * checkpointRetainXmin after rewind.  Recovery pins recovery_xmin to
-	 * checkpointRetainXmin and asserts that runXmin / globalXmin never move
-	 * below their seed, so divXid must be a true floor: it has to be <= every
-	 * xid recovery will reference.
-	 *
-	 * The lowest WAL_REC_XID oxid of the target's WAL from the last common
-	 * checkpoint (minReplayXid) is that floor: the WAL is common up to the
-	 * divergence point, and the first transaction after it gets the same oxid
-	 * on both nodes, so no replayed xid is below it.  It is also strictly
-	 * above every in-progress oxid named by the common checkpoint's xids file
-	 * (those started before the divergence point), which lets recovery drain
-	 * them via the fast-path-abort path in update_run_xmin().
-	 *
-	 * The target's own checkpoint lastXid (nextXid at the target's last
-	 * checkpoint) is NOT a safe floor in general: if the target
-	 * auto-checkpointed after divergence, its nextXid advances past xids that
-	 * the source's WAL still references, which would trip the monotonicity
-	 * invariant.  It is only used as a fallback when the target's WAL from
-	 * the last common checkpoint carries no orioledb transactions at all --
-	 * then no replayed xid can violate the invariant, and the (necessarily
-	 * higher) lastXid still lets recovery drain any in-progress checkpoint
-	 * oxids.
+	 * The promotion supplies a floor for both timelines after divergence.
+	 * Replay also reads the common WAL from the checkpoint to divergence. The
+	 * target's diverged WAL and its control file cannot bound the source:
+	 * transactions that only lock rows take OXids without writing WAL.
 	 */
-	if (OXidIsValid(orioledb_map->minReplayXid))
-		orioledb_map->divXid = orioledb_map->minReplayXid;
-	else if (OXidIsValid(targetLastXid))
-		orioledb_map->divXid = targetLastXid;
-	else if (!OXidIsValid(orioledb_map->divXid))
-		pg_fatal("could not determine lastXid for orioledb rewind");
-	pg_log_debug("divXid: %lu (minReplayXid=%lu, targetLastXid=%lu)",
-				 (unsigned long) orioledb_map->divXid,
-				 (unsigned long) orioledb_map->minReplayXid,
-				 (unsigned long) targetLastXid);
+	orioledb_map->divXid = Min(orioledb_map->divXid, orioledb_map->minCommonXid);
+	pg_log_debug("divXid: %lu", (unsigned long) orioledb_map->divXid);
 	if (debug)
 		orioledb_key_map_print(orioledb_map);
 	if (dry_run)
