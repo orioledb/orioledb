@@ -273,21 +273,27 @@ btree_try_merge_pages(BTreeDescr *desc,
 	{
 		BTreeMetaPage *meta_page = BTREE_GET_META(desc);
 		uint32		prevLeafPagesNum PG_USED_FOR_ASSERTS_ONLY;
+		bool		account_merge = copy_blkno &&
+			(desc->storageType == BTreeStoragePersistence ||
+			 desc->storageType == BTreeStorageUnlogged);
 
 		/*
-		 * The running checkpoint already wrote the right page (copy_blkno),
-		 * so its image keeps both leaves.  Count that for its map file
-		 * header, unless the header is already taken.  The lock keeps the
-		 * decrement and the count together against that header read.
+		 * Undo the live count decrement for a merge behind the walk.
+		 * A split behind the walk already subtracted its new leaf, so
+		 * a subsequent merge of that leaf cancels the split's adjustment.
+		 * Keep the adjustment and decrement together against the header read.
 		 */
-		if (copy_blkno)
+		if (account_merge)
 		{
 			LWLockAcquire(&meta_page->copyBlknoLock, LW_SHARED);
-			if (checkpoint_state->treeType == desc->type &&
+			if (checkpoint_number == checkpoint_state->lastCheckpointNumber + 2 &&
+				checkpoint_state->treeType == desc->type &&
 				checkpoint_state->datoid == desc->oids.datoid &&
+				checkpoint_state->tablespace == desc->oids.spcoid &&
 				checkpoint_state->relnode == desc->oids.relnode &&
-				checkpoint_state->curKeyType != CurKeyFinished)
-				pg_atomic_fetch_add_u32(&meta_page->leafPagesMergedBehindChkp, 1);
+				(checkpoint_state->curKeyType == CurKeyValue ||
+				 checkpoint_state->curKeyType == CurKeyGreatest))
+				pg_atomic_fetch_add_u32(&meta_page->checkpointLeafPagesDelta, 1);
 		}
 
 		/*
@@ -303,7 +309,7 @@ btree_try_merge_pages(BTreeDescr *desc,
 			pg_atomic_fetch_sub_u32(&meta_page->leafPagesNum, 1);
 		Assert(prevLeafPagesNum > 0);
 
-		if (copy_blkno)
+		if (account_merge)
 			LWLockRelease(&meta_page->copyBlknoLock);
 	}
 
