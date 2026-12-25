@@ -104,8 +104,16 @@ typedef struct KeyIterator
 	OTuple		first_key_tup;
 	OTuple		last_key_tup;
 	uint8		last_deleted;
+	BTreeDescr *td;
+	OSnapshot	snapshot;
 	BTreeIterator *iter;
 } KeyIterator;
+
+/*
+ * The rows to step over on the way to the next key before a new descent of
+ * the tree gets there sooner.
+ */
+#define REWIND_KEY_SEEK_AFTER	32
 
 /* Indexes the source sends whole trees of, see process_key() */
 typedef struct RevivedIndices
@@ -586,10 +594,12 @@ create_key_iterator(BTreeDescr *td,
 	result->first_key_tup.data = first->data;
 	result->last_key_tup.formatFlags = last->tupleFormatFlags;
 	result->last_key_tup.data = last->data;
+	result->td = td;
+	result->snapshot = committed_snapshot;
 
 	result->iter = o_btree_iterator_create(td, &result->first_key_tup,
 										   BTreeKeyNonLeafKey,
-										   &committed_snapshot,
+										   &result->snapshot,
 										   ForwardScanDirection);
 	o_btree_iterator_set_callback(result->iter, get_tup_oxid_callback,
 								  &result->last_deleted);
@@ -605,6 +615,22 @@ key_iterator_iterate(KeyIterator *it)
 	O_TUPLE_SET_NULL(it->new_tup);
 	it->new_tup = o_btree_iterator_fetch(it->iter, NULL, &it->last_key_tup,
 										 BTreeKeyNonLeafKey, true, NULL);
+}
+
+/*
+ * Moves to the first row not before the key with a new descent of the tree,
+ * under the same snapshot.  The keys of a small divergence are far apart in
+ * a big tree: stepping from one to the next would read all of it.
+ */
+static void
+key_iterator_seek(KeyIterator *it, OTuple *key)
+{
+	btree_iterator_free(it->iter);
+	it->iter = o_btree_iterator_create(it->td, key, BTreeKeyNonLeafKey,
+									   &it->snapshot, ForwardScanDirection);
+	o_btree_iterator_set_callback(it->iter, get_tup_oxid_callback,
+								  &it->last_deleted);
+	key_iterator_iterate(it);
 }
 
 static void
@@ -701,6 +727,7 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 	OTuple		old_tup = {.data = old_key->data,
 	.formatFlags = old_key->tupleFormatFlags};
 	int			cmp = -1;
+	int			steps = 0;
 	StringInfo	str = &out->buf;
 
 	if (O_TUPLE_IS_NULL(it->new_tup))
@@ -712,7 +739,10 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 
 	while (!O_TUPLE_IS_NULL(it->new_tup) && (cmp > 0))
 	{
-		key_iterator_iterate(it);
+		if (++steps > REWIND_KEY_SEEK_AFTER)
+			key_iterator_seek(it, &old_tup);
+		else
+			key_iterator_iterate(it);
 		if (!O_TUPLE_IS_NULL(it->new_tup))
 			cmp = o_btree_cmp(td, (void *) &old_tup, BTreeKeyNonLeafKey,
 							  (void *) &it->new_tup, BTreeKeyLeafTuple);
