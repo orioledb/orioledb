@@ -87,7 +87,10 @@
  * The rewind file the plugin writes into the target's orioledb_data:
  *
  *		header: magic, version, chkptrec, divXid, checkpoint number, chkptredo,
- *				the wiped tree count and OIDs, then the scan hint count and entries
+ *				the wiped tree count and OIDs, then the scan hint count
+ *				each hint has its fixed part, a uint8 that says whether the
+ *				old rows cover every delete, the byte length (uint64) of old
+ *				rows, then those rows (uint32 length, uint8 format flags, data)
  *		the answer of the source, see orioledb_pg_rewind_new_row_versions()
  *		CRC-32C of all the above
  *
@@ -95,7 +98,9 @@
  * that wrote it.  The answer of the source is in network byte order.
  */
 #define REWIND_FILE_MAGIC		0x4F52574E	/* "ORWN" */
-#define REWIND_FILE_VERSION		3
+#define REWIND_FILE_LEGACY_VERSION	3
+#define REWIND_FILE_VERSION		4
+#define REWIND_OLD_ROW_MAX_SIZE	BLCKSZ
 
 /*
  * A table whose target WAL limits the possible secondary-index changes: it
