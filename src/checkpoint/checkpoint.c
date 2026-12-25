@@ -3384,11 +3384,11 @@ checkpoint_leaf_split_behind(BTreeDescr *desc, Page page)
 			continue;
 
 		same_tree = chkp_ordering_cmp(desc->type, desc->oids.datoid,
-									 desc->oids.spcoid, desc->oids.relnode,
-									 checkpoint_state->treeType,
-									 checkpoint_state->datoid,
-									 checkpoint_state->tablespace,
-									 checkpoint_state->relnode) == 0;
+									  desc->oids.spcoid, desc->oids.relnode,
+									  checkpoint_state->treeType,
+									  checkpoint_state->datoid,
+									  checkpoint_state->tablespace,
+									  checkpoint_state->relnode) == 0;
 		cur_key_type = checkpoint_state->curKeyType;
 		if (same_tree && cur_key_type == CurKeyValue)
 			copy_from_fixed_shmem_key(&cur_key, &checkpoint_state->curKeyValue);

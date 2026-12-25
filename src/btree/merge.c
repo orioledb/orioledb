@@ -278,10 +278,10 @@ btree_try_merge_pages(BTreeDescr *desc,
 			 desc->storageType == BTreeStorageUnlogged);
 
 		/*
-		 * Undo the live count decrement for a merge behind the walk.
-		 * A split behind the walk already subtracted its new leaf, so
-		 * a subsequent merge of that leaf cancels the split's adjustment.
-		 * Keep the adjustment and decrement together against the header read.
+		 * Undo the live count decrement for a merge behind the walk. A split
+		 * behind the walk already subtracted its new leaf, so a subsequent
+		 * merge of that leaf cancels the split's adjustment. Keep the
+		 * adjustment and decrement together against the header read.
 		 */
 		if (account_merge)
 		{

@@ -44,9 +44,9 @@ typedef struct
 	pg_atomic_uint32 leafPagesNum;
 
 	/*
-	 * Adjustment to leafPagesNum for the checkpoint image.  Add merges
-	 * and subtract splits behind the walk, using the same unsigned
-	 * arithmetic as the header count.  Protected by copyBlknoLock.
+	 * Adjustment to leafPagesNum for the checkpoint image.  Add merges and
+	 * subtract splits behind the walk, using the same unsigned arithmetic as
+	 * the header count.  Protected by copyBlknoLock.
 	 */
 	pg_atomic_uint32 checkpointLeafPagesDelta;
 

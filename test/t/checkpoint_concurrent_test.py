@@ -938,7 +938,8 @@ class CheckpointConcurrentTest(BaseTest):
 
 	def test_leaf_splits_and_merges_behind_checkpoint_walk(self):
 		node = self.node
-		node.append_conf('postgresql.conf', """
+		node.append_conf(
+		    'postgresql.conf', """
 			orioledb.enable_stopevents = true
 			checkpoint_timeout = 1d
 			autovacuum = off
