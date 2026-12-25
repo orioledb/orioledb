@@ -544,16 +544,17 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    "UPDATE o_test SET cnt = cnt + 1 WHERE id IN (7, 11);")
 
 				# The source puts rows under the keys deleted on the target
-				replica.safe_psql("""
-                    UPDATE o_test SET val = 'orig' WHERE id IN (5, 9);
-                    UPDATE o_test SET val = 'b1' WHERE id = 5;
-                    UPDATE o_test SET val = 'c1' WHERE id = 9;
-                    UPDATE o_test SET val = 'd1' WHERE id = 11;
-                    BEGIN;
-                    UPDATE o_test SET val = 'b2' WHERE id IN (5, 9, 11);
-                    ROLLBACK;
-                    UPDATE o_test SET val = 'src' WHERE id = 7;
-                """)
+				for sql in [
+				    "UPDATE o_test SET val = 'orig' WHERE id IN (5, 9);",
+				    "UPDATE o_test SET val = 'b1' WHERE id = 5;",
+				    "UPDATE o_test SET val = 'c1' WHERE id = 9;",
+				    "UPDATE o_test SET val = 'd1' WHERE id = 11;", """
+                        BEGIN;
+                        UPDATE o_test SET val = 'b2' WHERE id IN (5, 9, 11);
+                        ROLLBACK;
+                    """, "UPDATE o_test SET val = 'src' WHERE id = 7;"
+				]:
+					replica.safe_psql(sql)
 				self.horizon_workload(replica, 20, 'src', rollback_every=3)
 
 				self.rewind_and_follow(master, replica)

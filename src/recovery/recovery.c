@@ -244,6 +244,13 @@ typedef struct
 	bool		wal_xid;
 
 	/*
+	 * pg_rewind left the trees with what this transaction wrote before the
+	 * checkpoint the replay starts after (see settle_oxids()).  No worker has
+	 * a state for it, unlike for a transaction of the xids file.
+	 */
+	bool		settled_xid;
+
+	/*
 	 * Replay applied an INSERT/UPDATE/DELETE/REINSERT on behalf of this
 	 * transaction.  These are exactly the records that set
 	 * local_wal.has_material_changes on the primary, and therefore exactly
@@ -254,6 +261,13 @@ typedef struct
 	/* usage map */
 	bool	   *used_by;
 } RecoveryXidState;
+
+/*
+ * The trees may hold what the transaction wrote before the replay started,
+ * so every worker has to learn how it finishes before the next record.
+ */
+#define XID_STATE_IN_ALL_WORKERS(state) \
+	((state)->checkpoint_xid || (state)->settled_xid)
 
 #define RetainUndoNodeGetRecoveryXidState(node, undoType) \
 	((RecoveryXidState *) ((Pointer) (node) - \
@@ -2990,6 +3004,7 @@ recovery_switch_to_oxid(OXid oxid, int worker_id)
 			cur_state->invalidate_typcache = false;
 			cur_state->o_tables_meta_locked = false;
 			cur_state->checkpoint_xid = false;
+			cur_state->settled_xid = false;
 			cur_state->wal_modify = false;
 			if (worker_id < 0 && !*recovery_single_process)
 				cur_state->used_by = palloc0((recovery_pool_size_guc + recovery_idx_pool_size_guc) *
@@ -5416,6 +5431,7 @@ WalParseResult
 replay_on_record(WalReaderState *r, WalRecord *rec)
 {
 	ReplayWalDescCtx *ctx = (ReplayWalDescCtx *) r->ctx;
+	bool		settled;
 
 	Assert(rec);
 
@@ -5458,8 +5474,10 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 	{
 		case WAL_REC_XID:
 			advance_oxids(rec->oxid);
-			unsettle_oxid(rec->oxid);
+			settled = unsettle_oxid(rec->oxid);
 			recovery_switch_to_oxid(rec->oxid, -1);
+			if (settled)
+				cur_recovery_xid_state->settled_xid = true;
 
 			/*
 			 * Remember the heap xid this transaction rides on.  A transaction
@@ -5531,7 +5549,8 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 					workers_send_oxid_finish(ctx->xlogRecEndPtr,
 											 cur_recovery_xid_state->needs_feedback,
 											 commit);
-					if (cur_recovery_xid_state->systree_modified || cur_recovery_xid_state->checkpoint_xid)
+					if (cur_recovery_xid_state->systree_modified ||
+						XID_STATE_IN_ALL_WORKERS(cur_recovery_xid_state))
 					{
 						sync = true;
 						workers_synchronize(xlogPtr, false);
@@ -6212,7 +6231,7 @@ o_xact_redo_hook(TransactionId xid, XLogRecPtr lsn, bool commit)
 									 cur_recovery_xid_state->needs_feedback,
 									 commit);
 			if (cur_recovery_xid_state->systree_modified ||
-				cur_recovery_xid_state->checkpoint_xid)
+				XID_STATE_IN_ALL_WORKERS(cur_recovery_xid_state))
 			{
 				sync = true;
 				workers_synchronize(lsn, false);
@@ -6622,7 +6641,7 @@ workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback, bool commit)
 		 * need to update their local hashes.
 		 */
 		if (cur_recovery_xid_state->used_by[i] ||
-			cur_recovery_xid_state->checkpoint_xid)
+			XID_STATE_IN_ALL_WORKERS(cur_recovery_xid_state))
 		{
 			state = &workers_pool[i];
 
