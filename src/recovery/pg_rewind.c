@@ -1346,10 +1346,20 @@ rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
  * inputs are needed to find its deleted secondary entries. Match the
  * attribute numbering of pull_varattnos(), including its whole-row bit.
  */
+static Bitmapset *
+rewind_index_expression_attrs(OIndexDescr *index)
+{
+	Bitmapset  *refs = NULL;
+
+	pull_varattnos((Node *) index->expressions, 1, &refs);
+	pull_varattnos((Node *) index->predicate, 1, &refs);
+	return refs;
+}
+
 static bool
 rewind_old_index_needs_toast(OIndexDescr *index, const Bitmapset *toasted)
 {
-	Bitmapset  *refs = NULL;
+	Bitmapset  *refs;
 	bool		needs_toast;
 	int			i;
 
@@ -1362,8 +1372,7 @@ rewind_old_index_needs_toast(OIndexDescr *index, const Bitmapset *toasted)
 			return true;
 	}
 
-	pull_varattnos((Node *) index->expressions, 1, &refs);
-	pull_varattnos((Node *) index->predicate, 1, &refs);
+	refs = rewind_index_expression_attrs(index);
 	needs_toast = bms_is_member(-FirstLowInvalidHeapAttributeNumber, refs) ||
 		bms_overlap(refs, toasted);
 	bms_free(refs);
@@ -1468,25 +1477,43 @@ rewind_changed_index_inputs(OTableDescr *table, HTAB *scan_hints)
 static bool
 rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
 {
+	Bitmapset  *refs;
 	int			i;
+	bool		unchanged = true;
 
 	if (changed == PG_UINT64_MAX)
 		return false;
 	/* No update changed a column: any index has the entries of its rows */
 	if (changed == 0)
 		return true;
-	if (index->expressions != NIL || index->predicate != NIL)
-		return false;
 
 	for (i = 0; i < index->leafTupdesc->natts; i++)
 	{
 		AttrNumber	attnum = index->tableAttnums[i];
 
+		if (attnum == EXPR_ATTNUM && index->expressions != NIL)
+			continue;
 		if (attnum <= 0 || attnum > 64 ||
 			(changed & (UINT64CONST(1) << (attnum - 1))) != 0)
 			return false;
 	}
-	return true;
+
+	refs = rewind_index_expression_attrs(index);
+	i = -1;
+	while ((i = bms_next_member(refs, i)) >= 0)
+	{
+		AttrNumber	attnum = i + FirstLowInvalidHeapAttributeNumber;
+
+		/* A whole-row or system-column reference is not in the mask. */
+		if (attnum <= 0 || attnum > 64 ||
+			(changed & (UINT64CONST(1) << (attnum - 1))) != 0)
+		{
+			unchanged = false;
+			break;
+		}
+	}
+	bms_free(refs);
+	return unchanged;
 }
 
 /*
