@@ -316,6 +316,31 @@ class PgRewindHorizonsTest(PgRewindBase):
 		        "SELECT id, val FROM o_truncated WHERE val = 'original' ORDER BY id"
 		    ], tables=('o_test', 'o_truncated'))
 
+	def test_pg_rewind_skips_other_scans_after_in_place_truncate(self):
+		truncate_again = """
+            BEGIN;
+            TRUNCATE o_truncated;
+            INSERT INTO o_truncated VALUES (3, 'target');
+            DO $$
+            DECLARE first_filenode oid := pg_relation_filenode('o_truncated');
+            BEGIN
+                TRUNCATE o_truncated;
+                IF pg_relation_filenode('o_truncated') <> first_filenode THEN
+                    RAISE EXCEPTION 'expected an in-place truncate';
+                END IF;
+            END $$;
+            COMMIT;
+        """
+
+		setup = self.ROWS_SETUP + """
+            CREATE TABLE o_truncated (id int, val text) USING orioledb;
+            INSERT INTO o_truncated VALUES (1, 'source');
+        """
+		self.check_skip_of_unaffected_indexes(
+		    setup, [], self.source_reinserts_sql(),
+		    [truncate_again] + self.target_deletes_sql(),
+		    self.ROWS_INDEXES, self.ROWS_SCANS, tables=('o_test', 'o_truncated'))
+
 	def test_pg_rewind_skips_scans_on_other_table_after_add_column(self):
 		self.check_skip_of_unaffected_indexes(
 		    self.TRUNCATE_SETUP, [], self.source_reinserts_sql(), [
