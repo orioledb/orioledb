@@ -170,7 +170,7 @@ typedef struct OrioledbKeyMap
 	 * and the ones in progress at the divergence point, whose rows are the
 	 * rollback keys.  The scan hints name the tables where the WAL we scan
 	 * only inserts rows, deletes them and updates the listed columns, and
-	 * that have no rollback keys.  A transaction that finished before the
+	 * whose rollback keys only name fresh inserts.  A transaction that finished before the
 	 * divergence point is the same on both servers, so are the entries it
 	 * deleted, before the last common checkpoint as well as after it.
 	 */
@@ -1024,7 +1024,7 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 	{
 		OrioledbTreeKey tree_key = {0};
 		ORelOids	tree_oids;
-		uint8		deleted;
+		uint8		key_action;
 		uint8		formatFlags;
 		uint32		len;
 		OXid		rolled_back_oxid;
@@ -1049,7 +1049,7 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 			 tree_key.type != oIndexBridge))
 			pg_fatal("unsupported tree type in %s", what);
 
-		deleted = *(uint8 *) ptr;
+		key_action = *(uint8 *) ptr;
 		ptr += sizeof(uint8);
 		formatFlags = *(uint8 *) ptr;
 		ptr += sizeof(uint8);
@@ -1065,11 +1065,15 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 								 create_orioledb_key(0, len, ptr, formatFlags));
 
 		/*
-		 * The transaction changed this row before our scan, maybe its indexed
-		 * columns.  Only a table row names its table.
+		 * Changes before our scan can leave secondary tombstones. An
+		 * insert that added a fresh primary tuple leaves none, but an
+		 * update or delete of it would have its own rollback key.
 		 */
 		if (!IS_SYS_TREE_OIDS(tree_oids) && tree_key.type == oIndexInvalid)
-			orioledb_key_map_current_tree(map)->unknown_changes = true;
+		{
+			if (key_action != REWIND_PROMOTION_KEY_INSERTED)
+				orioledb_key_map_current_tree(map)->unknown_changes = true;
+		}
 		else
 			map->can_skip_secondary_scans = false;
 
@@ -1090,7 +1094,7 @@ add_rewind_key_entries(OrioledbKeyMap *map, char *ptr, char *end,
 		 * target before the last common checkpoint, where the target's WAL
 		 * scan does not look.
 		 */
-		if (deleted)
+		if (key_action == REWIND_PROMOTION_KEY_DELETED)
 			remember_deleted_index(map, ptr, len);
 		ptr += len;
 		nkeys++;
