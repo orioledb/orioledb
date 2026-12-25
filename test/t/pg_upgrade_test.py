@@ -246,6 +246,31 @@ class PgUpgradeTest(BaseTest):
 		                    dbname='old_ext')
 		self.upgrade('copy')
 
+	def test_database_without_plpgsql(self):
+		old = self.node
+		old.safe_psql("CREATE DATABASE no_plpgsql;")
+		old.safe_psql("DROP EXTENSION plpgsql;", dbname='no_plpgsql')
+		old.stop()
+
+		new = self.initNode(self.getBasePort() + 1, 'new_tgsn')
+		self.restoredNode = new
+		new.start()
+		# pg_upgrade recreates databases from the new cluster's template0.
+		new.safe_psql("ALTER DATABASE template0 ALLOW_CONNECTIONS true;")
+		new.safe_psql("DROP EXTENSION plpgsql;", dbname='template0')
+		new.safe_psql("ALTER DATABASE template0 ALLOW_CONNECTIONS false;")
+		new.stop()
+
+		with tempfile.TemporaryDirectory() as self.socketdir:
+			res = self.pg_upgrade(old, new, 'copy')
+			self.assertEqual(res.returncode, 0, res.stdout)
+			self.assertNotIn('could not refresh OrioleDB expressions', res.stdout)
+
+		new.start()
+		self.assertEqual(new.execute(
+		    "SELECT extname FROM pg_extension WHERE extname = 'plpgsql';",
+		    dbname='no_plpgsql'), [])
+
 	def test_check_without_module(self):
 		# A forgotten -e leaves the OrioleDB files behind, so pg_upgrade warns
 		old = self.node

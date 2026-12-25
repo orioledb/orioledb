@@ -182,9 +182,28 @@ transfer_dir(const char *old_dir, const char *new_dir)
 	closedir(dir);
 }
 
+/* Remove files the new server created while pg_upgrade restored the schema. */
+static void
+remove_transfer_destination(const char *new_dir)
+{
+	struct stat st;
+
+	if (lstat(new_dir, &st) != 0)
+	{
+		if (errno == ENOENT)
+			return;
+		pg_fatal("could not stat directory \"%s\": %m", new_dir);
+	}
+	if (!S_ISDIR(st.st_mode))
+		pg_fatal("\"%s\" is not a directory", new_dir);
+	if (!rmtree(new_dir, true))
+		pg_fatal("could not remove directory \"%s\"", new_dir);
+}
+
 /*
- * Replace new_dir with the contents of old_dir.  A missing old_dir is fine
- * unless it is required.  old_dir may be a symlink to a directory elsewhere.
+ * Replace new_dir with the contents of old_dir.  If an optional old_dir is
+ * missing, discard the destination files anyway.  old_dir may be a symlink
+ * to a directory elsewhere.
  */
 static void
 transfer_location(const char *old_dir, const char *new_dir, bool required)
@@ -195,7 +214,10 @@ transfer_location(const char *old_dir, const char *new_dir, bool required)
 	if (lstat(old_dir, &st) != 0)
 	{
 		if (errno == ENOENT && !required)
+		{
+			remove_transfer_destination(new_dir);
 			return;
+		}
 		pg_fatal("could not stat directory \"%s\": %m", old_dir);
 	}
 	is_link = S_ISLNK(st.st_mode);
@@ -206,9 +228,7 @@ transfer_location(const char *old_dir, const char *new_dir, bool required)
 
 	pg_log(PG_VERBOSE, "transferring \"%s\" to \"%s\"", old_dir, new_dir);
 
-	/* Files the new server created while pg_upgrade restored the schema */
-	if (!rmtree(new_dir, true) && errno != ENOENT)
-		pg_fatal("could not remove directory \"%s\"", new_dir);
+	remove_transfer_destination(new_dir);
 
 #if PG_VERSION_NUM >= 180000
 	if (user_opts.transfer_mode == TRANSFER_MODE_SWAP)
@@ -295,25 +315,27 @@ _PG_upgrade_finish(void)
 {
 	for (int dbnum = 0; dbnum < new_cluster.dbarr.ndbs; dbnum++)
 	{
-		PGconn	   *conn = connectToServer(&new_cluster,
-										   new_cluster.dbarr.dbs[dbnum].db_name);
+		const char *dbname = new_cluster.dbarr.dbs[dbnum].db_name;
+		PGconn	   *conn = connectToServer(&new_cluster, dbname);
+		PGresult   *res;
 
-		PQclear(executeQueryOrDie(conn,
-								  "DO $$\n"
-								  "BEGIN\n"
-								  "	IF EXISTS (SELECT FROM pg_catalog.pg_extension\n"
-								  "			   WHERE extname = 'orioledb') THEN\n"
-								  "		CREATE FUNCTION pg_temp.orioledb_upgrade_refresh() RETURNS void\n"
-								  "			AS '$libdir/orioledb', 'orioledb_upgrade_refresh' LANGUAGE C;\n"
-								  "		BEGIN\n"
-								  "			PERFORM pg_temp.orioledb_upgrade_refresh();\n"
-								  "		EXCEPTION WHEN OTHERS THEN\n"
-								  "			RAISE WARNING 'could not refresh OrioleDB expressions in database \"%%\": %%',\n"
-								  "				pg_catalog.current_database(), SQLERRM;\n"
-								  "		END;\n"
-								  "	END IF;\n"
-								  "END\n"
-								  "$$"));
+		/* Use plain SQL so the finish hook works without plpgsql. */
+		res = PQexec(conn,
+					 "SELECT 1 FROM pg_catalog.pg_extension "
+					 "WHERE extname = 'orioledb'");
+		if (PQresultStatus(res) == PGRES_TUPLES_OK && PQntuples(res) > 0)
+		{
+			PQclear(res);
+			res = PQexec(conn,
+						 "CREATE FUNCTION pg_temp.orioledb_upgrade_refresh() RETURNS void "
+						 "AS '$libdir/orioledb', 'orioledb_upgrade_refresh' LANGUAGE C; "
+						 "SELECT pg_temp.orioledb_upgrade_refresh()");
+		}
+		if (PQresultStatus(res) != PGRES_TUPLES_OK)
+			pg_log(PG_WARNING,
+				   "\nwarning: could not refresh OrioleDB expressions in database \"%s\": %s",
+				   dbname, PQerrorMessage(conn));
+		PQclear(res);
 		PQfinish(conn);
 	}
 }
