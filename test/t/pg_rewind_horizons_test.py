@@ -779,6 +779,39 @@ class PgRewindHorizonsTest(PgRewindBase):
 				    master,
 				    ["SELECT id, val FROM o_test WHERE val > '' ORDER BY id"])
 
+	def test_pg_rewind_skips_scans_for_insert_only_rollback_keys(self):
+		with self.node as target:
+			self.enable_archive(target)
+			target.append_conf(log_min_messages='debug1')
+			target.start()
+			with self.getReplica() as source:
+				target.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				target.safe_psql(self.ROWS_SETUP)
+				source.append_conf(primary_slot_name='replica')
+				source.start()
+
+				with target.connect() as insert:
+					insert.begin()
+					insert.execute("""
+                        INSERT INTO o_test VALUES ('both', 'p', 0, 5001, 5001);
+                        SELECT orioledb_flush_local_wal();
+                    """)
+					target.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(source)
+					source.promote()
+					source.safe_psql("CHECKPOINT;")
+					insert.commit()
+				source.safe_psql(
+				    "INSERT INTO o_test VALUES ('source', 'p', 0, 5001, 5001)"
+				)
+				self.rewind_and_follow(target, source)
+				self.assertEqual(self.skipped_scans(target), self.ROWS_INDEXES)
+				self.assert_same_tables(target, source)
+				self.check_scans_agree(target, self.ROWS_SCANS)
+
 	def test_pg_rewind_walks_index_of_rolled_back_rows(self):
 		"""
         A transaction in progress at the divergence point changed an indexed

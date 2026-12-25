@@ -1993,6 +1993,7 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 	OIndexType	type = desc->type;
 	ORelOids	oids = desc->oids;
 	OTuple		key = tuple;
+	uint8		key_action = 0;
 	bool		key_allocated = false;
 	int			len;
 	MemoryContext oldcxt;
@@ -2042,8 +2043,12 @@ rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
 	appendHton32StringInfo(rewind_keys, oids.reloid);
 	appendHton32StringInfo(rewind_keys, oids.relnode);
 	appendHton32StringInfo(rewind_keys, oids.spcoid);
-	/* pg_rewind revives an index whose entry the transaction deleted */
-	appendStringInfoChar(rewind_keys, (char) (action == BTreeOperationDelete));
+	if (action == BTreeOperationDelete)
+		key_action = REWIND_PROMOTION_KEY_DELETED;
+	else if (action == BTreeOperationInsert && type == oIndexInvalid &&
+			 !IS_SYS_TREE_OIDS(oids))
+		key_action = REWIND_PROMOTION_KEY_INSERTED;
+	appendStringInfoChar(rewind_keys, key_action);
 	appendStringInfoChar(rewind_keys, (char) key.formatFlags);
 	appendHton32StringInfo(rewind_keys, (uint32) len);
 	appendBinaryStringInfoNT(rewind_keys, key.data, len);

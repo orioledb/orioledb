@@ -62,6 +62,13 @@
 /* Control rows before the tree rows carry OXids that must be resolved. */
 #define REWIND_CHECK_OXIDS_TYPE  (-1)
 
+/*
+ * The promotion key action byte. Previously 0 meant any action other than
+ * delete. Only a user table's primary insert can establish insert-only undo.
+ */
+#define REWIND_PROMOTION_KEY_DELETED		1
+#define REWIND_PROMOTION_KEY_INSERTED	2
+
 /* The fixed part of a promotion key, excluding the key data. */
 #define REWIND_KEY_ENTRY_HEADER_SIZE (sizeof(uint64) + 6 * sizeof(uint32) + 2 * sizeof(uint8))
 
