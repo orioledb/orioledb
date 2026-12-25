@@ -31,6 +31,7 @@
 #include "recovery/recovery.h"
 #include "recovery/wal.h"
 #include "tableam/descr.h"
+#include "tableam/toast.h"
 #include "tuple/format.h"
 #include "tuple/toast.h"
 
@@ -65,7 +66,7 @@ PG_FUNCTION_INFO_V1(orioledb_pg_rewind_leaf_attlens);
 
 typedef struct KeyArrayElement
 {
-	uint8		flags;			/* REWIND_KEY_INDEX_GONE only, once made a key */
+	uint8		flags;			/* REWIND_KEY_KEPT_FLAGS only, once made a key */
 	uint8		tupleFormatFlags;
 	uint32		dataLength;
 	char		data[FLEXIBLE_ARRAY_MEMBER];
@@ -441,7 +442,7 @@ make_tree_keys(TreeKeys *tree)
 
 			if (!is_tuple && o_btree_len(td, tup, OKeyLength) == elem->dataLength)
 			{
-				elem->flags &= REWIND_KEY_INDEX_GONE;
+				elem->flags &= REWIND_KEY_KEPT_FLAGS;
 				continue;
 			}
 			if (o_btree_len(td, tup, OTupleLength) != elem->dataLength)
@@ -455,7 +456,7 @@ make_tree_keys(TreeKeys *tree)
 			key = o_btree_tuple_make_key(td, tup, NULL, true, &allocated);
 		}
 
-		tree->keys[i] = make_key_element(elem->flags & REWIND_KEY_INDEX_GONE,
+		tree->keys[i] = make_key_element(elem->flags & REWIND_KEY_KEPT_FLAGS,
 										 key.formatFlags, key.data,
 										 o_btree_len(td, key, OKeyLength));
 		if (allocated)
@@ -729,6 +730,12 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 	int			cmp = -1;
 	int			steps = 0;
 	StringInfo	str = &out->buf;
+	uint8		row_flags = 0;
+
+	if (old_key->flags & REWIND_KEY_DELETED)
+		row_flags |= REWIND_ROW_TARGET_DELETED;
+	if (old_key->flags & REWIND_KEY_INSERTED)
+		row_flags |= REWIND_ROW_TARGET_INSERTED;
 
 	if (O_TUPLE_IS_NULL(it->new_tup))
 		key_iterator_iterate(it);
@@ -754,7 +761,7 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 		int			tup_len = o_btree_len(td, it->new_tup, OTupleLength);
 		bool		deleted = it->last_deleted;
 
-		appendStringInfoChar(str, O_REWIND_FOUND);
+		appendStringInfoChar(str, row_flags | REWIND_ROW_FOUND);
 		append_tuple(str, it->new_tup.formatFlags, it->new_tup.data, tup_len,
 					 &it->last_deleted);
 		if (is_table && !deleted)
@@ -776,7 +783,7 @@ process_key(RewindOutput *out, KeyArrayElement *old_key,
 	{
 		uint8		deleted = true;
 
-		appendStringInfoChar(str, O_REWIND_NOT_FOUND);
+		appendStringInfoChar(str, row_flags);
 		append_tuple(str, old_key->tupleFormatFlags,
 					 old_key->data, old_key->dataLength, &deleted);
 	}
@@ -966,7 +973,7 @@ add_tree_row(TreeKeys *tree, int32 nkeys, char *ptr, uint32 size)
  *
  *		type and four oids of the tree, found (uint8)
  *		if found: the number of keys (uint32), then for each key
- *			found (uint8), deleted (uint8), format flags (uint8), length
+ *			REWIND_ROW_* flags (uint8), deleted (uint8), format flags (uint8), length
  *			(uint32), the source's row or the target's key if not found;
  *			a found row of a table tree is followed by the list of its TOAST
  *			chunks
@@ -1244,6 +1251,36 @@ static OXid rewind_xid_floor = InvalidOXid;
 static int	rewind_rows_in_oxid = 0;
 
 /*
+ * The deleted row the last delete of a table row met in the primary index
+ * while the first pass applied the rewind file, see rewind_take_deleted_row().
+ */
+static OTuple rewind_deleted_row = {0};
+
+/* Set when a delete of a table row could not tell what the row was */
+static bool rewind_old_row_unknown = false;
+
+/*
+ * Keeps the deleted row a delete met in a primary index during the first
+ * pass, for rewind_take_deleted_row().  The caller holds the leaf page lock.
+ */
+void
+rewind_keep_deleted_row(BTreeDescr *desc, OTuple tuple)
+{
+	Size		len;
+
+	Assert(rewind_rows_applying);
+	if (!OXidIsValid(rewind_xid_floor) || desc->type != oIndexPrimary)
+		return;
+
+	if (!O_TUPLE_IS_NULL(rewind_deleted_row))
+		pfree(rewind_deleted_row.data);
+	len = o_btree_len(desc, tuple, OTupleLength);
+	rewind_deleted_row.data = MemoryContextAlloc(TopMemoryContext, len);
+	rewind_deleted_row.formatFlags = tuple.formatFlags;
+	memcpy(rewind_deleted_row.data, tuple.data, len);
+}
+
+/*
  * The target shut down cleanly, so its deletions are settled.  A repeated
  * delete would keep the target's oxid and undo chain.  Once replay reuses
  * that oxid it could mistake the deletion for its own and roll it back.
@@ -1271,6 +1308,46 @@ rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
 	END_CRIT_SECTION();
 }
 
+/*
+ * Gives the caller the deleted row its delete of a primary index tuple met,
+ * if any, for it to freeze the secondary index entries the row left deleted.
+ * False when the row cannot be used for that: nothing is left of it, or it has
+ * TOASTed values, which are gone with the row.
+ */
+bool
+rewind_take_deleted_row(OIndexDescr *primary, OTuple *row)
+{
+	OTupleReaderState reader;
+	int			i;
+
+	if (O_TUPLE_IS_NULL(rewind_deleted_row))
+	{
+		rewind_old_row_unknown = true;
+		return false;
+	}
+	*row = rewind_deleted_row;
+	O_TUPLE_SET_NULL(rewind_deleted_row);
+
+	o_tuple_init_reader(&reader, *row, primary->leafTupdesc,
+						&primary->leafSpec);
+	for (i = 0; i < primary->leafTupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(primary->leafTupdesc, i);
+		bool		isnull;
+		Datum		value = o_tuple_read_next_field(&reader, &isnull);
+
+		if (!isnull && !att->attbyval && att->attlen < 0 &&
+			IS_TOAST_POINTER(DatumGetPointer(value)))
+		{
+			pfree(row->data);
+			O_TUPLE_SET_NULL(*row);
+			rewind_old_row_unknown = true;
+			return false;
+		}
+	}
+	return true;
+}
+
 typedef struct RewindScanHintEntry
 {
 	ORelOids	oids;
@@ -1293,7 +1370,11 @@ rewind_changed_index_inputs(OTableDescr *table, HTAB *scan_hints)
 		primary->leafTupdesc->natts != table->tupdesc->natts)
 		return PG_UINT64_MAX;
 	hint = hash_search(scan_hints, &table->oids, HASH_FIND, NULL);
-	if (!hint || hint->table_version != table->version)
+	if (!hint)
+		return PG_UINT64_MAX;
+	if (hint->changed_leaf_attrs == 0)
+		return 0;
+	if (hint->table_version != table->version)
 		return PG_UINT64_MAX;
 	return hint->changed_leaf_attrs;
 }
@@ -1303,8 +1384,12 @@ rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
 {
 	int			i;
 
-	if (changed == PG_UINT64_MAX || index->expressions != NIL ||
-		index->predicate != NIL)
+	if (changed == PG_UINT64_MAX)
+		return false;
+	/* No update changed a column: any index has the entries of its rows */
+	if (changed == 0)
+		return true;
+	if (index->expressions != NIL || index->predicate != NIL)
 		return false;
 
 	for (i = 0; i < index->leafTupdesc->natts; i++)
@@ -1328,6 +1413,14 @@ rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
  * the same way matter: the ones the target ran after the divergence point
  * and the ones in progress there.  The plugin's scan hints tell which
  * indexes they cannot have touched, see can_skip_secondary_scans there.
+ *
+ * The walk is not needed either when the tombstones can be found through the
+ * rows.  An insert leaves none.  A delete leaves the ones of the row it
+ * deleted: the first pass freezes them when it meets the deleted row in the
+ * primary index, see apply_tbl_delete().  That fails when the row is gone
+ * from the primary index, and when the target's WAL also inserts the row:
+ * the insert may have replaced a row deleted before it.  A partial update
+ * leaves the old values of the columns it changes, hence the scan hints.
  */
 static void
 rewind_freeze_secondary(OIndexDescr *index)
@@ -2328,6 +2421,7 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		OTableDescr *descr = NULL;
 		OIndexDescr *indexDescr = NULL;
 		RewindRowMode mode = REWIND_ROW_REPLACE;
+		bool		old_rows_known = true;
 		uint32		nkeys;
 		uint32		i;
 
@@ -2375,19 +2469,33 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		for (i = 0; i < nkeys; i++)
 		{
 			bool		apply = is_table || !insert_pass;
+			uint8		row_flags;
 			bool		row_found;
 			off_t		row_offset;
 			uint8		deleted;
 
-			row_found = rewind_file_read_u8(rewind_file, &offset, "row header");
+			row_flags = rewind_file_read_u8(rewind_file, &offset, "row header");
+			row_found = (row_flags & REWIND_ROW_FOUND) != 0;
 			row_offset = offset;
 			deleted = rewind_file_read_u8(rewind_file, &row_offset, "row header");
 
+			rewind_old_row_unknown = false;
+			if (!O_TUPLE_IS_NULL(rewind_deleted_row))
+			{
+				pfree(rewind_deleted_row.data);
+				O_TUPLE_SET_NULL(rewind_deleted_row);
+			}
 			(void) replay_rewind_row(rewind_file, read_buf, &offset,
 									 apply ? descr : NULL,
 									 apply ? indexDescr : NULL,
 									 apply ? sys_tree_num : -1,
 									 row_found, mode);
+
+			/* See rewind_freeze_secondary() */
+			if ((row_flags & REWIND_ROW_TARGET_DELETED) &&
+				((row_flags & REWIND_ROW_TARGET_INSERTED) ||
+				 rewind_old_row_unknown))
+				old_rows_known = false;
 
 			/*
 			 * The TOAST chunks of the row, see append_row_toast().  The first
@@ -2403,6 +2511,9 @@ replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
 		{
 			uint64		changed = rewind_changed_index_inputs(descr, scan_hints);
 			int			ix;
+
+			if (!old_rows_known)
+				changed = PG_UINT64_MAX;
 
 			for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
 			{

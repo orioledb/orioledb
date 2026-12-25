@@ -422,7 +422,10 @@ retry:
 			 * place.
 			 */
 			if (rewind_rows_applying && action == BTreeOperationDelete)
+			{
+				rewind_keep_deleted_row(desc, curTuple);
 				rewind_freeze_tombstone(desc, blkno, tuphdr);
+			}
 			unlock_release(&context, true);
 			if (callbackInfo->modifyDeletedCallback)
 				callbackInfo->modifyDeletedCallback(desc, curTuple,
