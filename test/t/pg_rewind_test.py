@@ -968,15 +968,17 @@ class PgRewindTest(PgRewindBase):
 						time.sleep(0.1)
 					con.rollback()
 
+				# Not while the thread runs: its connections read the
+				# environment, which is not safe against a change of it
+				os.environ['PGOPTIONS'] = '-c lock_timeout=5min'
 				unlocker = threading.Thread(target=unlock)
 				unlocker.start()
-				os.environ['PGOPTIONS'] = '-c lock_timeout=5min'
 				try:
 					self.pg_rewind_master(master, replica.port, 'origin')
 				finally:
-					del os.environ['PGOPTIONS']
 					rewind_ended.set()
 					unlocker.join()
+					del os.environ['PGOPTIONS']
 					con.close()
 				primary_conninfo = {
 				    "host": replica.host,
