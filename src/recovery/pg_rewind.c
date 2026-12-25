@@ -45,6 +45,8 @@
 #include "fmgr.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "nodes/bitmapset.h"
+#include "optimizer/optimizer.h"
 #include "pgstat.h"
 #include "port/pg_bswap.h"
 #include "port/pg_crc32c.h"
@@ -1309,15 +1311,63 @@ rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
 }
 
 /*
+ * A deleted row's TOAST chunks may be gone. Only the key and predicate
+ * inputs are needed to find its deleted secondary entries. Match the
+ * attribute numbering of pull_varattnos(), including its whole-row bit.
+ */
+static bool
+rewind_old_indexes_need_toast(OTableDescr *descr, const Bitmapset *toasted)
+{
+	OIndexDescr *primary = GET_PRIMARY(descr);
+	int			ix;
+
+	if (bms_is_empty(toasted))
+		return false;
+	if (primary->bridging || primary->primaryIsCtid ||
+		primary->leafTupdesc->natts != descr->tupdesc->natts)
+		return true;
+
+	for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
+	{
+		OIndexDescr *index = descr->indices[ix];
+		Bitmapset  *refs = NULL;
+		bool		needs_toast;
+		int			i;
+
+		if (index->state != OINDEX_STATE_VALID || rewind_tree_revived(index->oids))
+			continue;
+
+		for (i = 0; i < index->nonLeafTupdesc->natts; i++)
+		{
+			AttrNumber	attnum = index->tableAttnums[i];
+
+			if (attnum > 0 && bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
+											toasted))
+				return true;
+		}
+
+		pull_varattnos((Node *) index->expressions, 1, &refs);
+		pull_varattnos((Node *) index->predicate, 1, &refs);
+		needs_toast = bms_is_member(-FirstLowInvalidHeapAttributeNumber, refs) ||
+			bms_overlap(refs, toasted);
+		bms_free(refs);
+		if (needs_toast)
+			return true;
+	}
+	return false;
+}
+
+/*
  * Gives the caller the deleted row its delete of a primary index tuple met,
- * if any, for it to freeze the secondary index entries the row left deleted.
- * False when the row cannot be used for that: nothing is left of it, or it has
- * TOASTed values, which are gone with the row.
+ * if its secondary keys and predicate results can still be reconstructed.
  */
 bool
-rewind_take_deleted_row(OIndexDescr *primary, OTuple *row)
+rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
 {
+	OIndexDescr *primary = GET_PRIMARY(descr);
 	OTupleReaderState reader;
+	Bitmapset  *toasted = NULL;
+	bool		needs_toast;
 	int			i;
 
 	if (O_TUPLE_IS_NULL(rewind_deleted_row))
@@ -1338,12 +1388,17 @@ rewind_take_deleted_row(OIndexDescr *primary, OTuple *row)
 
 		if (!isnull && !att->attbyval && att->attlen < 0 &&
 			IS_TOAST_POINTER(DatumGetPointer(value)))
-		{
-			pfree(row->data);
-			O_TUPLE_SET_NULL(*row);
-			rewind_old_row_unknown = true;
-			return false;
-		}
+			toasted = bms_add_member(toasted, i + 1 - FirstLowInvalidHeapAttributeNumber);
+	}
+
+	needs_toast = rewind_old_indexes_need_toast(descr, toasted);
+	bms_free(toasted);
+	if (needs_toast)
+	{
+		pfree(row->data);
+		O_TUPLE_SET_NULL(*row);
+		rewind_old_row_unknown = true;
+		return false;
 	}
 	return true;
 }

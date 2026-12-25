@@ -338,18 +338,38 @@ class PgRewindHorizonsTest(PgRewindBase):
 		        "    WHERE id BETWEEN 100 AND 700"
 		    ], [], self.ROWS_SCANS)
 
-	def test_pg_rewind_walks_index_of_deleted_toasted_rows(self):
-		"""
-        A deleted row with TOASTed values cannot give its index entries: the
-        values are gone.
-        """
+	TOAST_DELETES_SETUP = ROWS_SETUP + """
+        UPDATE o_test SET big = (SELECT string_agg(md5(i::text), '')
+                                    FROM generate_series(1, 1000) i)
+            WHERE id BETWEEN 100 AND 700;
+    """
+
+	def test_pg_rewind_skips_scan_after_deletes_with_unindexed_toast(self):
+		"""Deleted rows can have TOASTed fields outside the index inputs."""
 		self.check_skip_of_unaffected_indexes(
-		    self.ROWS_SETUP + """
-                UPDATE o_test SET big = (SELECT string_agg(md5(i::text), '')
-                                            FROM generate_series(1, 1000) i)
-                    WHERE id BETWEEN 100 AND 700;
+		    self.TOAST_DELETES_SETUP, [], self.source_reinserts_sql(),
+		    self.target_deletes_sql(), self.ROWS_INDEXES, self.ROWS_SCANS)
+
+	def test_pg_rewind_walks_index_of_deleted_toasted_rows(self):
+		"""An index predicate can need a deleted row's reclaimed TOAST value."""
+		self.check_skip_of_unaffected_indexes(
+		    self.TOAST_DELETES_SETUP + """
+                CREATE INDEX o_test_toast_pred ON o_test (val)
+                    WHERE length(big) > 100;
             """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
-		    [], self.ROWS_SCANS)
+		    [], self.ROWS_SCANS + [
+		        "SELECT id, val FROM o_test WHERE val < 'zz' AND length(big) > 100 ORDER BY id"
+		    ])
+
+	def test_pg_rewind_walks_expression_index_using_deleted_toast(self):
+		"""An index key can also depend on a reclaimed value via an expression."""
+		self.check_skip_of_unaffected_indexes(
+		    self.TOAST_DELETES_SETUP + """
+                CREATE INDEX o_test_toast_expr ON o_test ((length(big)));
+            """, [], self.source_reinserts_sql(), self.target_deletes_sql(),
+		    [], self.ROWS_SCANS + [
+		        "SELECT id FROM o_test WHERE length(big) > 100 ORDER BY id"
+		    ])
 
 	def test_pg_rewind_commit_after_checkpoint_with_open_trx(self):
 		"""

@@ -1286,7 +1286,7 @@ apply_tbl_delete(OTableDescr *descr, OTuple key,
 				 * again freezes them, see rewind_freeze_secondary().
 				 */
 				if (!rewind_rows_applying ||
-					!rewind_take_deleted_row(id, &tupCopy.tuple))
+					!rewind_take_deleted_row(descr, &tupCopy.tuple))
 					return;
 				tupCopy.csn = COMMITSEQNO_INPROGRESS;
 				deletedRow = true;
