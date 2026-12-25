@@ -627,7 +627,10 @@ static void
 key_iterator_seek(KeyIterator *it, OTuple *key)
 {
 	btree_iterator_free(it->iter);
-	it->iter = o_btree_iterator_create(it->td, key, BTreeKeyNonLeafKey,
+	/* the iterator keeps the pointer to its start key */
+	it->first_key_tup = *key;
+	it->iter = o_btree_iterator_create(it->td, &it->first_key_tup,
+									   BTreeKeyNonLeafKey,
 									   &it->snapshot, ForwardScanDirection);
 	o_btree_iterator_set_callback(it->iter, get_tup_oxid_callback,
 								  &it->last_deleted);
