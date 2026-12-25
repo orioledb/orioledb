@@ -1927,6 +1927,20 @@ record_partial_update_columns(OrioledbKeyMap *map, OrioledbTree *tree,
 }
 
 static void
+record_metadata_scope(OrioledbKeyMap *map, OrioledbTreeKey scope)
+{
+	if (map->nmetadata_tables == map->metadata_tables_allocated)
+	{
+		map->metadata_tables_allocated = map->metadata_tables_allocated ?
+			map->metadata_tables_allocated * 2 : 8;
+		map->metadata_tables = pg_realloc_array(map->metadata_tables,
+											 OrioledbTreeKey,
+											 map->metadata_tables_allocated);
+	}
+	map->metadata_tables[map->nmetadata_tables++] = scope;
+}
+
+static void
 record_meta_unlock(OrioledbKeyMap *map, const WalRecord *rec)
 {
 	ORelOids	oids = rec->u.unlock.oids;
@@ -1974,15 +1988,7 @@ record_meta_unlock(OrioledbKeyMap *map, const WalRecord *rec)
 		return;
 	}
 
-	if (map->nmetadata_tables == map->metadata_tables_allocated)
-	{
-		map->metadata_tables_allocated = map->metadata_tables_allocated ?
-			map->metadata_tables_allocated * 2 : 8;
-		map->metadata_tables = pg_realloc_array(map->metadata_tables,
-											 OrioledbTreeKey,
-											 map->metadata_tables_allocated);
-	}
-	map->metadata_tables[map->nmetadata_tables++] = scope;
+	record_metadata_scope(map, scope);
 }
 
 static void
@@ -2131,6 +2137,26 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 			break;
 
 		case WAL_REC_TRUNCATE:
+			{
+				ORelOids	oids = rec->u.truncate.oids;
+				OrioledbTreeKey scope = {
+					.type = oIndexInvalid,
+					.datoid = oids.datoid,
+					.reloid = oids.reloid
+				};
+
+				/*
+				 * In-place truncate names the table it reset. Any catalog
+				 * windows the operation also emits are checked separately.
+				 */
+				if (oids.datoid <= SYS_TREES_DATOID ||
+					!OidIsValid(oids.reloid) || !OidIsValid(oids.relnode))
+					orioledb_map->can_skip_secondary_scans = false;
+				else if (orioledb_map->can_skip_secondary_scans)
+					record_metadata_scope(orioledb_map, scope);
+				break;
+			}
+
 		case WAL_REC_DATABASE_COPY:
 		case WAL_REC_DATABASE_CREATE_COPY:
 		case WAL_REC_CIC_INDEX_VALID:
@@ -2239,14 +2265,6 @@ pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
 																 0));
 			}
 			break;
-
-			/*
-			 * WAL_REC_TRUNCATE is only logged for a relfilenode created by
-			 * the same transaction, whose trees are new: the target created
-			 * them after the divergence point (mark_target_created() removes
-			 * them) or the source has them too.  An ordinary TRUNCATE gives
-			 * the table new trees.
-			 */
 
 		case WAL_REC_UPDATE_PARTIAL:
 			{
