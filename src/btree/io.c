@@ -48,7 +48,6 @@
 #include "pgstat.h"
 #include "storage/bufmgr.h"
 #include "storage/checksum.h"
-#include "storage/checksum_impl.h"
 #include "utils/memutils.h"
 #include "utils/inval.h"
 #include "utils/syscache.h"
@@ -83,17 +82,12 @@ typedef struct IOWriteBack
 typedef union
 {
 	OrioleDBOndiskPageHeader phdr;
-	uint32		data[ORIOLEDB_BLCKSZ / (sizeof(uint32) * N_SUMS)][N_SUMS];
+	uint32		data[ORIOLEDB_BLCKSZ / sizeof(uint32)];
 } OrioleDBChecksummablePage;
 
 
 StaticAssertDecl(sizeof(OrioleDBChecksummablePage) == ORIOLEDB_BLCKSZ,
 				 "OrioleDBChecksummablePage size doesn't match ORIOLEDB_BLCKSZ");
-
-StaticAssertDecl(ORIOLEDB_BLCKSZ % (sizeof(uint32) * N_SUMS) == 0,
-				 "ORIOLEDB_BLCKSZ is not a multiple of sizeof(uint32) * N_SUMS");
-StaticAssertDecl(ORIOLEDB_COMP_BLCKSZ % (sizeof(uint32) * N_SUMS) == 0,
-				 "ORIOLEDB_COMP_BLCKSZ is not a multiple of sizeof(uint32) * N_SUMS");
 
 static IOWriteBack io_writeback =
 {
@@ -1377,53 +1371,15 @@ convert_orioledb_page_version(Pointer img)
 	elog(FATAL, "Page version conversion is not implemented");
 }
 
-static inline uint32
-oriole_checksum_block_len(uint32 blk_size)
-{
-	return (uint32) (blk_size / (sizeof(uint32) * N_SUMS));
-}
-
-/*
- * Block checksum algorithm.  The page must be adequately aligned
- * (at least on 4-byte boundary).
- */
-static inline uint32
-oriole_checksum_block(const OrioleDBChecksummablePage *page, uint32 len)
-{
-	uint32		sums[N_SUMS];
-	uint32		result = 0;
-	uint32		i,
-				j;
-
-	/* initialize partial checksums to their corresponding offsets */
-	memcpy(sums, checksumBaseOffsets, sizeof(checksumBaseOffsets));
-
-	/* main checksum calculation */
-	for (i = 0; i < len; i++)
-		for (j = 0; j < N_SUMS; j++)
-			CHECKSUM_COMP(sums[j], page->data[i][j]);
-
-	/* finally add in two rounds of zeroes for additional mixing */
-	for (i = 0; i < 2; i++)
-		for (j = 0; j < N_SUMS; j++)
-			CHECKSUM_COMP(sums[j], 0);
-
-	/* xor fold partial checksums together */
-	for (i = 0; i < N_SUMS; i++)
-		result ^= sums[i];
-
-	return result;
-}
-
 static bool
 check_orioledb_page_checksum(OrioleDBOndiskPageHeader ondisk_page_header,
-							 char *buf, const char *label, uint32 len)
+							 char *buf, const char *label, uint32 size)
 {
 	uint16		computedCheckSum = 0;
 
 	((OrioleDBOndiskPageHeader *) buf)->checkSum = 0;
 
-	computedCheckSum = (uint16) ((oriole_checksum_block((const OrioleDBChecksummablePage *) buf, len) % 65535) + 1);
+	computedCheckSum = (uint16) ((oriole_checksum_block(buf, size) % 65535) + 1);
 
 	elog(DEBUG1, "Read %s disk page: stored checksum %u, computed checksum %u",
 		 label, ondisk_page_header.checkSum, computedCheckSum);
@@ -1515,7 +1471,7 @@ btree_finish_plain_page_read(Pointer img, bool checksumVerified)
 
 	if (orioledb_checksums_enabled && !checksumVerified &&
 		!check_orioledb_page_checksum(ondisk_page_header, img, "plain",
-									  oriole_checksum_block_len(ORIOLEDB_BLCKSZ)))
+									  ORIOLEDB_BLCKSZ))
 		return OReadPageResultChecksumFailed;
 
 	elog(DEBUG1, "Read plain disk page: checkpoint %u", ondisk_page_header.checkpointNum);
@@ -1542,8 +1498,7 @@ btree_plain_page_checksum_ok(Pointer img)
 
 	Assert(((uintptr_t) img % sizeof(uint32)) == 0);
 	header->checkSum = 0;
-	computed = (uint16) ((oriole_checksum_block((const OrioleDBChecksummablePage *) img,
-												oriole_checksum_block_len(ORIOLEDB_BLCKSZ)) % 65535) + 1);
+	computed = (uint16) ((oriole_checksum_block(img, ORIOLEDB_BLCKSZ) % 65535) + 1);
 	header->checkSum = stored;
 	return computed == stored;
 }
@@ -1618,7 +1573,7 @@ read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink,
 			needs_page_version_convert = check_orioledb_page_version(ondisk_page_header);
 
 			if (orioledb_checksums_enabled &&
-				!check_orioledb_page_checksum(ondisk_page_header, buf, "compressed", oriole_checksum_block_len(read_size)))
+				!check_orioledb_page_checksum(ondisk_page_header, buf, "compressed", read_size))
 				return OReadPageResultChecksumFailed;
 
 			needs_compress_version_convert = check_orioledb_compress_version(ondisk_page_header);
@@ -1662,7 +1617,7 @@ read_page_from_disk(BTreeDescr *desc, Pointer img, uint64 downlink,
 				 */
 				memcpy(img, &ondisk_page_header, O_PAGE_HEADER_SIZE);
 
-				if (!check_orioledb_page_checksum(ondisk_page_header, img, "compressed (len=1)", oriole_checksum_block_len(ORIOLEDB_BLCKSZ)))
+				if (!check_orioledb_page_checksum(ondisk_page_header, img, "compressed (len=1)", ORIOLEDB_BLCKSZ))
 					return OReadPageResultChecksumFailed;
 			}
 
@@ -1722,7 +1677,7 @@ write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
 		memcpy(&buf[O_PAGE_HEADER_SIZE], page + O_PAGE_HEADER_SIZE, ORIOLEDB_BLCKSZ - O_PAGE_HEADER_SIZE);
 
 		if (orioledb_checksums_enabled)
-			ondisk_page_header->checkSum = (uint16) ((oriole_checksum_block(&cp, oriole_checksum_block_len(write_size)) % 65535) + 1);
+			ondisk_page_header->checkSum = (uint16) ((oriole_checksum_block(&cp, write_size) % 65535) + 1);
 
 		err = btree_smgr_write(desc, buf, chkpNum, write_size, byte_offset) != write_size;
 
@@ -1768,7 +1723,7 @@ write_page_to_disk(BTreeDescr *desc, FileExtent *extent, uint32 curChkpNum,
 
 			memcpy(buf, &ondisk_page_header, O_PAGE_HEADER_SIZE);
 			memcpy(&buf[O_PAGE_HEADER_SIZE], body, image_size - O_PAGE_HEADER_SIZE);
-			ondisk_page_header.checkSum = (uint16) ((oriole_checksum_block(&cp, oriole_checksum_block_len(image_size)) % 65535) + 1);
+			ondisk_page_header.checkSum = (uint16) ((oriole_checksum_block(&cp, image_size) % 65535) + 1);
 		}
 
 		write_size = O_PAGE_HEADER_SIZE;
