@@ -1749,3 +1749,640 @@ static bool rewind_old_row_unknown = false;
 
 /* Indexes whose old keys the current rewind row cannot supply. */
 static Bitmapset *rewind_old_indexes_unknown = NULL;
+
+/*
+ * Keeps the deleted row a delete met in a primary index during the first
+ * pass, for rewind_take_deleted_row().  The caller holds the leaf page lock.
+ */
+void
+rewind_keep_deleted_row(BTreeDescr *desc, OTuple tuple)
+{
+	Size		len;
+
+	Assert(rewind_rows_applying);
+	if (!OXidIsValid(rewind_xid_floor) || desc->type != oIndexPrimary)
+		return;
+
+	if (!O_TUPLE_IS_NULL(rewind_deleted_row))
+		pfree(rewind_deleted_row.data);
+	len = o_btree_len(desc, tuple, OTupleLength);
+	rewind_deleted_row.data = MemoryContextAlloc(TopMemoryContext, len);
+	rewind_deleted_row.formatFlags = tuple.formatFlags;
+	memcpy(rewind_deleted_row.data, tuple.data, len);
+}
+
+/*
+ * The target shut down cleanly, so its deletions are settled.  A repeated
+ * delete would keep the target's oxid and undo chain.  Once replay reuses
+ * that oxid it could mistake the deletion for its own and roll it back.
+ * Keep the deletion status (including PK changes and partition moves).
+ * The caller holds the leaf page lock.
+ */
+void
+rewind_freeze_tombstone(BTreeDescr *desc, OInMemoryBlkno blkno,
+						BTreeLeafTuphdr *hdr)
+{
+	OXid		oxid = XACT_INFO_GET_OXID(hdr->xactInfo);
+
+	Assert(rewind_rows_applying);
+	Assert(hdr->deleted != BTreeLeafTupleNonDeleted);
+	if (!OXidIsValid(rewind_xid_floor) || oxid < rewind_xid_floor ||
+		XACT_INFO_IS_LOCK_ONLY(hdr->xactInfo))
+		return;
+
+	START_CRIT_SECTION();
+	page_block_reads(blkno);
+	hdr->xactInfo = OXID_GET_XACT_INFO(REWIND_OXID, RowLockUpdate, false);
+	hdr->undoLocation = InvalidUndoLocation;
+	hdr->chainHasLocks = false;
+	MARK_DIRTY(desc, blkno);
+	END_CRIT_SECTION();
+}
+
+/*
+ * A deleted row's TOAST chunks may be gone. Only the key and predicate
+ * inputs are needed to find its deleted secondary entries. Match the
+ * attribute numbering of pull_varattnos(), including its whole-row bit.
+ */
+static Bitmapset *
+rewind_index_expression_attrs(OIndexDescr *index)
+{
+	Bitmapset  *refs = NULL;
+
+	pull_varattnos((Node *) index->expressions, 1, &refs);
+	pull_varattnos((Node *) index->predicate, 1, &refs);
+	return refs;
+}
+
+static bool
+rewind_old_index_needs_toast(OIndexDescr *index, const Bitmapset *toasted)
+{
+	Bitmapset  *refs;
+	bool		needs_toast;
+	int			i;
+
+	for (i = 0; i < index->nonLeafTupdesc->natts; i++)
+	{
+		AttrNumber	attnum = index->tableAttnums[i];
+
+		if (attnum > 0 && bms_is_member(attnum - FirstLowInvalidHeapAttributeNumber,
+										toasted))
+			return true;
+	}
+
+	refs = rewind_index_expression_attrs(index);
+	needs_toast = bms_is_member(-FirstLowInvalidHeapAttributeNumber, refs) ||
+		bms_overlap(refs, toasted);
+	bms_free(refs);
+	return needs_toast;
+}
+
+bool
+rewind_deleted_row_index_needs_scan(int ix)
+{
+	return bms_is_member(ix, rewind_old_indexes_unknown);
+}
+
+static Bitmapset *
+rewind_toasted_attrs(OIndexDescr *primary, OTuple row)
+{
+	OTupleReaderState reader;
+	Bitmapset  *toasted = NULL;
+	int			i;
+
+	o_tuple_init_reader(&reader, row, primary->leafTupdesc,
+						&primary->leafSpec);
+	for (i = 0; i < primary->leafTupdesc->natts; i++)
+	{
+		Form_pg_attribute att = TupleDescAttr(primary->leafTupdesc, i);
+		bool		isnull;
+		Datum		value = o_tuple_read_next_field(&reader, &isnull);
+
+		if (!isnull && !att->attbyval && att->attlen < 0 &&
+			IS_TOAST_POINTER(DatumGetPointer(value)))
+			toasted = bms_add_member(toasted, i + 1 - FirstLowInvalidHeapAttributeNumber);
+	}
+
+	return toasted;
+}
+
+/*
+ * Gives the caller the deleted row its delete of a primary index tuple met,
+ * and records the indexes whose keys or predicate results cannot be recovered.
+ */
+bool
+rewind_take_deleted_row(OTableDescr *descr, OTuple *row)
+{
+	OIndexDescr *primary = GET_PRIMARY(descr);
+	Bitmapset  *toasted;
+	int			i;
+
+	Assert(rewind_old_indexes_unknown == NULL);
+	if (O_TUPLE_IS_NULL(rewind_deleted_row))
+	{
+		rewind_old_row_unknown = true;
+		return false;
+	}
+	*row = rewind_deleted_row;
+	O_TUPLE_SET_NULL(rewind_deleted_row);
+
+	toasted = rewind_toasted_attrs(primary, *row);
+
+	if (bms_is_empty(toasted))
+		return true;
+	if (primary->bridging || primary->primaryIsCtid ||
+		primary->leafTupdesc->natts != descr->tupdesc->natts)
+	{
+		bms_free(toasted);
+		pfree(row->data);
+		O_TUPLE_SET_NULL(*row);
+		rewind_old_row_unknown = true;
+		return false;
+	}
+
+	for (i = PrimaryIndexNumber + 1; i < descr->nIndices; i++)
+	{
+		OIndexDescr *index = descr->indices[i];
+
+		if (index->state == OINDEX_STATE_VALID && !rewind_tree_revived(index->oids) &&
+			rewind_old_index_needs_toast(index, toasted))
+			rewind_old_indexes_unknown = bms_add_member(rewind_old_indexes_unknown, i);
+	}
+	bms_free(toasted);
+	return true;
+}
+
+typedef struct RewindScanHintEntry
+{
+	ORelOids	oids;
+	uint32		table_version;
+	uint64		changed_leaf_attrs;
+	off_t		old_rows_start;
+	off_t		old_rows_end;
+	bool		all_deletes_covered;
+} RewindScanHintEntry;
+
+/*
+ * Primary leaf fields are in table column order when neither bridging nor
+ * the implicit CTID key adds a field. Index descriptors store all their leaf
+ * fields, including INCLUDE columns and the primary-key suffix.
+ */
+static RewindScanHintEntry *
+rewind_get_scan_hint(OTableDescr *table, HTAB *scan_hints)
+{
+	RewindScanHintEntry *hint;
+	OIndexDescr *primary = table->indices[PrimaryIndexNumber];
+
+	if (scan_hints == NULL || primary == NULL ||
+		primary->bridging || primary->primaryIsCtid ||
+		primary->leafTupdesc->natts != table->tupdesc->natts)
+		return NULL;
+	hint = hash_search(scan_hints, &table->oids, HASH_FIND, NULL);
+	if (hint &&
+		(hint->changed_leaf_attrs != 0 || hint->old_rows_start != hint->old_rows_end) &&
+		hint->table_version != table->version)
+		return NULL;
+	return hint;
+}
+
+static bool
+rewind_index_inputs_unchanged(OIndexDescr *index, uint64 changed)
+{
+	Bitmapset  *refs;
+	int			i;
+	bool		unchanged = true;
+
+	if (changed == PG_UINT64_MAX)
+		return false;
+	/* No update changed a column: any index has the entries of its rows */
+	if (changed == 0)
+		return true;
+
+	for (i = 0; i < index->leafTupdesc->natts; i++)
+	{
+		AttrNumber	attnum = index->tableAttnums[i];
+
+		if (attnum == EXPR_ATTNUM && index->expressions != NIL)
+			continue;
+		if (attnum <= 0 || attnum > 64 ||
+			(changed & (UINT64CONST(1) << (attnum - 1))) != 0)
+			return false;
+	}
+
+	refs = rewind_index_expression_attrs(index);
+	i = -1;
+	while ((i = bms_next_member(refs, i)) >= 0)
+	{
+		AttrNumber	attnum = i + FirstLowInvalidHeapAttributeNumber;
+
+		/* A whole-row or system-column reference is not in the mask. */
+		if (attnum <= 0 || attnum > 64 ||
+			(changed & (UINT64CONST(1) << (attnum - 1))) != 0)
+		{
+			unchanged = false;
+			break;
+		}
+	}
+	bms_free(refs);
+	return unchanged;
+}
+
+/*
+ * The table's rewind keys identify the primary tuples.  Deleting them also
+ * reaches their current secondary keys, but older values of indexed columns
+ * can have left tombstones anywhere in a secondary tree.  Walk its leaves
+ * once, while the target's transaction horizons still apply.
+ *
+ * Only the tombstones of the transactions the source's WAL does not finish
+ * the same way matter: the ones the target ran after the divergence point
+ * and the ones in progress there.  The plugin's scan hints tell which
+ * indexes they cannot have touched, see can_skip_secondary_scans there.
+ *
+ * The walk is not needed either when the tombstones can be found through the
+ * rows.  An insert leaves none.  A delete leaves the ones of the row it
+ * deleted: the first pass freezes them when it meets the deleted row in the
+ * primary index, see apply_tbl_delete().  That fails when the row is gone
+ * from the primary index or the WAL also inserts the row and cannot rule
+ * out replacing it after a delete.  A single insert followed by a single
+ * delete cannot overwrite the deleted row.  If the delete was rolled back,
+ * its secondary entries were restored and the primary row can be read live.
+ * A partial update leaves old index keys for the columns it changes, hence
+ * the scan hints.
+ */
+static void
+rewind_freeze_secondary(OIndexDescr *index)
+{
+	BTreeDescr *desc = &index->desc;
+	OBTreeFindPageContext context;
+	OFixedKey	hikey;
+	bool		first = true;
+
+	if (index->state != OINDEX_STATE_VALID || rewind_tree_revived(index->oids))
+		return;
+
+	o_btree_load_shmem_pinned(desc);
+	init_page_find_context(&context, desc, COMMITSEQNO_INPROGRESS,
+						   BTREE_PAGE_FIND_MODIFY);
+	for (;;)
+	{
+		OInMemoryBlkno blkno;
+		Page		page;
+		BTreePageItemLocator loc;
+		bool		rightmost;
+
+		CHECK_FOR_INTERRUPTS();
+		if (find_page(&context, first ? NULL : &hikey.tuple,
+					  first ? BTreeKeyNone : BTreeKeyNonLeafKey, 0) != OFindPageResultSuccess)
+			elog(ERROR, "could not find secondary index page during rewind");
+		blkno = context.items[context.index].blkno;
+		page = O_GET_IN_MEMORY_PAGE(blkno);
+		rightmost = O_PAGE_IS(page, RIGHTMOST);
+		if (!rightmost)
+			copy_fixed_hikey(desc, &hikey, page);
+
+		if (PAGE_GET_N_VACATED(page) > 0)
+		{
+			BTREE_PAGE_FOREACH_ITEMS(page, &loc)
+			{
+				BTreeLeafTuphdr *hdr = (BTreeLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(page, &loc);
+
+				if (hdr->deleted != BTreeLeafTupleNonDeleted)
+					rewind_freeze_tombstone(desc, blkno, hdr);
+			}
+		}
+		unlock_page(blkno);
+		if (rightmost)
+			break;
+		first = false;
+	}
+	btree_unpin_meta_page();
+}
+
+static void
+start_rewind_oxid(void)
+{
+	advance_oxids(REWIND_OXID);
+	recovery_switch_to_oxid(REWIND_OXID, -1);
+}
+
+static void
+finish_rewind_oxid(void)
+{
+	bool		single = *recovery_single_process;
+	bool		sync = false;
+	XLogRecPtr	rec;
+
+	rec = recovery_get_current_ptr();
+	if (!single)
+	{
+		workers_send_oxid_finish(rec, false, true);
+		sync = true;
+		workers_synchronize(rec, false);
+	}
+	else
+	{
+		sync = true;
+		pg_atomic_write_u64(recovery_ptr, rec);
+	}
+
+	recovery_finish_current_oxid(COMMITSEQNO_FROZEN, rec, -1, sync);
+}
+
+static void
+apply_rewind_row(OTableDescr *descr, OIndexDescr *indexDescr,
+				 int sys_tree_num,
+				 OTuple rewind_row,
+				 bool deleted)
+{
+	if (sys_tree_num < 0)
+	{
+		/*
+		 * A row of an index tree goes to the tree without apply_tbl_insert(),
+		 * which preloads the class cache entries its comparators may look up
+		 * with a page locked.
+		 */
+		if (descr == NULL)
+		{
+			int			attnum;
+
+			for (attnum = 0; attnum < indexDescr->nonLeafTupdesc->natts; attnum++)
+				o_class_cache_preload_for_column(TupleDescAttr(indexDescr->nonLeafTupdesc,
+															   attnum)->atttypid);
+		}
+		apply_modify_record(descr, indexDescr,
+							deleted ? RecoveryMsgTypeDelete : RecoveryMsgTypeInsert,
+							rewind_row);
+	}
+	else
+	{
+		Assert(sys_tree_supports_transactions(sys_tree_num));
+		apply_sys_tree_modify_record(sys_tree_num,
+									 deleted ? RecoveryMsgTypeDelete : RecoveryMsgTypeInsert,
+									 rewind_row, REWIND_OXID,
+									 COMMITSEQNO_INPROGRESS);
+	}
+}
+
+/* Reads len bytes of the rewind file at *offset, or stops the server */
+static void
+rewind_file_read(File rewind_file, off_t *offset, void *buf, size_t len,
+				 const char *what)
+{
+	int			nread = OFileRead(rewind_file, (Pointer) buf, len, *offset,
+								  WAIT_EVENT_DATA_FILE_READ);
+
+	if (nread != (int) len)
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not read %s from rewind file %s at offset "
+							   INT64_FORMAT ": read %d of %zu bytes",
+							   what, FilePathName(rewind_file),
+							   (int64) *offset, nread, len)));
+	*offset += len;
+}
+
+static uint32
+rewind_file_read_u32(File rewind_file, off_t *offset, const char *what)
+{
+	uint32		value;
+
+	rewind_file_read(rewind_file, offset, &value, sizeof(value), what);
+	return pg_ntoh32(value);
+}
+
+static uint8
+rewind_file_read_u8(File rewind_file, off_t *offset, const char *what)
+{
+	uint8		value;
+
+	rewind_file_read(rewind_file, offset, &value, sizeof(value), what);
+	return value;
+}
+
+/* What replay_rewind_row() does with a row, see replay_rewind() */
+typedef enum
+{
+	REWIND_ROW_REPLACE,			/* delete the target's row, insert the
+								 * source's one */
+	REWIND_ROW_DELETE,			/* only delete the target's row */
+	REWIND_ROW_INSERT,			/* only insert the source's row */
+} RewindRowMode;
+
+/* Holds an item of the rewind file: a tuple or a key */
+#define REWIND_READ_BUF_SIZE	O_BTREE_MAX_TUPLE_SIZE
+
+static OTuple
+replay_rewind_row(File rewind_file, char *read_buf, off_t *offset,
+				  OTableDescr *descr, OIndexDescr *indexDescr,
+				  int sys_tree_num, bool add_new, RewindRowMode mode)
+{
+	uint8		deleted;
+	uint32		item_len;
+	OTuple		rewind_row;
+
+	deleted = rewind_file_read_u8(rewind_file, offset, "row header");
+	rewind_row.formatFlags = rewind_file_read_u8(rewind_file, offset,
+												 "row header");
+	item_len = rewind_file_read_u32(rewind_file, offset, "row header");
+	if (item_len == 0 || item_len > REWIND_READ_BUF_SIZE)
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("invalid row length %u in rewind file %s",
+							   item_len, FilePathName(rewind_file))));
+	rewind_file_read(rewind_file, offset, read_buf, item_len, "row");
+	rewind_row.data = read_buf;
+
+	if ((indexDescr || (sys_tree_num > 0)) &&
+		(mode != REWIND_ROW_INSERT || add_new))
+	{
+		bool		old_toast_consistent = toast_consistent;
+		bool		key_allocated = false;
+		OTuple		delete_key = rewind_row;
+
+		/*
+		 * The table rows are applied with their secondary index entries.
+		 * TOAST is consistent for that: the target was shut down cleanly, and
+		 * the source's table rows are inserted only after the source's TOAST
+		 * chunks are applied, see replay_rewind().
+		 */
+		toast_consistent = true;
+
+		/*
+		 * Delete the target's version of the row, which also removes its
+		 * secondary index entries, and insert the source's one over it.
+		 * Neither rolls anything back, see RECOVERY_WRITTEN_BY().
+		 */
+		if (rewind_rows_in_oxid == 0)
+			start_rewind_oxid();
+		/* Found rows and list items carry a leaf tuple, even if deleted. */
+		if (add_new && sys_tree_num < 0 && indexDescr &&
+			(mode != REWIND_ROW_INSERT || deleted))
+			delete_key = o_btree_tuple_make_key(&indexDescr->desc, rewind_row,
+												NULL, true, &key_allocated);
+		if (mode != REWIND_ROW_INSERT)
+			apply_rewind_row(descr, indexDescr, sys_tree_num,
+							 delete_key,
+							 true);
+		if (add_new && mode != REWIND_ROW_DELETE)
+			apply_rewind_row(descr, indexDescr, sys_tree_num,
+							 deleted ? delete_key : rewind_row,
+							 deleted);
+		if (key_allocated)
+			pfree(delete_key.data);
+		if (++rewind_rows_in_oxid >= REWIND_ROWS_PER_OXID)
+		{
+			finish_rewind_oxid();
+			rewind_rows_in_oxid = 0;
+		}
+		toast_consistent = old_toast_consistent;
+
+#ifdef IS_DEV
+		{
+			static int	rows_applied = 0;
+
+			if (unlikely(debug_rewind_crash_after_rows > 0) &&
+				++rows_applied >= debug_rewind_crash_after_rows)
+				elog(FATAL, "orioledb.debug_rewind_crash_after_rows reached "
+					 "after %d rows", rows_applied);
+		}
+#endif
+	}
+	return rewind_row;
+}
+
+/* Applies a list of rows of a tree, see finish_tree(), or skips them */
+static void
+replay_rewind_list(File rewind_file, char *read_buf, off_t *offset,
+				   OIndexDescr *indexDescr)
+{
+	while (rewind_file_read_u8(rewind_file, offset, "list item") ==
+		   REWIND_LIST_ITEM)
+		(void) replay_rewind_row(rewind_file, read_buf, offset,
+								 NULL, indexDescr, -1, true,
+								 REWIND_ROW_REPLACE);
+}
+
+/*
+ * The trees replay_revived_indices() applied whole.  The later sections skip
+ * them: they already hold the source's version of every row.
+ */
+static ORelOids *revived_trees = NULL;
+static uint32 nrevived_trees = 0;
+static uint32 revived_trees_allocated = 0;
+
+bool
+rewind_tree_revived(ORelOids oids)
+{
+	uint32		i;
+
+	for (i = 0; i < nrevived_trees; i++)
+	{
+		if (ORelOidsIsEqual(revived_trees[i], oids))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Applies the whole trees of the indexes that follow the rows of
+ * SYS_TREES_O_INDICES in the rewind file, see finish_tree().  All the
+ * entries are applied by now, so an index entry is complete when it is read.
+ */
+static void
+replay_revived_indices(File rewind_file, char *read_buf, off_t *offset,
+					   bool apply)
+{
+	while (rewind_file_read_u8(rewind_file, offset, "revived index") ==
+		   REWIND_LIST_ITEM)
+	{
+		OIndexType	type;
+		ORelOids	oids;
+		OIndexDescr *indexDescr = NULL;
+
+		type = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.datoid = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.reloid = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.relnode = rewind_file_read_u32(rewind_file, offset, "revived index");
+		oids.spcoid = rewind_file_read_u32(rewind_file, offset, "revived index");
+
+		if (apply)
+		{
+			OIndexKey	key = {.oids = oids};
+
+			/*
+			 * The source's tree replaces the target's one, if any, together
+			 * with the target's own rows in it: a delete or truncate the
+			 * target rolled back leaves the tree in place, see
+			 * mark_target_indices() of the plugin.  Doing it again after a
+			 * crash is harmless.
+			 */
+			cleanup_btree(key, true, true);
+			indexDescr = o_fetch_index_descr(oids, type, false, NULL);
+			if (indexDescr == NULL)
+				ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+								errmsg("revived index (%u %u %u) of rewind file %s "
+									   "has no entry",
+									   oids.datoid, oids.reloid, oids.relnode,
+									   FilePathName(rewind_file))));
+			if (nrevived_trees == revived_trees_allocated)
+			{
+				revived_trees_allocated = revived_trees_allocated ?
+					revived_trees_allocated * 2 : 8;
+				revived_trees = revived_trees ?
+					repalloc(revived_trees,
+							 sizeof(ORelOids) * revived_trees_allocated) :
+					palloc(sizeof(ORelOids) * revived_trees_allocated);
+			}
+			revived_trees[nrevived_trees++] = oids;
+		}
+
+		replay_rewind_list(rewind_file, read_buf, offset, indexDescr);
+	}
+}
+
+/*
+ * Keys of the rows the promotion rolled back.
+ *
+ * At promotion recovery_finish() rolls back the transactions still in
+ * progress.  The old primary may have committed them after the divergence
+ * point, so pg_rewind has to take this node's version of every row they
+ * changed, including the rows changed before the last common checkpoint.
+ *
+ * The keys travel like this:
+ *
+ * 1. Every recovery process captures the keys it rolls back
+ *    (rewind_keys_capture()) into a file of its own, through a small buffer
+ *    (rewind_keys_finish_process()).  Nothing can be logged yet: WAL
+ *    insertion is not allowed until the end of recovery.
+ * 2. The startup process logs the files as ORIOLEDB_XLOG_REWIND_KEYS records
+ *    shortly after the end of recovery (rewind_keys_save()), reading them a
+ *    record at a time.  This is the first OrioleDB WAL of the new timeline,
+ *    so the standbys get the keys too, and pg_rewind reads them from there.
+ *
+ * The keys are optional, the promotion is not: if anything fails on the way
+ * (a write, a read), the promotion goes on without the complete set of keys,
+ * and pg_rewind stops at it instead of rewinding without them.  So does a
+ * crash between the end of recovery and the flush of the records: the next
+ * start is crash recovery, which does not capture.
+ *
+ * pg_rewind reads the records of the promotion that forked at its divergence
+ * point, see add_divergence_rewind_keys().
+ */
+bool		rewind_keys_capturing = false;
+static StringInfo rewind_keys = NULL;
+static int	rewind_keys_fd = -1;
+static int	rewind_keys_worker_id = 0;
+static bool rewind_keys_failed = false;
+static bool rewind_keys_captured = false;
+static XLogRecPtr rewind_keys_switchpoint = InvalidXLogRecPtr;
+static OXid rewind_keys_xid_floor = InvalidOXid;
+
+/*
+ * A recovery process writes its keys to the ".tmp" file and renames it to
+ * ".part" when it is complete, or leaves a ".failed" file if it could not.
+ */
+#define REWIND_KEYS_FILE_FORMAT		ORIOLEDB_DATA_DIR"/pg_rewind_keys.%d.%s"
+/* Type, the four oids of the tree, deleted, format flags and key length */
+#define REWIND_KEYS_WAL_CHUNK			(1024 * 1024)
+#define REWIND_KEYS_BUFFER_SIZE			(1024 * 1024)
+
+PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_keys);
+PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_timeline);
