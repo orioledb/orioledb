@@ -179,19 +179,6 @@ typedef enum BTreeLeafTupleDeletedStatus
 	BTreeLeafTuplePKChanged = 3
 } BTreeLeafTupleDeletedStatus;
 
-typedef struct
-{
-	Pointer		data;
-	uint8		formatFlags;
-} OTuple;
-
-#define O_TUPLE_IS_NULL(tup) ((tup).data == NULL)
-#define O_TUPLE_SET_NULL(tup) \
-	do { \
-        (tup).data = NULL; \
-        (tup).formatFlags = 0; \
-    } while (false)
-
 typedef union
 {
 	struct

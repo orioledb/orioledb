@@ -14,9 +14,9 @@
 #ifndef __CHECKPOINT_CONTROL_H__
 #define __CHECKPOINT_CONTROL_H__
 
-#include "postgres.h"
+#include "orioledb_types.h"
 
-#include "orioledb.h"
+#include "port/pg_crc32c.h"
 
 typedef struct
 {

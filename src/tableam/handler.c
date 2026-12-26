@@ -193,7 +193,7 @@ orioledb_index_fetch_end(IndexFetchTableData *scan)
  */
 static TupleFetchCallbackResult
 bridge_entry_writer_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
-							 void *arg, bool oxidIsFinished)
+							 bool deleted, void *arg, bool oxidIsFinished)
 {
 	OXid	   *waitOxid = (OXid *) arg;
 
@@ -395,7 +395,7 @@ orioledb_index_fetch_tuple(struct IndexFetchTableData *scan,
 
 static TupleFetchCallbackResult
 fetch_row_version_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
-						   void *arg, bool oxidIsFinished)
+						   bool deleted, void *arg, bool oxidIsFinished)
 {
 	uint32		version = *((uint32 *) arg);
 
@@ -1085,13 +1085,17 @@ orioledb_relation_set_new_filenode(Relation rel,
 		o_tables_drop_by_oids(old_oids, oxid, COMMITSEQNO_INPROGRESS);
 		o_tables_add(new_o_table, oxid, oSnapshot.csn);
 
-		/*
-		 * Pass NULL and InvalidOid as we don't want recovery to trigger an
-		 * index (re)build.  But take care we don't issue a WAL-record if
-		 * o_tables_table_meta_lock() didn't
-		 */
 		if (new_o_table->persistence != RELPERSISTENCE_TEMP)
-			o_tables_table_meta_unlock(NULL, InvalidOid);
+		{
+			ORelOids	scope = new_oids;
+
+			/*
+			 * Give pg_rewind the logical table OIDs of this TRUNCATE.  Both
+			 * relnodes stay invalid so recovery skips the index rebuild.
+			 */
+			scope.relnode = InvalidOid;
+			o_tables_meta_unlock(scope, InvalidOid);
+		}
 		else
 			o_tables_meta_unlock_no_wal();
 

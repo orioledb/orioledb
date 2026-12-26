@@ -30,3 +30,8 @@ CREATE FUNCTION orioledb_merge_stats(OUT attempts int8,
 RETURNS record
 AS 'MODULE_PATHNAME'
 VOLATILE LANGUAGE C;
+
+CREATE FUNCTION orioledb_flush_local_wal()
+RETURNS void
+AS 'MODULE_PATHNAME'
+VOLATILE LANGUAGE C;

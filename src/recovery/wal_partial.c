@@ -265,7 +265,7 @@ o_wal_partial_update_get_key(Pointer payload)
  */
 static TupleFetchCallbackResult
 replaced_version_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
-						  void *arg, bool oxidIsFinished)
+						  bool deleted, void *arg, bool oxidIsFinished)
 {
 	uint32		rowVersion = *((uint32 *) arg);
 
