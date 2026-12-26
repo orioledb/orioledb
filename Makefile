@@ -351,7 +351,8 @@ TESTGRESCHECKS_PART_2 = test/t/btree_prefetch_test.py \
 						test/t/evict_seq_scan_race_test.py
 TESTGRESCHECKS_PART_3 = test/t/pg_rewind_test.py \
 						test/t/pg_rewind_in_progress_test.py \
-						test/t/pg_rewind_horizons_test.py
+						test/t/pg_rewind_horizons_test.py \
+						test/t/pg_rewind_sys_trees_test.py
 TESTGRESCHECKS_PART_4 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
