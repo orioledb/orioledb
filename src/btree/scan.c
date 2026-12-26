@@ -376,8 +376,8 @@ btree_scan_init_shmem(Pointer ptr, bool found)
 
 	if (!found)
 	{
-		btreeScanShmem->pageLoadTrancheId = LWLockNewTrancheId();
-		btreeScanShmem->downlinksPublishTrancheId = LWLockNewTrancheId();
+		btreeScanShmem->pageLoadTrancheId = OLWLockNewTrancheId("OBTreeScanPageLoadTrancheId");
+		btreeScanShmem->downlinksPublishTrancheId = OLWLockNewTrancheId("OBTreeScanDownlinksPublishTrancheId");
 	}
 
 	LWLockRegisterTranche(btreeScanShmem->pageLoadTrancheId,

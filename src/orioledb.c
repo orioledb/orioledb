@@ -78,6 +78,7 @@
 #include "storage/fd.h"
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
+#include "storage/proc.h"
 #include "storage/proclist.h"
 #include "utils/builtins.h"
 #include "utils/pg_lsn.h"
@@ -86,6 +87,7 @@
 #include "utils/pg_locale.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 
 #include <dirent.h>
 #include <sys/stat.h>
@@ -204,7 +206,11 @@ uint32		max_read_page_checkpoint = 0;
 static shmem_startup_hook_type prev_shmem_startup_hook = NULL;
 static void (*prev_shmem_request_hook) (void) = NULL;
 static base_init_startup_hook_type prev_base_init_startup_hook = NULL;
+#if PG_VERSION_NUM >= 190000
+static build_simple_rel_hook_type prev_build_simple_rel_hook = NULL;
+#else
 static get_relation_info_hook_type prev_get_relation_info_hook = NULL;
+#endif
 database_size_hook_type prev_database_size_hook = NULL;
 static ReindexConcurrentlySkipHook_type prev_reindex_concurrently_skip_hook = NULL;
 static AcceptInvalidationMessagesHookType prev_AcceptInvalidationMessagesHook = NULL;
@@ -281,6 +287,10 @@ static void orioledb_get_relation_info_hook(PlannerInfo *root,
 											Oid relationObjectId,
 											bool inhparent,
 											RelOptInfo *rel);
+#if PG_VERSION_NUM >= 190000
+static void orioledb_build_simple_rel_hook(PlannerInfo *root, RelOptInfo *rel,
+										   RangeTblEntry *rte);
+#endif
 #if PG_VERSION_NUM < 180000
 static bool orioledb_skip_tree_height_hook(Relation indexRelation);
 #endif
@@ -1744,8 +1754,13 @@ _PG_init(void)
 	snapshot_register_hook = undo_snapshot_register_hook;
 	snapshot_deregister_hook = undo_snapshot_deregister_hook;
 	reset_xmin_hook = orioledb_reset_xmin_hook;
+#if PG_VERSION_NUM >= 190000
+	prev_build_simple_rel_hook = build_simple_rel_hook;
+	build_simple_rel_hook = orioledb_build_simple_rel_hook;
+#else
 	prev_get_relation_info_hook = get_relation_info_hook;
 	get_relation_info_hook = orioledb_get_relation_info_hook;
+#endif
 #if PG_VERSION_NUM < 180000
 	prev_skip_tree_height_hook = skip_tree_height_hook;
 	skip_tree_height_hook = orioledb_skip_tree_height_hook;
@@ -2614,6 +2629,19 @@ orioledb_get_relation_info_hook(PlannerInfo *root,
 	table_close(relation, NoLock);
 }
 
+#if PG_VERSION_NUM >= 190000
+static void
+orioledb_build_simple_rel_hook(PlannerInfo *root, RelOptInfo *rel,
+							   RangeTblEntry *rte)
+{
+	if (prev_build_simple_rel_hook)
+		prev_build_simple_rel_hook(root, rel, rte);
+
+	if (rte->rtekind == RTE_RELATION)
+		orioledb_get_relation_info_hook(root, rte->relid, rte->inh, rel);
+}
+#endif
+
 #if PG_VERSION_NUM < 180000
 static bool
 orioledb_skip_tree_height_hook(Relation indexRelation)
@@ -2670,7 +2698,7 @@ orioledb_parallel_debug_stop(PG_FUNCTION_ARGS)
 }
 
 static bool
-o_newlocale_from_collation()
+o_newlocale_from_collation(void)
 {
 	return shared_segment_initialized;
 }

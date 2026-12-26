@@ -1,0 +1,5 @@
+-- INSERT ... ON CONFLICT DO SELECT needs PostgreSQL 19
+SELECT current_setting('server_version_num')::int >= 190000 AS pg19 \gset
+\if :pg19
+\else
+\quit

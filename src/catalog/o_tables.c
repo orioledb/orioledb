@@ -72,6 +72,7 @@
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 #include "sys/stat.h"
 
 /*
@@ -886,7 +887,7 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 	else
 		defaultexpr = NULL;
 
-	has_domain_constraints = DomainHasConstraints(field->typid);
+	has_domain_constraints = ODomainHasConstraints(field->typid);
 
 	/*
 	 * is_domain_override detects the late call that must override a domain
@@ -1092,6 +1093,7 @@ o_table_fields_make_tupdesc(OTableField *fields, int nfields)
 		field = &fields[i];
 		o_table_tupdesc_init_entry(tupdesc, i + 1, NameStr(field->name), field);
 	}
+	TupleDescFinalize(tupdesc);
 	return tupdesc;
 }
 
@@ -1231,7 +1233,7 @@ o_table_tupdesc(OTable *o_table)
 		 * get_rel_type_id().  Set tdtypeid to the reloid directly as a proxy
 		 * to ensure it is not left as RECORDOID.  Any non-RECORDOID value is
 		 * sufficient because the sole consumer of tdtypeid in the orioledb
-		 * slot code (tts_orioledb_getsomeattrs) only checks whether it equals
+		 * slot code (tts_orioledb_deform) only checks whether it equals
 		 * RECORDOID to decide if the tuple is stored in index column order.
 		 * Table leaf tuples are always stored in table column order, so
 		 * index_order must be false; leaving tdtypeid as RECORDOID would
@@ -1698,7 +1700,7 @@ o_tables_evict(Oid datoid, List **evicted)
 }
 
 void
-o_tables_truncate_all_unlogged()
+o_tables_truncate_all_unlogged(void)
 {
 	OTablesDropAllArg arg = {0};
 
@@ -2355,7 +2357,7 @@ o_table_tupdesc_init_entry(TupleDesc desc, AttrNumber att_num, char *name,
 	/*
 	 * sanity checks
 	 */
-	Assert(PointerIsValid(desc));
+	Assert(desc != NULL);
 	Assert(att_num >= 1);
 	Assert(att_num <= desc->natts);
 	Assert(field != NULL);

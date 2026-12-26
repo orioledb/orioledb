@@ -39,6 +39,7 @@
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
 #include "utils/timeout.h"
+#include "utils/wait_event.h"
 #include "checkpoint/checkpoint.h"
 #include <unistd.h>
 #include "pgstat.h"
@@ -1021,8 +1022,8 @@ rewind_init_shmem(Pointer ptr, bool found)
 			pg_atomic_write_u64(&undoMeta->minRewindRetainLocation, pg_atomic_read_u64(&undoMeta->minProcRetainLocation));
 		}
 
-		rewindMeta->rewindEvictTrancheId = LWLockNewTrancheId();
-		rewindMeta->rewindCheckpointTrancheId = LWLockNewTrancheId();
+		rewindMeta->rewindEvictTrancheId = OLWLockNewTrancheId("RewindEvictTranche");
+		rewindMeta->rewindCheckpointTrancheId = OLWLockNewTrancheId("RewindCheckpointTranche");
 		LWLockInitialize(&rewindMeta->rewindEvictLock, rewindMeta->rewindEvictTrancheId);
 		LWLockInitialize(&rewindMeta->rewindCheckpointLock, rewindMeta->rewindCheckpointTrancheId);
 		pg_atomic_init_u64(&rewindMeta->addPosReserved, 0);
@@ -2086,9 +2087,9 @@ cleanup_fds(void)
 static void
 bootstrap_signals(void)
 {
-	pqsignal(SIGHUP, SIG_DFL);
-	pqsignal(SIGPIPE, SIG_DFL);
-	pqsignal(SIGINT, SIG_DFL);
-	pqsignal(SIGTERM, SIG_DFL);
-	pqsignal(SIGQUIT, SIG_DFL);
+	pqsignal(SIGHUP, PG_SIG_DFL);
+	pqsignal(SIGPIPE, PG_SIG_DFL);
+	pqsignal(SIGINT, PG_SIG_DFL);
+	pqsignal(SIGTERM, PG_SIG_DFL);
+	pqsignal(SIGQUIT, PG_SIG_DFL);
 }

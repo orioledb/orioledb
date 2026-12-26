@@ -5,7 +5,7 @@ set -Eeo pipefail
 # run from project root: ./scripts/docker/local_docker_matrix.sh
 # and check the logs in ./log_docker_build/*.*.log
 
-pg_major_list=( 16 17 18)
+pg_major_list=( 16 17 18 19)
 compiler_list=( clang gcc )
 base_list=(
    # alpine versions

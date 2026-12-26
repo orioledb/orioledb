@@ -55,6 +55,9 @@
 #include "access/xlog_internal.h"
 #include "access/xlogrecovery.h"
 #include "access/xlogutils.h"
+#if PG_VERSION_NUM >= 190000
+#include "access/xlogwait.h"
+#endif
 #include "lib/ilist.h"
 #include "lib/pairingheap.h"
 #include "miscadmin.h"
@@ -62,14 +65,17 @@
 #include "postmaster/startup.h"
 #include "pgstat.h"
 #include "replication/message.h"
+#include "storage/condition_variable.h"
 #include "storage/fd.h"
 #include "storage/ipc.h"
+#include "storage/proc.h"
 #include "storage/shm_mq.h"
 #include "storage/standby.h"
 #include "storage/lmgr.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/typcache.h"
+#include "utils/wait_event.h"
 #include "catalog/pg_database.h"
 #include "catalog/pg_tablespace_d.h"
 
@@ -3836,12 +3842,18 @@ update_proc_retain_undo_location(int worker_id)
 	{
 		pg_atomic_write_u64(recovery_finished_list_ptr, recoveryPtr);
 
+#if PG_VERSION_NUM >= 190000
+		/* WAIT FOR LSN waits for the effective replay position */
+		WaitLSNWakeup(WAIT_LSN_TYPE_STANDBY_REPLAY,
+					  GetEffectiveXlogReplayRecPtr());
+#endif
+
 		/*
 		 * If at least one transaction required feedback to the primary, wake
 		 * up WAL receiver to provide it.
 		 */
 		if (needsFeedback)
-			WalRcvForceReply();
+			WalRcvRequestApplyReply();
 	}
 
 	/*
@@ -5538,7 +5550,7 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				rec->oxid = InvalidOXid;
 
 				if (needsFeedback)
-					WalRcvForceReply();
+					WalRcvRequestApplyReply();
 
 				break;
 			}

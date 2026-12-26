@@ -211,7 +211,7 @@ typedef struct ParallelOScanDescData
 													 * currently writing a
 													 * downlink to DSM */
 	uint64		dsmAllocated;	/* number of slots allocated in DSM array */
-	bits8		flags;
+	uint8		flags;
 	int			nworkers;		/* number of scan workers initialized their
 								 * own seq scan */
 	dsm_handle	dsmHandle;

@@ -1117,6 +1117,20 @@ bridged_arbiter_indexes(ResultRelInfo *resultRelInfo, List *arbiterIndexes,
 	return result;
 }
 
+static const char *
+on_conflict_action_name(ResultRelInfo *resultRelInfo)
+{
+#if PG_VERSION_NUM >= 190000
+	if (resultRelInfo->ri_onConflict->oc_LockStrength != LCS_NONE)
+		return "ON CONFLICT DO SELECT";
+#endif
+	return "ON CONFLICT DO UPDATE";
+}
+
+/*
+ * With noLock the conflicting row is stored into lockedSlot, but isn't locked:
+ * that is ON CONFLICT DO SELECT without a locking clause.
+ */
 TupleTableSlot *
 o_tbl_insert_with_arbiter(Relation rel,
 						  OTableDescr *descr,
@@ -1126,7 +1140,8 @@ o_tbl_insert_with_arbiter(Relation rel,
 						  LockTupleMode lockmode,
 						  TupleTableSlot *lockedSlot,
 						  EState *estate,
-						  ResultRelInfo *resultRelInfo)
+						  ResultRelInfo *resultRelInfo,
+						  bool noLock)
 {
 	InsertOnConflictCallbackArg ioc_arg;
 	UndoStackLocations undoStackLocations;
@@ -1151,6 +1166,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 	ioc_arg.newSlot = (OTableSlot *) slot;
 	ioc_arg.lockMode = tuple_lock_mode_to_row_lock_mode(lockmode);
 	ioc_arg.scanSlot = lockedSlot;
+	ioc_arg.noLock = noLock;
 	ioc_arg.tupUndoLocation = InvalidUndoLocation;
 
 	while (true)
@@ -1267,16 +1283,21 @@ o_tbl_insert_with_arbiter(Relation rel,
 										   bridgeArbiterIndexes))
 #endif
 			{
-				if (lockedSlot)
+				if (lockedSlot && noLock)
+				{
+					/* An empty slot makes the caller retry */
+					if (!table_tuple_fetch_row_version(rel, conflictRowid,
+													   SnapshotAny, lockedSlot))
+						ExecClearTuple(lockedSlot);
+					return NULL;
+				}
+				else if (lockedSlot)
 				{
 					TM_Result	test;
 					TM_FailureData tmfd;
 					Datum		xminDatum;
 					TransactionId xmin;
 					bool		isnull;
-
-					/* Determine lock mode to use */
-					lockmode = ExecUpdateLockMode(estate, resultRelInfo);
 
 					/*
 					 * Lock tuple for update.  Don't follow updates when tuple
@@ -1328,7 +1349,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 										(errcode(ERRCODE_CARDINALITY_VIOLATION),
 								/* translator: %s is a SQL command name */
 										 errmsg("%s command cannot affect row a second time",
-												"ON CONFLICT DO UPDATE"),
+												on_conflict_action_name(resultRelInfo)),
 										 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
 
 							/* This shouldn't happen */
@@ -1471,9 +1492,15 @@ o_tbl_insert_with_arbiter(Relation rel,
 
 					PG_TRY();
 					{
+#if PG_VERSION_NUM >= 190000
+						ExecInsertIndexTuples(resultRelInfo, estate,
+											  EIIT_NO_DUPE_ERROR, slot,
+											  arbiterIndexes, &specConflict);
+#else
 						ExecInsertIndexTuples(resultRelInfo, slot, estate,
 											  false, true, &specConflict,
 											  arbiterIndexes, false);
+#endif
 					}
 					PG_CATCH();
 					{
@@ -1609,7 +1636,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 				Assert(ioc_arg.scanSlot == lockedSlot);
 				Assert(!TTS_EMPTY(lockedSlot));
 
-				if (COMMITSEQNO_IS_INPROGRESS(ioc_arg.csn) &&
+				if (!noLock && COMMITSEQNO_IS_INPROGRESS(ioc_arg.csn) &&
 					(ioc_arg.oxid == get_current_oxid_if_any()) &&
 					UndoLocationIsValid(ioc_arg.tupUndoLocation) &&
 					(undo_location_get_command(ioc_arg.tupUndoLocation) >= cid))
@@ -1618,7 +1645,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 							(errcode(ERRCODE_CARDINALITY_VIOLATION),
 					/* translator: %s is a SQL command name */
 							 errmsg("%s command cannot affect row a second time",
-									"ON CONFLICT DO UPDATE"),
+									on_conflict_action_name(resultRelInfo)),
 							 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
 				}
 				STOPEVENT(STOPEVENT_IOC_BEFORE_UPDATE, NULL);
@@ -1684,16 +1711,20 @@ o_tbl_insert_with_arbiter(Relation rel,
 			larg.deleted = BTreeLeafTupleNonDeleted;
 			larg.tupUndoLocation = InvalidUndoLocation;
 			larg.modifyCid = cid;
+			larg.noLock = noLock;
 
-			lockResult = o_tbl_lock(descr, &key, lockmode, oxid, &larg, &hint);
+			/* The weakest mode still waits for a deleter in progress */
+			lockResult = o_tbl_lock(descr, &key,
+									noLock ? LockTupleKeyShare : lockmode,
+									oxid, &larg, &hint);
 
-			if (larg.selfModified)
+			if (larg.selfModified && !noLock)
 			{
 				ereport(ERROR,
 						(errcode(ERRCODE_CARDINALITY_VIOLATION),
 				/* translator: %s is a SQL command name */
 						 errmsg("%s command cannot affect row a second time",
-								"ON CONFLICT DO UPDATE"),
+								on_conflict_action_name(resultRelInfo)),
 						 errhint("Ensure that no rows proposed for insertion within the same command have duplicate constrained values.")));
 			}
 
@@ -2963,7 +2994,7 @@ o_insert_with_arbiter_modify_callback(BTreeDescr *descr,
 		copy_tuple_to_slot(tup, ioc_arg->scanSlot, ioc_arg->desc,
 						   ioc_arg->csn, ioc_arg->conflictIxNum, hint);
 
-		if (ioc_arg->conflictIxNum == PrimaryIndexNumber)
+		if (ioc_arg->conflictIxNum == PrimaryIndexNumber && !ioc_arg->noLock)
 		{
 			*lock_mode = ioc_arg->lockMode;
 			return OBTreeCallbackActionLock;
@@ -3236,7 +3267,7 @@ o_lock_modify_callback(BTreeDescr *descr, OTuple tup, OTuple *newtup,
 	copy_tuple_to_slot(tup, slot, o_arg->descr, o_arg->csn,
 					   PrimaryIndexNumber, hint);
 
-	return OBTreeCallbackActionLock;
+	return o_arg->noLock ? OBTreeCallbackActionDoNothing : OBTreeCallbackActionLock;
 }
 
 static OBTreeModifyCallbackAction

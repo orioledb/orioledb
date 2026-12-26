@@ -457,6 +457,9 @@ lazy_cleanup_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 	ivinfo.index = indrel;
 	ivinfo.heaprel = vacrel->rel;
 	ivinfo.analyze_only = false;
+#if PG_VERSION_NUM >= 190000
+	ivinfo.is_autovacuum = AmAutoVacuumWorkerProcess();
+#endif
 	ivinfo.report_progress = false;
 	ivinfo.estimated_count = estimated_count;
 	ivinfo.message_level = DEBUG2;
@@ -548,7 +551,11 @@ lazy_cleanup_all_indexes(LVRelState *vacrel)
 		/* Outsource everything to parallel variant */
 		parallel_vacuum_cleanup_all_indexes(vacrel->pvs, reltuples,
 											vacrel->num_index_scans,
+#if PG_VERSION_NUM >= 190000
+											estimated_count, NULL);
+#else
 											estimated_count);
+#endif
 	}
 
 #if PG_VERSION_NUM >= 170000
@@ -580,6 +587,9 @@ lazy_vacuum_one_index(Relation indrel, IndexBulkDeleteResult *istat,
 	ivinfo.index = indrel;
 	ivinfo.heaprel = vacrel->rel;
 	ivinfo.analyze_only = false;
+#if PG_VERSION_NUM >= 190000
+	ivinfo.is_autovacuum = AmAutoVacuumWorkerProcess();
+#endif
 	ivinfo.report_progress = false;
 	ivinfo.estimated_count = true;
 	ivinfo.message_level = DEBUG2;
@@ -679,8 +689,13 @@ lazy_vacuum_all_indexes(LVRelState *vacrel)
 	else
 	{
 		/* Outsource everything to parallel variant */
+#if PG_VERSION_NUM >= 190000
+		parallel_vacuum_bulkdel_all_indexes(vacrel->pvs, old_live_tuples,
+											vacrel->num_index_scans, NULL);
+#else
 		parallel_vacuum_bulkdel_all_indexes(vacrel->pvs, old_live_tuples,
 											vacrel->num_index_scans);
+#endif
 	}
 
 	/*
@@ -1258,7 +1273,7 @@ update_relstats_all_indexes(LVRelState *vacrel)
 
 void
 orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
-								struct VacuumParams *params,
+								OVacuumParams *params,
 								BufferAccessStrategy bstrategy)
 {
 	LVRelState *vacrel;
@@ -1280,7 +1295,7 @@ orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
 
 	verbose = (params->options & VACOPT_VERBOSE) != 0;
 	instrument = (verbose || (AmAutoVacuumWorkerProcess() &&
-							  params->log_min_duration >= 0));
+							  params->log_vacuum_min_duration >= 0));
 	if (instrument)
 	{
 		pg_rusage_init(&ru0);
@@ -1466,8 +1481,12 @@ orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
 	 * index;
 	 */
 	/* Like heap, report as dead what is left for a later vacuum to remove */
+#if PG_VERSION_NUM >= 190000
+	pgstat_report_vacuum(rel,
+#else
 	pgstat_report_vacuum(RelationGetRelid(rel),
 						 rel->rd_rel->relisshared,
+#endif
 						 vacrel->new_live_tuples,
 #if PG_VERSION_NUM >= 180000
 						 vacrel->recently_dead_tuples +
@@ -1483,9 +1502,9 @@ orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
 	{
 		TimestampTz endtime = GetCurrentTimestamp();
 
-		if (verbose || params->log_min_duration == 0 ||
+		if (verbose || params->log_vacuum_min_duration == 0 ||
 			TimestampDifferenceExceeds(starttime, endtime,
-									   params->log_min_duration))
+									   params->log_vacuum_min_duration))
 		{
 			long		secs_dur;
 			int			usecs_dur;

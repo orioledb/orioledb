@@ -38,7 +38,7 @@ knownErrors = {
     r"ERROR:  tuple to be locked has its primary key changed due to concurrent update":
     ["*"],
     r"ERROR:  Not implemented: orioledb_tuple_tid_valid": ["*"],
-    r"ERROR:  orioledb tables do not support CLUSTER": ["*"],
+    r"ERROR:  orioledb tables do not support (CLUSTER|REPACK)": ["*"],
     r"ERROR:  orioledb table \"[a-z0-9_]+\" does not support VACUUM FULL":
     ["*"],
     r"ERROR:  cannot use PREPARE TRANSACTION in transaction that uses orioledb table":
@@ -63,9 +63,8 @@ knownErrors = {
     r"ERROR:  check constraint \"atacc1_chk\" of relation \"atacc1\" is violated by some row":
     ["alter_table"],
     # some errors related to ALTER TABLE ... OF ...
-    r"ERROR:  table has column \"y\" where type requires \"x\"": [
-        "alter_table"
-    ],
+    r"ERROR:  table has column \"y\" where type requires \"x\"":
+    ["alter_table"],
     r"ERROR:  table has extra column \"z\"": ["alter_table"],
     r"ERROR:  could not change table \"logged1\" to unlogged because it references logged table \"logged2\"":
     ["alter_table"],
@@ -110,6 +109,19 @@ knownErrors = {
     r"ERROR:  (insert or update|update or delete) on table \"[a-z]+\" violates foreign key constraint":
     ["foreign_key"],
     r"ERROR:  update or delete on table \"[a-z]+\" violates RESTRICT setting of foreign key constraint":
+    ["foreign_key"],
+    # PostgreSQL 19 checks foreign keys referencing heap tables without SPI.
+    # Orioledb tables are still checked by a query, which adds a context line.
+    r"CONTEXT:  SQL statement \"SELECT 1 FROM (ONLY )?\"public\"\.": [
+        "foreign_key"
+    ],
+    # Orioledb searches indexes by the comparison function and doesn't call
+    # the equality operator, which these tests define with side effects or
+    # without the EXECUTE privilege.
+    r"ERROR:  permission denied for function regress_ri_int4eq": [
+        "foreign_key"
+    ],
+    r"ERROR:  insert or update on table \"(fktable_acl_op|fp_fk_cid)\" violates foreign key constraint":
     ["foreign_key"],
 
     # privileges specific errors
@@ -156,6 +168,28 @@ skip_hunk_errors = {
     # doesn't do IOS for bridged indices.
     r"ERROR:  lossy distance functions are not supported in index-only scans":
     ["gist"],
+    # The renaming is a side effect of the equality operator, which orioledb
+    # doesn't call.
+    r"\s+WHERE conrelid = 'fktable_inval'::regclass": ["foreign_key"],
+    # Orioledb doesn't store out-of-line values in the TOAST relation.
+    r"SELECT count\(\*\) FROM :reltoastname": ["strings"],
+    r"\s*toasted_chunks": ["sqljson_queryfuncs"],
+    # Follow-ups of the SERIALIZABLE isolation level error
+    r"insert into selfconflict values \((9|12),1\)": ["insert_conflict"],
+    # An index expression function, which orioledb doesn't allow
+    r"ERROR:  function \"concur_reindex_ddl_im\" cannot be used here":
+    ["create_index"],
+    # Partitions depend on their non-default access method
+    r"\s+table concur_reindex_part_0_\d\s+\| access method orioledb":
+    ["create_index"],
+    r"ERROR:  orioledb table \"int4_tbl\" does not support TABLESAMPLE":
+    ["subselect"],
+    # The filter can't compare plans, which differ inside of a subplan
+    r"\s+SubPlan exists_to_any_1": ["subselect"],
+    # Orioledb doesn't report prefetching of heap scans
+    r"\s*<Average-Prefetch-Distance>": ["explain"],
+    r"\s*Average Prefetch Distance:": ["explain"],
+    r"select explain_filter\('explain \(generic_plan\)": ["explain"],
 }
 
 

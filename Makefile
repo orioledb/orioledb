@@ -134,6 +134,7 @@ REGRESSCHECKS = btree_sys_check \
 				indices_build \
 				inherits \
 				ioc \
+				ioc_select \
 				iterator \
 				joins \
 				multi_insert \

@@ -7,6 +7,7 @@ import signal
 import subprocess
 import tempfile
 import time
+import unittest
 from testgres import NodeStatus
 
 from .base_test import BaseTest, ThreadQueryExecutor, wait_checkpointer_stopevent, wait_stopevent
@@ -830,6 +831,40 @@ class ReplicationTest(BaseTest):
 				                         stdout=subprocess.DEVNULL,
 				                         stderr=subprocess.DEVNULL)
 				self.assertEqual(pgbench.wait(), 0)
+
+	@unittest.skipIf(BaseTest.get_pg_version() < 19,
+	                 "WAIT FOR LSN appeared in PostgreSQL 19")
+	def test_wait_for_lsn(self):
+		"""WAIT FOR LSN returns after recovery workers applied the changes"""
+		with self.node as master:
+			master.start()
+
+			with self.getReplica().start() as replica:
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (
+						id int PRIMARY KEY,
+						val text
+					) USING orioledb;
+					CREATE INDEX o_test_val_idx ON o_test (val);
+				""")
+
+				for i in range(1, 21):
+					master.safe_psql(f"""
+						INSERT INTO o_test
+							SELECT id, 'val' || id
+							FROM generate_series({(i - 1) * 2000 + 1},
+												 {i * 2000}) id;
+					""")
+					lsn = master.execute(
+					    "SELECT pg_current_wal_insert_lsn();")[0][0]
+					# From stdin, as WAIT FOR can't run in a multi-command query
+					result = replica.safe_psql(filename='-',
+					                           input=f"""
+						WAIT FOR LSN '{lsn}' WITH (TIMEOUT '60s');
+						SELECT count(*) FROM o_test;
+					""".encode()).decode().split()
+					self.assertEqual(result, ['success', str(i * 2000)])
 
 	def test_replication_column_ddl(self):
 		with self.node as master:

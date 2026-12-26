@@ -20,6 +20,7 @@
 
 #include "postmaster/bgworker.h"
 #include "recovery/wal_reader.h"
+#include "storage/condition_variable.h"
 
 /*
  * Per-container replay state passed to the replay_on_* callbacks via

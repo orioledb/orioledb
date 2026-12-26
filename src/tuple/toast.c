@@ -39,6 +39,7 @@
 #include "access/detoast.h"
 #include "catalog/pg_type.h"
 #include "utils/builtins.h"
+#include "utils/tuplesort.h"
 #include "miscadmin.h"
 
 static void generic_toast_sort_add(ToastAPI *api, void *key, Pointer data,
@@ -108,6 +109,9 @@ o_toast_init_tupdescs(OIndexDescr *toast, TupleDesc ix_primary)
 	o_tables_tupdesc_init_builtin(toast->nonLeafTupdesc, pidx_natts + CHUNKN_POS, "chunknum", INT4OID);
 	/* data only in leaf tuples */
 	o_tables_tupdesc_init_builtin(toast->leafTupdesc, pidx_natts + DATA_POS, "data", BYTEAOID);
+
+	TupleDescFinalize(toast->leafTupdesc);
+	TupleDescFinalize(toast->nonLeafTupdesc);
 }
 
 int
@@ -1795,8 +1799,8 @@ o_toast_equal(BTreeDescr *primary, Datum left, Datum right)
 	OToastExternal left_ote,
 				right_ote;
 
-	if (!VARATT_IS_EXTERNAL_ORIOLEDB(left) ||
-		!VARATT_IS_EXTERNAL_ORIOLEDB(right))
+	if (!VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(left)) ||
+		!VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(right)))
 	{
 		/* left or right is not orioledb TOAST value */
 		return false;
@@ -1856,9 +1860,9 @@ o_get_raw_value(Datum value, bool *free)
 	result = (struct varlena *) DatumGetPointer(value);
 	*free = false;
 
-	if (VARATT_IS_EXTERNAL(value))
+	if (VARATT_IS_EXTERNAL(DatumGetPointer(value)))
 	{
-		if (VARATT_IS_EXTERNAL_ORIOLEDB(value))
+		if (VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(value)))
 		{
 			result = o_detoast(result);
 			*free = true;
@@ -1892,9 +1896,9 @@ o_get_src_value(Datum value, bool *free)
 	result = (struct varlena *) DatumGetPointer(value);
 	*free = false;
 
-	if (VARATT_IS_EXTERNAL(value))
+	if (VARATT_IS_EXTERNAL(DatumGetPointer(value)))
 	{
-		if (VARATT_IS_EXTERNAL_ORIOLEDB(value))
+		if (VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(value)))
 		{
 			result = o_detoast(result);
 			Assert(result != NULL);
@@ -2007,7 +2011,7 @@ toast_tuple_print(TupleDesc tupDesc, OTupleFixedFormatSpec *spec,
 		data = o_fastgetattr(tup, pk_natts + DATA_POS, tupDesc, spec,
 							 &nulls[datasz_pos]);
 		if (!nulls[datasz_pos])
-			values[datasz_pos] = UInt32GetDatum(VARSIZE_ANY_EXHDR(data));
+			values[datasz_pos] = UInt32GetDatum(VARSIZE_ANY_EXHDR(DatumGetPointer(data)));
 		appendStringInfo(buf, "attnum %hu, chunknum %u, data_length %u",
 						 DatumGetUInt16(values[attn_pos]),
 						 DatumGetUInt32(values[chunkn_pos]),

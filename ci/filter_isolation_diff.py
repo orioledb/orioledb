@@ -43,14 +43,18 @@ allowedRegexes = {
     ["*"],
     r"ERROR:  Not implemented: orioledb_tuple_tid_valid": ["*"],
     r"ERROR:  Not implemented: orioledb_set_tidrange": ["*"],
-    r"ERROR:  orioledb tables do not support CLUSTER": ["*"],
+    r"(setup failed: )?ERROR:  orioledb tables do not support CLUSTER": ["*"],
     r"ERROR:  orioledb table \"[a-z0-9_]+\" does not support VACUUM FULL":
     ["*"],
     r"ERROR:  cannot use PREPARE TRANSACTION in transaction that uses orioledb table":
     ["*"],
     r"c1      |(0,1) |0|0|4": ['eval-plan-qual'],
-    r"QUERY PLAN":
-    ['eval-plan-qual', 'merge-join', 'drop-index-concurrently-1', 'horizons'],
+    r"QUERY PLAN": [
+        'eval-plan-qual', 'eval-plan-qual-dropped-column', 'merge-join',
+        'drop-index-concurrently-1', 'horizons'
+    ],
+    # Row locks of orioledb don't use multixacts
+    r"is_members_increased_ge1\|f": ['multixact-stats'],
     r"\s+\d+(|\s+\d+)*": ['vacuum-no-cleanup-lock', 'stats', 'horizons'],
     r"setup of session s1 failed: ERROR:  current transaction is aborted, commands ignored until end of transaction block":
     ['stats'],

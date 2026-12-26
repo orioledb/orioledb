@@ -374,7 +374,7 @@ wal_joint_commit(OXid oxid, TransactionId logicalXid, TransactionId xid,
 }
 
 void
-wal_after_commit()
+wal_after_commit(void)
 {
 	ODBProcData *curProcData = GET_CUR_PROCDATA();
 
@@ -1013,7 +1013,7 @@ log_logical_wal_container_with_payload(Pointer ptr, int length,
 	uint8		flags = 0;
 	WALRecXactInfo rec;
 	WALRecOriginInfo origin;
-	bool		hasOrigin = replorigin_session_origin != InvalidRepOriginId;
+	bool		hasOrigin = replorigin_session_origin != InvalidReplOriginId;
 
 	Assert(ORIOLEDB_WAL_VERSION >= FIRST_ORIOLEDB_WAL_VERSION);
 
@@ -1041,7 +1041,7 @@ log_logical_wal_container_with_payload(Pointer ptr, int length,
 
 	if (hasOrigin)
 	{
-		RepOriginId origin_id = replorigin_session_origin;
+		ReplOriginId origin_id = replorigin_session_origin;
 		XLogRecPtr	origin_lsn = replorigin_session_origin_lsn;
 
 		memcpy(origin.origin_id, &origin_id, sizeof(origin_id));

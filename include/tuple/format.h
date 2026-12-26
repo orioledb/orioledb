@@ -20,7 +20,7 @@ typedef struct
 {
 	TupleDesc	desc;
 	char	   *tp;
-	bits8	   *bp;
+	uint8	   *bp;
 	uint32		off;
 	uint16		attnum;
 	uint16		natts;
@@ -151,7 +151,7 @@ typedef struct BridgeData
 		)															\
 		:															\
 		(															\
-			att_isnull((attnum) - 1, (bits8 *) ((tup).data +		\
+			att_isnull((attnum) - 1, (uint8 *) ((tup).data +		\
 				OTupleHeaderDataOff((OTupleHeader) (tup).data))) ?		\
 			(														\
 				(*(isnull) = true),									\
@@ -200,7 +200,7 @@ typedef struct BridgeData
 		)															\
 		:															\
 		(															\
-			att_isnull((attnum) - 1, (bits8 *) ((tup).data +		\
+			att_isnull((attnum) - 1, (uint8 *) ((tup).data +		\
 				OTupleHeaderDataOff((OTupleHeader) (tup).data))) ?		\
 			(														\
 				NULL												\

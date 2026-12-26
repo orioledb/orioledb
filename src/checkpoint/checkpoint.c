@@ -64,6 +64,7 @@
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
+#include "utils/wait_event.h"
 
 static void before_writing_xids_file(int chkpnum);
 
@@ -322,14 +323,14 @@ checkpoint_shmem_init(Pointer ptr, bool found)
 
 		checkpoint_reset_stack(checkpoint_state);
 
-		checkpoint_state->oTablesMetaTrancheId = LWLockNewTrancheId();
-		checkpoint_state->oSysTreesTrancheId = LWLockNewTrancheId();
-		checkpoint_state->oSharedRootInfoInsertTrancheId = LWLockNewTrancheId();
-		checkpoint_state->oXidQueueTrancheId = LWLockNewTrancheId();
-		checkpoint_state->oXidQueueFlushTrancheId = LWLockNewTrancheId();
-		checkpoint_state->copyBlknoTrancheId = LWLockNewTrancheId();
-		checkpoint_state->oMetaTrancheId = LWLockNewTrancheId();
-		checkpoint_state->punchHolesTrancheId = LWLockNewTrancheId();
+		checkpoint_state->oTablesMetaTrancheId = OLWLockNewTrancheId("OTablesMetaTranche");
+		checkpoint_state->oSysTreesTrancheId = OLWLockNewTrancheId("OSysTreesTranche");
+		checkpoint_state->oSharedRootInfoInsertTrancheId = OLWLockNewTrancheId("OSharedRootInfoInsertTranche");
+		checkpoint_state->oXidQueueTrancheId = OLWLockNewTrancheId("OXidQueueTranche");
+		checkpoint_state->oXidQueueFlushTrancheId = OLWLockNewTrancheId("OXidQueueFlushTrancheId");
+		checkpoint_state->copyBlknoTrancheId = OLWLockNewTrancheId("CopyBlknoTranche");
+		checkpoint_state->oMetaTrancheId = OLWLockNewTrancheId("orioledb_meta");
+		checkpoint_state->punchHolesTrancheId = OLWLockNewTrancheId("PunchHolesTranche");
 		LWLockInitialize(&checkpoint_state->oTablesMetaLock,
 						 checkpoint_state->oTablesMetaTrancheId);
 		LWLockInitialize(&checkpoint_state->oSysTreesLock,
@@ -2404,7 +2405,7 @@ o_perform_checkpoint_guts(int flags)
 void
 o_checkpoint_before_database_copy(void)
 {
-	RequestCheckpoint(CHECKPOINT_IMMEDIATE | CHECKPOINT_FORCE | CHECKPOINT_WAIT);
+	RequestCheckpoint(CHECKPOINT_FAST | CHECKPOINT_FORCE | CHECKPOINT_WAIT);
 }
 
 static void
@@ -6787,7 +6788,7 @@ checkpointable_tree_free(BTreeDescr *desc)
 }
 
 static FileExtentsArray *
-file_extents_array_init()
+file_extents_array_init(void)
 {
 	FileExtentsArray *result = palloc0(sizeof(FileExtentsArray));
 

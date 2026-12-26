@@ -19,8 +19,10 @@
 #include "orioledb.h"
 
 #include "catalog/o_tables.h"
+#include "storage/condition_variable.h"
 #include "tableam/descr.h"
 #include "utils/jsonb.h"
+#include "utils/tuplesort.h"
 
 #define recovery_first_worker 	 (0)
 #define recovery_last_worker 	 (recovery_pool_size_guc - 1)

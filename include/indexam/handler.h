@@ -16,7 +16,7 @@
 
 #include "access/amapi.h"
 
-extern IndexAmRoutine *orioledb_indexam_routine_hook(Oid tamoid,
-													 Oid amhandler);
+extern OIndexAmRoutineResult *orioledb_indexam_routine_hook(Oid tamoid,
+															Oid amhandler);
 
 #endif

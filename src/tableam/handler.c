@@ -157,7 +157,11 @@ typedef struct OrioledbIndexFetchData
  * for greater and lower where clauses.
  */
 static IndexFetchTableData *
+#if PG_VERSION_NUM >= 190000
+orioledb_index_fetch_begin(Relation rel, Relation indexRel, uint32 flags)
+#else
 orioledb_index_fetch_begin(Relation rel, Relation indexRel)
+#endif
 {
 	OrioledbIndexFetchData *o_scan = palloc0(sizeof(OrioledbIndexFetchData));
 	OBTOptions *options = (OBTOptions *) indexRel->rd_options;
@@ -532,10 +536,10 @@ orioledb_tuple_satisfies_snapshot(Relation rel, TupleTableSlot *slot,
 /* OrioleDB doesn't store xmin in tuples, just return false */
 static bool
 orioledb_tuple_get_transaction_info(TupleTableSlot *slot, TransactionId *xmin,
-									RepOriginId *originid, TimestampTz *ts)
+									ReplOriginId *originid, TimestampTz *ts)
 {
 	*xmin = InvalidTransactionId;
-	*originid = InvalidRepOriginId;
+	*originid = InvalidReplOriginId;
 	*ts = 0;
 	return false;
 }
@@ -611,7 +615,8 @@ orioledb_tuple_complete_modification(Relation rel)
 
 static TupleTableSlot *
 orioledb_tuple_insert(Relation relation, TupleTableSlot *slot,
-					  CommandId cid, int options, BulkInsertState bistate)
+					  CommandId cid, OTableOptions options,
+					  BulkInsertState bistate)
 {
 	OTableDescr *descr;
 	OSnapshot	oSnapshot;
@@ -632,7 +637,7 @@ orioledb_tuple_insert(Relation relation, TupleTableSlot *slot,
 static TupleTableSlot *
 orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 								   TupleTableSlot *slot,
-								   CommandId cid, int options,
+								   CommandId cid, OTableOptions options,
 								   struct BulkInsertStateData *bistate,
 								   List *arbiterIndexes,
 								   EState *estate,
@@ -683,17 +688,26 @@ orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 	o_set_current_command(cid);
 
 	slot = o_tbl_insert_with_arbiter(rel, descr, slot, arbiterIndexes, cid,
-									 lockmode, lockedSlot, estate, rinfo);
+									 lockmode, lockedSlot, estate, rinfo,
+									 (options & TABLE_INSERT_CONFLICT_NO_LOCK) != 0);
 
 	return slot;
 }
 
 static TM_Result
+#if PG_VERSION_NUM >= 190000
+orioledb_tuple_delete(Relation relation, Datum tupleid, CommandId cid,
+					  uint32 options, Snapshot snapshot, Snapshot crosscheck,
+					  TM_FailureData *tmfd, TupleTableSlot *oldSlot)
+{
+	bool		changingPart = (options & TABLE_DELETE_CHANGING_PARTITION) != 0;
+#else
 orioledb_tuple_delete(Relation relation, Datum tupleid, CommandId cid,
 					  Snapshot snapshot, Snapshot crosscheck, int options,
 					  TM_FailureData *tmfd, bool changingPart,
 					  TupleTableSlot *oldSlot)
 {
+#endif
 	OModifyCallbackArg marg;
 	OTableModifyResult mres;
 	OBTreeKeyBound pkey;
@@ -783,8 +797,13 @@ orioledb_tuple_delete(Relation relation, Datum tupleid, CommandId cid,
 
 static TM_Result
 orioledb_tuple_update(Relation relation, Datum tupleid, TupleTableSlot *slot,
+#if PG_VERSION_NUM >= 190000
+					  CommandId cid, uint32 options, Snapshot snapshot,
+					  Snapshot crosscheck, TM_FailureData *tmfd,
+#else
 					  CommandId cid, Snapshot snapshot, Snapshot crosscheck,
 					  int options, TM_FailureData *tmfd,
+#endif
 					  LockTupleMode *lockmode,
 					  TU_UpdateIndexes *update_indexes,
 					  TupleTableSlot *oldSlot)
@@ -911,6 +930,7 @@ orioledb_tuple_lock(Relation rel, Datum tupleid, Snapshot snapshot,
 	larg.descr = descr;
 	larg.oxid = oxid;
 	larg.scanSlot = slot;
+	larg.noLock = false;
 	larg.waitPolicy = wait_policy;
 	larg.wouldBlock = false;
 	larg.modified = false;
@@ -970,7 +990,7 @@ orioledb_tuple_lock(Relation rel, Datum tupleid, Snapshot snapshot,
 }
 
 static void
-orioledb_finish_bulk_insert(Relation relation, int options)
+orioledb_finish_bulk_insert(Relation relation, OTableOptions options)
 {
 	/* Do nothing here */
 }
@@ -1191,13 +1211,20 @@ static void
 orioledb_relation_copy_for_cluster(Relation OldHeap, Relation NewHeap,
 								   Relation OldIndex, bool use_sort,
 								   TransactionId OldestXmin,
+#if PG_VERSION_NUM >= 190000
+								   Snapshot snapshot,
+#endif
 								   TransactionId *xid_cutoff,
 								   MultiXactId *multi_cutoff,
 								   double *num_tuples,
 								   double *tups_vacuumed,
 								   double *tups_recently_dead)
 {
-	elog(ERROR, "Not implemented: %s", PG_FUNCNAME_MACRO);
+	/* Only reached by a database-wide or partitioned CLUSTER or REPACK */
+	ereport(ERROR,
+			(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+			 errmsg("orioledb table \"%s\" cannot be rewritten by CLUSTER or REPACK",
+					RelationGetRelationName(OldHeap))));
 }
 
 static bool
@@ -1225,7 +1252,10 @@ orioledb_scan_analyze_next_block(TableScanDesc scan, BlockNumber blockno,
 #define NUM_TUPLES_PER_BLOCK	128
 
 static bool
-orioledb_scan_analyze_next_tuple(TableScanDesc scan, TransactionId OldestXmin,
+orioledb_scan_analyze_next_tuple(TableScanDesc scan,
+#if PG_VERSION_NUM < 190000
+								 TransactionId OldestXmin,
+#endif
 								 double *liverows, double *deadrows,
 								 TupleTableSlot *slot)
 {
@@ -2037,7 +2067,8 @@ orioledb_getnextslot(TableScanDesc sscan, ScanDirection direction,
 
 static void
 orioledb_multi_insert(Relation relation, TupleTableSlot **slots, int ntuples,
-					  CommandId cid, int options, BulkInsertState bistate)
+					  CommandId cid, OTableOptions options,
+					  BulkInsertState bistate)
 {
 	OTableDescr *descr;
 	OSnapshot	oSnapshot;
@@ -2073,7 +2104,7 @@ orioledb_get_latest_tid(TableScanDesc sscan,
 }
 
 static void
-orioledb_vacuum_rel(Relation onerel, VacuumParams *params,
+orioledb_vacuum_rel(Relation onerel, OVacuumParams *params,
 					BufferAccessStrategy bstrategy)
 {
 	OTableDescr *descr;
@@ -2518,7 +2549,16 @@ orioledb_default_reloptions(Datum reloptions, bool validate, relopt_kind kind)
 								-1, -1, INT_MAX,
 								offsetof(ORelOptions, std_options) +
 								offsetof(StdRdOptions, autovacuum) +
-								offsetof(AutoVacOpts, log_min_duration));
+								offsetof(AutoVacOpts, log_vacuum_min_duration));
+#if PG_VERSION_NUM >= 190000
+		add_local_int_reloption(&relopts, "log_autoanalyze_min_duration",
+								"Sets the minimum execution time above which "
+								"analyze actions by autovacuum will be logged",
+								-1, -1, INT_MAX,
+								offsetof(ORelOptions, std_options) +
+								offsetof(StdRdOptions, autovacuum) +
+								offsetof(AutoVacOpts, log_analyze_min_duration));
+#endif
 		add_local_int_reloption(&relopts, "toast_tuple_target",
 								"Sets the target tuple length at which "
 								"external columns will be toasted",
