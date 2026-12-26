@@ -63,6 +63,7 @@ OBJS = src/btree/btree.o \
 	   src/recovery/logical.o \
 	   src/recovery/recovery.o \
 	   src/recovery/safe_recovery.o \
+	   src/recovery/pg_rewind.o \
 	   src/recovery/wal.o \
 	   src/recovery/wal_partial.o \
 	   src/recovery/wal_reader.o \
@@ -363,10 +364,10 @@ PG_ISOLATION_REGRESS_ARGS=--no-locale --inputdir=test --outputdir=test/output_is
 ifdef IS_DEV
 override PG_CPPFLAGS += -DIS_DEV
 
-sql/%.sql:
+sql/%.sql: sql/%_prod.sql sql/%_dev.sql
 	@cat sql/$*_prod.sql sql/$*_dev.sql > $@
 else
-sql/%.sql:
+sql/%.sql: sql/%_prod.sql
 	@cat sql/$*_prod.sql > $@
 endif
 
@@ -427,9 +428,9 @@ installcheck: regresscheck isolationcheck testgrescheck
 else
 installcheck:
 	echo "Checks skipped! Build and run installcheck with IS_DEV=1"
-endif
+endif # IS_DEV
 
-else
+else # not USE_PGXS
 subdir = contrib/orioledb
 top_builddir = ../..
 override PG_CPPFLAGS += -I$(top_srcdir)/$(subdir)/include
@@ -477,8 +478,8 @@ check: regresscheck isolationcheck testgrescheck
 else
 check:
 	echo "Checks skipped! Build and run check with IS_DEV=1"
-endif
-endif
+endif # IS_DEV
+endif # USE_PGXS
 
 # Retrieve the current commit hash from the Git repository.
 # If the .git environment does not exist (e.g., in a Docker environment or a non-Git setup),
@@ -500,9 +501,9 @@ VALGRIND_CMD = valgrind --vgdb=yes --leak-check=no \
 override with_temp_install += USE_VALGRIND=1 \
 	PGCTLTIMEOUT=3000 PG_TEST_TIMEOUT_DEFAULT=500 \
 	PATH="$(VALGRIND_BIN):$$PATH" PG_BIN=$(VALGRIND_BIN) PG_CONFIG=
-else
+else # not VALGRIND
 override with_temp_install += PGCTLTIMEOUT=900
-endif
+endif # VALGRIND
 
 ifdef USE_DM_LOG_WRITES
 override with_temp_install += USE_DM_LOG_WRITES=1
