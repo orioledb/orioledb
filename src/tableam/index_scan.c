@@ -76,49 +76,41 @@ init_index_scan_state(OPlanState *o_plan_state, OScanState *ostate,
 #endif
 }
 
+/*
+ * Evaluate a row comparison.  The first column, which differs from the row
+ * member, decides.  A NULL reached before that makes the result NULL.
+ */
 static bool
-row_key_tuple_is_valid(OBtreeRowKeyBound *row_key, OTuple tup, OIndexDescr *id,
-					   bool low)
+row_key_tuple_is_valid(OBtreeRowKeyBound *row_key, OTuple tup, OIndexDescr *id)
 {
 	int			rowkeynum;
-	bool		valid = true;
 
 	for (rowkeynum = 0; rowkeynum < row_key->nkeys; rowkeynum++)
 	{
-		OBTreeValueBound *subkey1 = &row_key->keys[rowkeynum];
-		uint8		flags = subkey1->flags;
+		OBTreeValueBound *subkey = &row_key->keys[rowkeynum];
 		int			keynum = row_key->keynums[rowkeynum];
+		int			attnum;
+		bool		isnull;
+		Datum		value;
+		int			cmp;
 
-		if (!(flags & O_VALUE_BOUND_UNBOUNDED))
-		{
-			int			attnum;
-			bool		isnull;
-			Datum		value;
-			int			cmp;
-			int			valid_cmp;
+		if (subkey->flags & O_VALUE_BOUND_NULL)
+			return false;
 
-			attnum = OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple,
-												  id, keynum + 1);
-			value = o_fastgetattr(tup, attnum, id->leafTupdesc,
-								  &id->leafSpec, &isnull);
-			cmp = o_idx_cmp_range_key_to_value(subkey1,
-											   &id->fields[keynum],
-											   value, isnull);
-			if (!(flags & O_VALUE_BOUND_NULL) && isnull)
-				valid = false;
+		attnum = OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple,
+											  id, keynum + 1);
+		value = o_fastgetattr(tup, attnum, id->leafTupdesc,
+							  &id->leafSpec, &isnull);
+		if (isnull)
+			return false;
 
-			valid_cmp = low ? cmp > 0 : cmp < 0;
-
-			if (valid_cmp)
-				valid = false;
-			else if (!valid_cmp && cmp != 0 && rowkeynum < row_key->nkeys - 1)
-				break;
-		}
-		if (!valid)
-			break;
+		cmp = o_idx_cmp_range_key_to_value(subkey, &id->fields[keynum],
+										   value, false);
+		if (cmp != 0)
+			return (subkey->flags & O_VALUE_BOUND_LOWER) ? cmp < 0 : cmp > 0;
 	}
 
-	return valid;
+	return true;
 }
 
 /*
@@ -202,15 +194,13 @@ is_tuple_valid(OTuple tup, OIndexDescr *id, OBTreeKeyRange *range,
 
 	for (keynum = 0; valid && keynum < low->n_row_keys; keynum++)
 	{
-		if (!row_key_tuple_is_valid(&low->row_keys[keynum],
-									tup, id, true))
+		if (!row_key_tuple_is_valid(&low->row_keys[keynum], tup, id))
 			valid = false;
 	}
 
 	for (keynum = 0; valid && keynum < high->n_row_keys; keynum++)
 	{
-		if (!row_key_tuple_is_valid(&high->row_keys[keynum],
-									tup, id, false))
+		if (!row_key_tuple_is_valid(&high->row_keys[keynum], tup, id))
 			valid = false;
 	}
 
