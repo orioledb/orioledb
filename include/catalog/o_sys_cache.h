@@ -394,8 +394,14 @@ extern int no_such_variable
 static inline void
 o_sys_cache_set_datoid_lsn(XLogRecPtr *cur_lsn, Oid *datoid)
 {
+	/*
+	 * The rows of a rewind are the source's current ones, applied while the
+	 * replay is still at the last common checkpoint: their definitions need
+	 * the latest entries, see replay_rewind().
+	 */
 	if (cur_lsn)
-		*cur_lsn = is_recovery_in_progress() ? GetXLogReplayRecPtr(NULL) :
+		*cur_lsn = rewind_rows_applying ? (XLogRecPtr) PG_UINT64_MAX :
+			is_recovery_in_progress() ? GetXLogReplayRecPtr(NULL) :
 			GetXLogWriteRecPtr();
 
 	if (datoid)

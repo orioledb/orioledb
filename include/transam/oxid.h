@@ -70,14 +70,6 @@ typedef struct
 								 * set */
 } LogicalXidCtx;
 
-typedef struct OSnapshot
-{
-	CommitSeqNo csn;
-	XLogRecPtr	xlogptr;
-	XLogRecPtr	xmin;
-	CommandId	cid;
-} OSnapshot;
-
 /*
  * OTableFetchContext
  *
@@ -215,6 +207,8 @@ extern bool wait_for_oxid(OXid oxid, bool errorOk);
 extern void oxid_notify(OXid oxid);
 extern void oxid_notify_all(void);
 extern void advance_oxids(OXid new_xid);
+extern void settle_oxids(OXid xmax);
+extern bool unsettle_oxid(OXid oxid);
 extern OXid get_current_oxid(void);
 extern void assign_subtransaction_logical_xid(SubTransactionId mySubid);
 extern void log_released_xids_abort(SubTransactionId subid);
