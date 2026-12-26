@@ -635,6 +635,12 @@ get_free_extents_from_file(SeqBufTag *tag, off_t offset,
 	{
 		bytes_read = OFileRead(file, buf, ORIOLEDB_BLCKSZ, offset,
 							   WAIT_EVENT_DATA_FILE_READ);
+		if (bytes_read < 0)
+		{
+			ereport(NOTICE, (errcode_for_file_access(),
+							 errmsg("could not read map file %s: %m", filename)));
+			break;
+		}
 		offset += bytes_read;
 		decode_free_extent_buf(buf, bytes_read, free_extents, compressed);
 	} while (bytes_read == ORIOLEDB_BLCKSZ);

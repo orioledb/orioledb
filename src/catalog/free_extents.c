@@ -625,8 +625,8 @@ add_free_extents_from_tmp(BTreeDescr *desc, bool remove)
 	while (can_use_checkpoint_extents(desc, chkp_num))
 	{
 		uint64		len = 0,
-					i,
-					buf_len;
+					i;
+		int			buf_len;
 
 		metaPage->freeBuf.tag.num = chkp_num;
 		metaPage->freeBuf.tag.type = 't';

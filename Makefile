@@ -277,6 +277,7 @@ TESTGRESCHECKS_PART_2 = test/t/btree_prefetch_test.py \
 						test/t/seq_scan_cache_test.py \
 						test/t/checkpoint_concurrent_test.py \
 						test/t/checkpoint_error_test.py \
+						test/t/ofileread_error_test.py \
 						test/t/truncate_under_checkpoint_test.py \
 						test/t/checkpoint_collation_test.py \
 						test/t/checkpoint_eviction_test.py \
