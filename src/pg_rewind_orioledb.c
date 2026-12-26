@@ -1905,3 +1905,739 @@ mark_target_indices(OrioledbKeyMap *map)
 		}
 	}
 }
+
+static WalParseResult
+pg_rewind_check_version(const WalReaderState *r)
+{
+	Assert(r);
+
+	if (r->container.version > ORIOLEDB_WAL_VERSION)
+	{
+		/* WAL from future version */
+		return WALPARSE_BAD_VERSION;
+	}
+
+	return WALPARSE_OK;
+}
+
+/* Reads a varint of a WAL_REC_UPDATE_PARTIAL payload, see wal_partial.c */
+static uint32
+read_partial_varint(char **ptr, char *end)
+{
+	uint32		value = 0;
+	int			shift = 0;
+	uint8		byte;
+
+	do
+	{
+		if (*ptr >= end || shift > 28)
+			pg_fatal("malformed partial update record");
+		byte = *((uint8 *) *ptr);
+		(*ptr)++;
+		value |= (uint32) (byte & 0x7F) << shift;
+		shift += 7;
+	} while (byte & 0x80);
+
+	return value;
+}
+
+/*
+ * Asks the source for the lengths of the leaf fields of the table at
+ * tree->table_version.  The versions the skip of the scans is possible for
+ * exist at the divergence point, so the source has them unless it dropped
+ * the table since.
+ */
+static bool
+fetch_leaf_attlens(OrioledbKeyMap *map, OrioledbTree *tree)
+{
+	char	   *query;
+	char		datoid[16],
+				reloid[16],
+				relnode[16],
+				spcoid[16],
+				version[16];
+	const char *values[5] = {datoid, reloid, relnode, spcoid, version};
+	PGresult   *res;
+
+	if (tree->attlens_asked)
+		return tree->attlens != NULL;
+	tree->attlens_asked = true;
+
+	snprintf(datoid, sizeof(datoid), "%u", tree->tree_key.datoid);
+	snprintf(reloid, sizeof(reloid), "%u", tree->tree_key.reloid);
+	snprintf(relnode, sizeof(relnode), "%u", tree->tree_key.relnode);
+	snprintf(spcoid, sizeof(spcoid), "%u", tree->tree_key.spcoid);
+	snprintf(version, sizeof(version), "%d", (int32) tree->table_version);
+	query = psprintf("SELECT pg_catalog.array_to_string("
+					 "%s.orioledb_pg_rewind_leaf_attlens($1, $2, $3, $4, $5), ',')",
+					 map->schema);
+	res = PQexecParams(map->source_conn, query, 5, NULL, values, NULL, NULL, 0);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not get the field lengths of a table from the source server: %s",
+				 PQresultErrorMessage(res));
+	pfree(query);
+
+	if (PQntuples(res) == 1 && !PQgetisnull(res, 0, 0))
+	{
+		char	   *value = PQgetvalue(res, 0, 0);
+		int			allocated = 1;
+
+		for (char *c = value; *c; c++)
+			allocated += (*c == ',');
+		tree->attlens = pg_malloc(sizeof(int16) * allocated);
+		while (*value)
+		{
+			char	   *next;
+			long		attlen = strtol(value, &next, 10);
+
+			if (next == value || tree->nattlens >= allocated)
+				pg_fatal("unexpected field lengths of a table from the source server");
+			tree->attlens[tree->nattlens++] = (int16) attlen;
+			value = (*next == ',') ? next + 1 : next;
+		}
+	}
+	PQclear(res);
+	return tree->attlens != NULL;
+}
+
+/*
+ * Steps over the value of a field of a WAL_REC_UPDATE_PARTIAL payload, as
+ * field_length() of wal_partial.c measures it.  False if it does not fit.
+ */
+static bool
+skip_partial_field(int16 attlen, char **ptr, char *end)
+{
+	size_t		len;
+
+	if (attlen > 0)
+		len = attlen;
+	else if (attlen == -1)
+	{
+		varattrib_4b header = {0};
+
+		if (*ptr >= end)
+			return false;
+		if (VARATT_IS_1B(*ptr))
+			len = VARSIZE_1B(*ptr);
+		else
+		{
+			if (end - *ptr < (ptrdiff_t) sizeof(uint32))
+				return false;
+			memcpy(&header, *ptr, sizeof(uint32));
+			len = VARSIZE_4B(&header);
+		}
+	}
+	else
+		len = strnlen(*ptr, end - *ptr) + 1;
+
+	if (len == 0 || len > (size_t) (end - *ptr))
+		return false;
+	*ptr += len;
+	return true;
+}
+
+/*
+ * Old row images and partial update masks must use one table definition.
+ */
+static bool
+set_scan_hint_version(OrioledbTree *tree, uint32 version)
+{
+	if (tree->unknown_changes)
+		return false;
+	if (version == O_TABLE_INVALID_VERSION ||
+		(tree->has_scan_hint_version && tree->table_version != version))
+	{
+		tree->unknown_changes = true;
+		return false;
+	}
+	tree->has_scan_hint_version = true;
+	tree->table_version = version;
+	return true;
+}
+
+static bool
+record_wal_old_row(OrioledbKeyMap *map, OrioledbTree *tree, OTuple row, uint32 len)
+{
+	uint64		previous_bytes = tree->old_row_bytes;
+
+	if (len == 0 || len > REWIND_OLD_ROW_MAX_SIZE ||
+		map->old_row_bytes + len + sizeof(len) + sizeof(row.formatFlags) >
+		REWIND_OLD_ROW_BUFFER_LIMIT ||
+		!set_scan_hint_version(tree, map->wal_table_version))
+		return false;
+
+	orioledb_tree_add(tree, create_orioledb_key(REWIND_KEY_LOCAL_OLD_ROW, len,
+												row.data, row.formatFlags));
+	map->old_row_bytes += tree->old_row_bytes - previous_bytes;
+	return true;
+}
+
+/*
+ * Notes the columns a WAL_REC_UPDATE_PARTIAL payload changes.  The fields
+ * follow each other with no lengths, so all but a single field take the
+ * lengths of the table's fields to find; the payload must then end where
+ * its last field does.
+ */
+static void
+record_partial_update_columns(OrioledbKeyMap *map, OrioledbTree *tree,
+							  uint32 version, char *ptr, char *end)
+{
+	uint32		nfields;
+	uint64		changed = 0;
+	uint32		i;
+
+	if (!set_scan_hint_version(tree, version))
+		return;
+
+	nfields = read_partial_varint(&ptr, end);
+	for (i = 0; i < nfields; i++)
+	{
+		uint32		field = read_partial_varint(&ptr, end);
+		uint32		attnum = field >> 1;
+
+		if (attnum >= sizeof(changed) * CHAR_BIT)
+		{
+			tree->unknown_changes = true;
+			return;
+		}
+		changed |= UINT64CONST(1) << attnum;
+
+		if (nfields == 1 || (field & 1))
+			continue;
+		if (!fetch_leaf_attlens(map, tree) ||
+			attnum >= (uint32) tree->nattlens ||
+			!skip_partial_field(tree->attlens[attnum], &ptr, end))
+		{
+			tree->unknown_changes = true;
+			return;
+		}
+	}
+	if (nfields > 1 && ptr != end)
+	{
+		tree->unknown_changes = true;
+		return;
+	}
+	tree->changed_leaf_attrs |= changed;
+}
+
+static void
+record_metadata_scope(OrioledbKeyMap *map, OrioledbTreeKey scope)
+{
+	if (map->nmetadata_tables == map->metadata_tables_allocated)
+	{
+		map->metadata_tables_allocated = map->metadata_tables_allocated ?
+			map->metadata_tables_allocated * 2 : 8;
+		map->metadata_tables = pg_realloc_array(map->metadata_tables,
+												OrioledbTreeKey,
+												map->metadata_tables_allocated);
+	}
+	map->metadata_tables[map->nmetadata_tables++] = scope;
+}
+
+static void
+record_meta_unlock(OrioledbKeyMap *map, const WalRecord *rec)
+{
+	ORelOids	oids = rec->u.unlock.oids;
+	OrioledbTreeKey scope = {
+		.type = oIndexInvalid,
+		.datoid = oids.datoid,
+		.reloid = oids.reloid
+	};
+	bool		truncate_marker;
+
+	if (!map->can_skip_secondary_scans)
+		return;
+
+	if (!OXidIsValid(map->meta_lock_oxid) ||
+		rec->oxid != map->meta_lock_oxid ||
+		oids.datoid <= SYS_TREES_DATOID || !OidIsValid(oids.reloid) ||
+		(OidIsValid(map->meta_reloid) &&
+		 (oids.datoid != map->meta_datoid || oids.reloid != map->meta_reloid)) ||
+		(map->meta_indices_unscoped && !OidIsValid(map->meta_reloid)))
+	{
+		map->can_skip_secondary_scans = false;
+		return;
+	}
+	map->meta_lock_oxid = InvalidOXid;
+
+	/*
+	 * TRUNCATE first replaces the relfilenode, then reindexes the table. The
+	 * replacement's marker has both relnodes invalid. A subsequent window can
+	 * use that scope if the same transaction still names the same table, even
+	 * when some index chunks do not name their owner.
+	 */
+	truncate_marker = !OidIsValid(oids.relnode) &&
+		!OidIsValid(rec->u.unlock.oldRelnode);
+	if (truncate_marker)
+	{
+		map->truncate_oxid = rec->oxid;
+		map->truncate_scope = scope;
+	}
+	else if (!OidIsValid(oids.relnode) || !OidIsValid(map->meta_reloid) ||
+			 map->meta_indices_unscoped)
+	{
+		if (!OidIsValid(oids.relnode) || rec->oxid != map->truncate_oxid ||
+			orioledb_key_cmp(&scope, &map->truncate_scope) != 0)
+			map->can_skip_secondary_scans = false;
+		return;
+	}
+
+	record_metadata_scope(map, scope);
+}
+
+static void
+record_metadata_change(OrioledbKeyMap *map, const WalRecord *rec)
+{
+	ORelOids	owner;
+
+	if (!OXidIsValid(map->meta_lock_oxid) || rec->oxid != map->meta_lock_oxid ||
+		rec->type == WAL_REC_REINSERT)
+	{
+		map->can_skip_secondary_scans = false;
+		return;
+	}
+
+	if (map->tree_key.relnode == SYS_TREES_O_INDICES)
+	{
+		OIndexChunkKey key;
+		uint32		data_length;
+
+		if (rec->u.modify.len1 < sizeof(key))
+		{
+			map->can_skip_secondary_scans = false;
+			return;
+		}
+		memcpy(&key, rec->u.modify.t1.data, sizeof(key));
+
+		/*
+		 * serialize_o_index() writes the table's OIDs first. A key-only
+		 * record or a later chunk cannot identify its owner by itself.
+		 */
+		if (key.chunknum != 0 ||
+			rec->u.modify.len1 < offsetof(OIndexChunk, data) + sizeof(owner))
+		{
+			map->meta_indices_unscoped = true;
+			return;
+		}
+		memcpy(&data_length, rec->u.modify.t1.data + offsetof(OIndexChunk, dataLength),
+			   sizeof(data_length));
+		if (data_length < sizeof(owner) ||
+			data_length > rec->u.modify.len1 - offsetof(OIndexChunk, data))
+		{
+			map->meta_indices_unscoped = true;
+			return;
+		}
+		memcpy(&owner, rec->u.modify.t1.data + offsetof(OIndexChunk, data),
+			   sizeof(owner));
+	}
+	else
+	{
+		if (rec->u.modify.len1 < sizeof(OTableChunkKey))
+		{
+			map->can_skip_secondary_scans = false;
+			return;
+		}
+		memcpy(&owner, rec->u.modify.t1.data + offsetof(OTableChunkKey, oids),
+			   sizeof(owner));
+	}
+
+	if (owner.datoid <= SYS_TREES_DATOID || !OidIsValid(owner.reloid) ||
+		(OidIsValid(map->meta_reloid) &&
+		 (map->meta_reloid != owner.reloid || map->meta_datoid != owner.datoid)))
+		map->can_skip_secondary_scans = false;
+	map->meta_datoid = owner.datoid;
+	map->meta_reloid = owner.reloid;
+}
+
+static void
+mark_metadata_tables(OrioledbKeyMap *map)
+{
+	if (OXidIsValid(map->meta_lock_oxid))
+		map->can_skip_secondary_scans = false;
+	if (!map->can_skip_secondary_scans || map->nmetadata_tables == 0)
+		return;
+
+	/* Apply the fallback to every physical generation of each affected table. */
+	qsort(map->metadata_tables, map->nmetadata_tables,
+		  sizeof(OrioledbTreeKey), orioledb_key_cmp);
+	for (int i = 0; i < map->ntrees; i++)
+	{
+		OrioledbTree *tree = &map->trees[i];
+		OrioledbTreeKey scope = tree->tree_key;
+
+		if (scope.type != oIndexInvalid)
+			continue;
+		scope.relnode = scope.spcoid = InvalidOid;
+		if (bsearch(&scope, map->metadata_tables, map->nmetadata_tables,
+					sizeof(OrioledbTreeKey), orioledb_key_cmp) != NULL)
+			tree->unknown_changes = true;
+	}
+}
+
+static WalParseResult
+pg_rewind_on_record(WalReaderState *r, WalRecord *rec)
+{
+	OrioledbKeyMap *orioledb_map = (OrioledbKeyMap *) r->ctx;
+
+	Assert(rec);
+
+	switch (rec->type)
+	{
+		case WAL_REC_RELATION:
+			{
+				/* WAL_REC_RELREPLIDENT follows if the relation has another */
+				rec->relreplident = REPLICA_IDENTITY_DEFAULT;
+
+				if (orioledb_map->fill_map)
+				{
+					orioledb_map->tree_key.type = rec->u.relation.treeType;
+					orioledb_map->tree_key.datoid = rec->oids.datoid;
+					orioledb_map->tree_key.reloid = rec->oids.reloid;
+					orioledb_map->tree_key.relnode = rec->oids.relnode;
+					orioledb_map->tree_key.spcoid = rec->oids.spcoid;
+					orioledb_map->wal_table_version = rec->u.relation.version;
+
+					orioledb_key_map_add_tree(orioledb_map, orioledb_map->tree_key);
+				}
+			}
+			break;
+
+		case WAL_REC_O_TABLES_META_LOCK:
+			/* Ambiguous or overlapping windows still require the global scan. */
+			if (OXidIsValid(orioledb_map->meta_lock_oxid) ||
+				!OXidIsValid(rec->oxid))
+				orioledb_map->can_skip_secondary_scans = false;
+			else
+			{
+				orioledb_map->meta_lock_oxid = rec->oxid;
+				orioledb_map->meta_datoid = InvalidOid;
+				orioledb_map->meta_reloid = InvalidOid;
+				orioledb_map->meta_indices_unscoped = false;
+			}
+			break;
+
+		case WAL_REC_O_TABLES_META_UNLOCK:
+			record_meta_unlock(orioledb_map, rec);
+			break;
+
+		case WAL_REC_COMMIT:
+		case WAL_REC_JOINT_COMMIT:
+		case WAL_REC_ROLLBACK:
+		case WAL_REC_ROLLBACK_TO_SAVEPOINT:
+			if (rec->oxid == orioledb_map->meta_lock_oxid)
+				orioledb_map->can_skip_secondary_scans = false;
+			if (rec->oxid == orioledb_map->truncate_oxid)
+				orioledb_map->truncate_oxid = InvalidOXid;
+			break;
+
+		case WAL_REC_TRUNCATE:
+			{
+				ORelOids	oids = rec->u.truncate.oids;
+				OrioledbTreeKey scope = {
+					.type = oIndexInvalid,
+					.datoid = oids.datoid,
+					.reloid = oids.reloid
+				};
+
+				/*
+				 * In-place truncate names the table it reset. Any catalog
+				 * windows the operation also emits are checked separately.
+				 */
+				if (oids.datoid <= SYS_TREES_DATOID ||
+					!OidIsValid(oids.reloid) || !OidIsValid(oids.relnode))
+					orioledb_map->can_skip_secondary_scans = false;
+				else if (orioledb_map->can_skip_secondary_scans)
+					record_metadata_scope(orioledb_map, scope);
+				break;
+			}
+
+		case WAL_REC_DATABASE_COPY:
+		case WAL_REC_DATABASE_CREATE_COPY:
+		case WAL_REC_CIC_INDEX_VALID:
+			orioledb_map->can_skip_secondary_scans = false;
+			break;
+
+		case WAL_REC_INSERT:
+		case WAL_REC_UPDATE:
+		case WAL_REC_DELETE:
+		case WAL_REC_REINSERT:
+			{
+				/*
+				 * An insert or an update carries the whole new tuple, so does
+				 * a delete of a REPLICA IDENTITY FULL table; the source makes
+				 * their keys.  A reinsert, a change of the primary key, also
+				 * carries the old key (the old tuple with REPLICA IDENTITY
+				 * FULL): the row under it is gone too.  The old tuple of an
+				 * update with REPLICA IDENTITY FULL has the key of the new
+				 * one.
+				 */
+				bool		full = rec->relreplident == REPLICA_IDENTITY_FULL;
+				bool		table_row;
+				uint8		t1_flags;
+				uint8		t2_flags = full ? REWIND_KEY_TUPLE : 0;
+
+				if (!orioledb_map->fill_map)
+					break;
+
+				table_row = orioledb_map->tree_key.datoid > SYS_TREES_DATOID &&
+					orioledb_map->tree_key.type == oIndexInvalid;
+
+				if (orioledb_map->can_skip_secondary_scans)
+				{
+					if (table_row && rec->type != WAL_REC_INSERT)
+					{
+						OrioledbTree *tree = orioledb_key_map_current_tree(orioledb_map);
+						bool		saved = false;
+
+						if (full)
+						{
+							OTuple		old_row = rec->type == WAL_REC_DELETE ?
+								rec->u.modify.t1 : rec->u.modify.t2;
+							uint32		old_len = rec->type == WAL_REC_DELETE ?
+								rec->u.modify.len1 : rec->u.modify.len2;
+
+							saved = record_wal_old_row(orioledb_map, tree, old_row, old_len);
+						}
+
+						if (rec->type == WAL_REC_UPDATE)
+							tree->unknown_changes |= !saved;
+						else
+						{
+							tree->has_covered_deletes |= saved;
+							tree->has_uncovered_deletes |= !saved;
+						}
+					}
+					if (orioledb_map->tree_key.datoid <= SYS_TREES_DATOID &&
+						(orioledb_map->tree_key.relnode == SYS_TREES_O_TABLES ||
+						 orioledb_map->tree_key.relnode == SYS_TREES_O_INDICES))
+						record_metadata_change(orioledb_map, rec);
+				}
+
+				t1_flags = (rec->type != WAL_REC_DELETE || full) ?
+					REWIND_KEY_TUPLE : 0;
+				if (table_row && rec->type == WAL_REC_DELETE)
+					t1_flags |= REWIND_KEY_DELETED;
+				else if (table_row && (rec->type == WAL_REC_INSERT ||
+									   rec->type == WAL_REC_REINSERT))
+					t1_flags |= REWIND_KEY_INSERTED;
+				if (table_row && rec->type == WAL_REC_REINSERT)
+					t2_flags |= REWIND_KEY_DELETED;
+				if (rec->type == WAL_REC_DELETE)
+					remember_deleted_index(orioledb_map,
+										   rec->u.modify.t1.data,
+										   rec->u.modify.len1);
+				if (rec->type == WAL_REC_INSERT)
+					remember_created_tree(orioledb_map,
+										  rec->u.modify.t1.data,
+										  rec->u.modify.len1);
+				orioledb_key_map_add_key(orioledb_map,
+										 create_orioledb_key(t1_flags,
+															 rec->u.modify.len1,
+															 rec->u.modify.t1.data,
+															 rec->u.modify.t1.formatFlags));
+				if (rec->type == WAL_REC_REINSERT)
+					orioledb_key_map_add_key(orioledb_map,
+											 create_orioledb_key(t2_flags,
+																 rec->u.modify.len2,
+																 rec->u.modify.t2.data,
+																 rec->u.modify.t2.formatFlags));
+			}
+			break;
+
+		case WAL_REC_BRIDGE_ERASE:
+			{
+				/*
+				 * VACUUM erased a bridge index entry the source may still
+				 * have.  The record has only its item pointer.
+				 */
+				if (orioledb_map->fill_map &&
+					orioledb_map->tree_key.type == oIndexBridge)
+					orioledb_key_map_add_key(orioledb_map,
+											 create_orioledb_key(REWIND_KEY_BRIDGE_IPTR,
+																 sizeof(ItemPointerData),
+																 (char *) &rec->u.bridge_erase.iptr,
+																 0));
+			}
+			break;
+
+		case WAL_REC_UPDATE_PARTIAL:
+			{
+				/*
+				 * The payload starts with the primary key of the row, see the
+				 * layout in wal_partial.c.
+				 */
+				if (orioledb_map->fill_map)
+				{
+					char	   *ptr = rec->u.modify.t1.data;
+					char	   *end = ptr + rec->u.modify.len1;
+					uint32		table_version;
+					uint32		keyLength;
+					uint8		formatFlags;
+					OrioledbKey *key;
+
+					table_version = read_partial_varint(&ptr, end);
+					(void) read_partial_varint(&ptr, end);	/* row version */
+					keyLength = read_partial_varint(&ptr, end);
+					if (end - ptr < 1 + (ptrdiff_t) keyLength)
+						pg_fatal("truncated partial update record");
+					formatFlags = *((uint8 *) ptr);
+					ptr++;
+					key = create_orioledb_key(0, keyLength, ptr, formatFlags);
+					orioledb_key_map_add_key(orioledb_map, key);
+					if (orioledb_map->can_skip_secondary_scans)
+						record_partial_update_columns(orioledb_map,
+													  orioledb_key_map_current_tree(orioledb_map),
+													  table_version, ptr + keyLength, end);
+				}
+			}
+			break;
+
+		case WAL_REC_XID:
+			if (orioledb_map->cur_lsn < orioledb_map->divergerec)
+				orioledb_map->minCommonXid = Min(orioledb_map->minCommonXid, rec->oxid);
+			break;
+		default:
+			break;
+	}
+
+	return WALPARSE_OK;
+}
+
+/*
+ * Extract information on which rows the current record modifies.
+ */
+static void
+extract_row_info(XLogReaderState *record, void *arg)
+{
+	RmgrId		rmid = XLogRecGetRmid(record);
+	OrioledbKeyMap *map = (OrioledbKeyMap *) arg;
+	uint8		info = XLogRecGetInfo(record) & ~XLR_INFO_MASK;
+
+	map->cur_lsn = record->ReadRecPtr;
+
+	if (rmid == RM_XLOG_ID && record->ReadRecPtr == map->chkptrec &&
+		(info == XLOG_CHECKPOINT_SHUTDOWN || info == XLOG_CHECKPOINT_ONLINE))
+	{
+		CheckPoint	checkpoint;
+
+		memcpy(&checkpoint, XLogRecGetData(record), sizeof(CheckPoint));
+		map->chkptredo = checkpoint.redo;
+	}
+	else if (rmid == ORIOLEDB_RMGR_ID &&
+			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		extract_rewind_keys(map, XLogRecGetData(record), XLogRecGetDataLen(record),
+							"the target's WAL", true, NULL);
+	/* Only containers carry changes */
+	else if (rmid == ORIOLEDB_RMGR_ID &&
+			 (XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_CONTAINER)
+	{
+		Pointer		startPtr = (Pointer) XLogRecGetData(record);
+		int			msg_len = XLogRecGetDataLen(record);
+		Pointer		endPtr = startPtr + msg_len;
+		WalReaderState r = {
+			.start = startPtr,
+			.end = endPtr,
+			.ptr = startPtr,
+			.container = {0},
+			.ctx = arg,
+			.check_version = pg_rewind_check_version,
+			.on_container = NULL,
+			.on_record = pg_rewind_on_record
+		};
+		WalParseResult st;
+
+		st = wal_parse_container(&r, true);
+
+		/* An incomplete key map would leave rows of the target behind */
+		if (st != WALPARSE_OK)
+			pg_fatal("could not parse OrioleDB WAL record at %X/%X: error %d",
+					 LSN_FORMAT_ARGS(record->ReadRecPtr), st);
+	}
+}
+
+void
+_PG_rewind(const char *datadir_target, char *datadir_source,
+		   char *connstr_source, XLogRecPtr chkptrec, XLogRecPtr divergerec,
+		   int lastcommontliIndex, XLogRecPtr target_wal_endrec,
+		   const char *restoreCommand, const char *argv0, bool debug)
+{
+	OrioledbKeyMap *orioledb_map;
+	PGconn	   *source_conn;
+	char	   *schema;
+	uint32		targetCheckpointNumber;
+	PGresult   *res;
+
+	/*
+	 * The row-level rewind below fetches new row versions from a running
+	 * source server.  With --source-pgdata there is no server to ask, but the
+	 * source is shut down cleanly, so its OrioleDB files cannot change while
+	 * pg_rewind runs.  Leave the OrioleDB directories to pg_rewind, which
+	 * then copies them from the source in full.
+	 */
+	if (connstr_source == NULL)
+	{
+		pg_log_info("source is a data directory, OrioleDB files will be copied in full");
+		return;
+	}
+
+	orioledb_map = create_orioledb_key_map();
+
+	source_conn = PQconnectdb(connstr_source);
+
+	if (PQstatus(source_conn) == CONNECTION_BAD)
+		pg_fatal("%s", PQerrorMessage(source_conn));
+
+	/* As pg_rewind's own connection: the session is a superuser's */
+	res = PQexec(source_conn, ALWAYS_SECURE_SEARCH_PATH_SQL);
+	if (PQresultStatus(res) != PGRES_TUPLES_OK)
+		pg_fatal("could not clear \"search_path\": %s",
+				 PQresultErrorMessage(res));
+	PQclear(res);
+	schema = libpq_orioledb_schema(source_conn);
+
+	targetCheckpointNumber = read_target_checkpoint_number(datadir_target);
+
+	orioledb_map->can_skip_secondary_scans = true;
+	orioledb_map->source_conn = source_conn;
+	orioledb_map->schema = schema;
+	orioledb_map->fill_map = true;
+	orioledb_map->divergerec = divergerec;
+	orioledb_map->chkptrec = chkptrec;
+	SimpleXLogRead(datadir_target, chkptrec, lastcommontliIndex,
+				   target_wal_endrec, restoreCommand, extract_row_info,
+				   orioledb_map);
+	if (XLogRecPtrIsInvalid(orioledb_map->chkptredo))
+		pg_fatal("could not read the last common checkpoint record at %X/%X",
+				 LSN_FORMAT_ARGS(chkptrec));
+	add_divergence_rewind_keys(orioledb_map, source_conn, schema,
+							   datadir_target, restoreCommand);
+	mark_target_created(orioledb_map);
+	mark_metadata_tables(orioledb_map);
+
+	/*
+	 * The promotion supplies a floor for both timelines after divergence.
+	 * Replay also reads the common WAL from the checkpoint to divergence. The
+	 * target's diverged WAL and its control file cannot bound the source:
+	 * transactions that only lock rows take OXids without writing WAL.
+	 */
+	orioledb_map->divXid = Min(orioledb_map->divXid, orioledb_map->minCommonXid);
+	pg_log_debug("divXid: %lu", (unsigned long) orioledb_map->divXid);
+	if (debug)
+		orioledb_key_map_print(orioledb_map);
+	if (dry_run)
+	{
+		/* The check the real run fails on, see check_rewind_source_oxids() */
+		send_source_oxids(source_conn, schema, orioledb_map);
+		pg_log_info("dry run: the OrioleDB rows of %d trees are not fetched",
+					orioledb_map->ntrees);
+	}
+	else
+		orioledb_process_row_map(orioledb_map, datadir_target, source_conn,
+								 schema, chkptrec, orioledb_map->chkptredo,
+								 orioledb_map->divXid, targetCheckpointNumber);
+	free_orioledb_key_map(orioledb_map);
+	PQfreemem(schema);
+	PQfinish(source_conn);
+
+	extensions_exclude_add((char **) orioledb_exclude_dir_contents);
+}
