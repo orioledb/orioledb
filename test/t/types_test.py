@@ -440,6 +440,7 @@ class TypesTest(BaseTest):
 		type_amount += 1  # anyarray
 		type_amount += 1  # internal - argument of sort support function
 		type_amount += 1  # void - return type of sort support function
+		type_amount += 1  # bool - return type of equality function
 
 		self.check_total_deleted(node, 'TYPE_CACHE', type_amount, 0)
 
@@ -576,10 +577,12 @@ class TypesTest(BaseTest):
 		class_amount += 2  # pg_type
 		class_amount += 2  # pg_proc
 		class_amount += 4  # pg_amproc, pg_opclass, pg_amop, pg_authid
+		class_amount += 1  # pg_operator
 		type_amount += 3  # int2, int4, tid - types needed for all our tables
 		type_amount += 1  # record
 		type_amount += 1  # internal - argument of sort support function
 		type_amount += 1  # void - return type of sort support function
+		type_amount += 1  # bool - return type of equality function
 		type_amount += 1  # coordinates
 		self.check_total_deleted(node, 'CLASS_CACHE', class_amount, 0)
 		self.check_total_deleted(node, 'TYPE_CACHE', type_amount, 0)
@@ -669,6 +672,125 @@ class TypesTest(BaseTest):
 		    node.execute("SELECT COUNT(*) FROM o_test_record_type;")[0][0], 10)
 		node.stop()
 
+	def test_record_index_recovery_altered_type(self):
+		"""
+		Recovery must not order the keys by the definition a composite type
+		had before ALTER TYPE, or got from ALTER TYPE rolled back since.
+		"""
+		node = self.node
+		node.append_conf('autovacuum = off')
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TYPE altered AS (x int, y int);
+			CREATE TYPE rolled_back AS (x int, y int);
+			CREATE TABLE o_test_before (
+				key altered PRIMARY KEY,
+				val rolled_back UNIQUE
+			) USING orioledb;
+			CHECKPOINT;
+		""")
+
+		# Make the recovery cache the original definitions first.
+		node.safe_psql("""
+			INSERT INTO o_test_before
+				SELECT (1, i)::altered, (1, i)::rolled_back
+				FROM generate_series(1, 10) i;
+			DROP TABLE o_test_before;
+		""")
+
+		def alter(typname):
+			return f"""ALTER TYPE {typname}
+				ALTER ATTRIBUTE y TYPE text COLLATE "C";"""
+
+		def fill(table, typname, value):
+			return f"""
+				CREATE TABLE {table} (key {typname} PRIMARY KEY)
+					USING orioledb;
+				INSERT INTO {table}
+					SELECT (1, {value})::{typname}
+					FROM generate_series(1, 1000) i;
+			"""
+
+		text_value = 'md5(i::text)'
+		int_value = 'mod(i * 7919, 1000)'
+		node.safe_psql(
+		    alter('altered') + fill('o_test_same_xact', 'altered', text_value))
+		node.safe_psql(fill('o_test_next_xact', 'altered', text_value))
+		node.safe_psql("BEGIN;" + alter('rolled_back') +
+		               fill('o_test_rolled_back', 'rolled_back', text_value) +
+		               "ROLLBACK;")
+		node.safe_psql(fill('o_test_kept', 'rolled_back', int_value))
+		node.stop(['-m', 'immediate'])
+
+		node.start()
+		for table, typname, value in (('o_test_same_xact', 'altered',
+		                               text_value), ('o_test_next_xact',
+		                                             'altered', text_value),
+		                              ('o_test_kept', 'rolled_back',
+		                               int_value)):
+			self.assertEqual(
+			    node.execute(f"""
+				SELECT count(*) FROM generate_series(1, 1000) i
+				WHERE EXISTS (SELECT 1 FROM {table}
+							  WHERE key = (1, {value})::{typname});
+			""")[0][0], 1000)
+		node.stop()
+
+	def test_index_predicate_recovery(self):
+		"""
+		Recovery must be able to compare arrays and records, including
+		anonymous ones, to evaluate index predicates and expressions.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TYPE nested AS (arr int[], str text);
+			CREATE TABLE o_test (
+				id int PRIMARY KEY, a int, b int, arr int[], rec nested
+			) USING orioledb;
+			INSERT INTO o_test
+				SELECT i, 1, i % 2, ARRAY[i % 2], ROW(ARRAY[i % 2], 'x')::nested
+				FROM generate_series(1, 10) i;
+			CHECKPOINT;
+			CREATE INDEX o_test_array_idx ON o_test (id) WHERE arr = '{1}';
+			CREATE INDEX o_test_nested_idx ON o_test (id)
+				WHERE rec = ROW('{1}', 'x')::nested;
+			CREATE INDEX o_test_pred_idx ON o_test (id)
+				WHERE ROW(a, b)::record = ROW(1, 0)::record;
+			CREATE INDEX o_test_expr_idx ON o_test
+				((ROW(a, ROW(b))::record = ROW(1, ROW(1))::record));
+		""")
+		node.safe_psql("""
+			INSERT INTO o_test
+				SELECT i, 1, i % 2, ARRAY[i % 2], ROW(ARRAY[i % 2], 'x')::nested
+				FROM generate_series(11, 20) i;
+		""")
+
+		def check():
+			with node.connect() as con:
+				con.execute("SET LOCAL enable_seqscan = off;")
+				for index, qual in (('o_test_array_idx', "arr = '{1}'"),
+				                    ('o_test_nested_idx',
+				                     "rec = ROW('{1}', 'x')::nested"),
+				                    ('o_test_pred_idx',
+				                     'ROW(a, b)::record = ROW(1, 0)::record'),
+				                    ('o_test_expr_idx',
+				                     '(ROW(a, ROW(b))::record = '
+				                     'ROW(1, ROW(1))::record) = true')):
+					query = f"SELECT count(*) FROM o_test WHERE {qual}"
+					self.assertIn(
+					    index,
+					    str(con.execute(f"EXPLAIN (COSTS OFF) {query}")))
+					self.assertEqual(con.execute(query)[0][0], 10)
+
+		check()
+		node.stop(['-m', 'immediate'])
+		node.start()
+		check()
+		node.stop()
+
 	def test_record_array_index_recovery(self):
 		class_amount = 0
 		type_amount = 0
@@ -710,10 +832,12 @@ class TypesTest(BaseTest):
 		class_amount += 2  # pg_type
 		class_amount += 2  # pg_proc
 		class_amount += 4  # pg_amproc, pg_opclass, pg_amop, pg_authid
+		class_amount += 1  # pg_operator
 		type_amount += 3  # int2, int4, tid - types needed for all our tables
 		type_amount += 2  # record, anyarray
 		type_amount += 1  # internal - argument of sort support function
 		type_amount += 1  # void - return type of sort support function
+		type_amount += 1  # bool - return type of equality function
 		type_amount += 2  # coordinates, coordinates_removed
 		type_amount += 2  # _coordinates, _coordinates_removed
 		self.check_total_deleted(node, 'CLASS_CACHE', class_amount, 0)

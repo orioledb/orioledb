@@ -39,6 +39,7 @@
 #include "nodes/nodeFuncs.h"
 #include "rewrite/rewriteHandler.h"
 #include "pgstat.h"
+#include "storage/proc.h"
 #include "tcop/tcopprot.h"
 #include "tcop/utility.h"
 #include "utils/builtins.h"
@@ -49,6 +50,7 @@
 #include "utils/planner.h"
 #include "utils/snapmgr.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 
 static OSysCache *proc_cache = NULL;
 
@@ -556,10 +558,10 @@ init_execution_state(List *queryTree_list,
 				stmt->stmt_len = queryTree->stmt_len;
 			}
 			else
-				stmt = pg_plan_query(queryTree,
-									 fcache->src,
-									 0,
-									 NULL);
+				stmt = o_pg_plan_query(queryTree,
+									   fcache->src,
+									   0,
+									   NULL);
 
 			/*
 			 * Precheck all commands for validity in a function.  This should
@@ -651,7 +653,7 @@ jf_cleanTupType_init_entry(TupleDesc desc,
 	/*
 	 * sanity checks
 	 */
-	Assert(PointerIsValid(desc));
+	Assert(desc != NULL);
 	Assert(attributeNumber >= 1);
 	Assert(attributeNumber <= desc->natts);
 
@@ -1103,6 +1105,7 @@ init_sql_fcache(FunctionCallInfo fcinfo, Oid collation, bool lazyEvalOK,
 											exprCollation((Node *) tle->expr));
 				cur_resno++;
 			}
+			TupleDescFinalize(typeInfo);
 
 			fcache->junkFilter->jf_cleanTupType = typeInfo;
 

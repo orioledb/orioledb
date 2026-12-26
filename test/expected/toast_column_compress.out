@@ -395,8 +395,8 @@ SELECT pg_column_compression(a), pg_column_compression(b),
 -- INSERT...SELECT from heap keeps the compression method
 CREATE TABLE o_test_heap_src (
 	id int PRIMARY KEY,
-	a text,
-	b text,
+	a text COMPRESSION pglz,
+	b text COMPRESSION pglz,
 	n int
 );
 INSERT INTO o_test_heap_src VALUES (1, repeat('uvwxyz1234', 20000),

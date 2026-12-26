@@ -55,6 +55,7 @@
 #include "executor/functions.h"
 #include "funcapi.h"
 #include "miscadmin.h"
+#include "nodes/makefuncs.h"
 #include "nodes/nodeFuncs.h"
 #include "optimizer/optimizer.h"
 #include "parser/parse_relation.h"
@@ -71,6 +72,7 @@
 #include "utils/rel.h"
 #include "utils/ruleutils.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
 #include "sys/stat.h"
 
 /*
@@ -408,6 +410,76 @@ o_deparse_expression(char *expr_str, Oid relid)
 	return TextDatumGetCString(expr);
 }
 
+/*
+ * Replace constants of anonymous record types with row constructors.  The
+ * typmod of such a constant refers to the record type cache of the backend,
+ * which has built it, and means nothing to other processes.
+ */
+static Node *
+expand_record_consts_mutator(Node *node, void *context)
+{
+	if (node == NULL)
+		return NULL;
+
+	if (IsA(node, Const) &&
+		((Const *) node)->consttype == RECORDOID &&
+		!((Const *) node)->constisnull)
+	{
+		Const	   *con = (Const *) node;
+		HeapTupleHeader rec = DatumGetHeapTupleHeader(con->constvalue);
+		TupleDesc	tupdesc;
+		HeapTupleData tuple;
+		Datum	   *values;
+		bool	   *nulls;
+		RowExpr    *row = makeNode(RowExpr);
+		int			i;
+
+		tupdesc = lookup_rowtype_tupdesc_copy(HeapTupleHeaderGetTypeId(rec),
+											  HeapTupleHeaderGetTypMod(rec));
+		values = palloc_array(Datum, tupdesc->natts);
+		nulls = palloc_array(bool, tupdesc->natts);
+
+		tuple.t_len = HeapTupleHeaderGetDatumLength(rec);
+		ItemPointerSetInvalid(&tuple.t_self);
+		tuple.t_tableOid = InvalidOid;
+		tuple.t_data = rec;
+		heap_deform_tuple(&tuple, tupdesc, values, nulls);
+
+		for (i = 0; i < tupdesc->natts; i++)
+		{
+			Form_pg_attribute attr = TupleDescAttr(tupdesc, i);
+			Const	   *arg;
+
+			arg = makeConst(attr->atttypid, attr->atttypmod,
+							attr->attcollation, attr->attlen,
+							values[i], nulls[i], attr->attbyval);
+			row->args = lappend(row->args,
+								expand_record_consts_mutator((Node *) arg,
+															 context));
+			row->colnames = lappend(row->colnames,
+									makeString(pstrdup(NameStr(attr->attname))));
+		}
+		row->row_typeid = RECORDOID;
+		row->row_format = COERCE_EXPLICIT_CALL;
+		row->location = con->location;
+
+		return (Node *) row;
+	}
+
+	return expression_tree_mutator(node, expand_record_consts_mutator,
+								   context);
+}
+
+/*
+ * Prepare an index expression or predicate for storing in OTable.
+ */
+static Node *
+plan_index_expr(Node *expr)
+{
+	return expand_record_consts_mutator((Node *) expression_planner((Expr *) expr),
+										NULL);
+}
+
 void
 o_table_fill_index(OTable *o_table, OIndexNumber ix_num, Relation index_rel)
 {
@@ -440,7 +512,7 @@ o_table_fill_index(OTable *o_table, OIndexNumber ix_num, Relation index_rel)
 	}
 	index->immediate = index_rel->rd_index->indimmediate;
 	index->predicate = (List *)
-		expression_planner((Expr *) index_rel->rd_indpred);
+		plan_index_expr((Node *) index_rel->rd_indpred);
 	if (index->predicate)
 	{
 		index->predicate_str =
@@ -451,11 +523,8 @@ o_table_fill_index(OTable *o_table, OIndexNumber ix_num, Relation index_rel)
 	index->expressions = NIL;
 	foreach(lc, index_rel->rd_indexprs)
 	{
-		Expr	   *e = (Expr *) lfirst(lc);
-		Expr	   *node;
-
-		node = expression_planner(e);
-		index->expressions = lappend(index->expressions, node);
+		index->expressions = lappend(index->expressions,
+									 plan_index_expr((Node *) lfirst(lc)));
 	}
 	o_collect_funcexpr((Node *) index->expressions);
 	if (index->type == oIndexExclusion)
@@ -689,7 +758,7 @@ o_table_refresh_index_exprs(OTable *o_table, OIndexNumber ix_num,
 	old_mcxt = MemoryContextSwitchTo(mcxt);
 
 	index->predicate = (List *)
-		expression_planner((Expr *) index_rel->rd_indpred);
+		plan_index_expr((Node *) index_rel->rd_indpred);
 	if (index->predicate)
 		index->predicate_str =
 			o_deparse_expression(nodeToString(index->predicate),
@@ -698,10 +767,8 @@ o_table_refresh_index_exprs(OTable *o_table, OIndexNumber ix_num,
 	index->expressions = NIL;
 	foreach(lc, index_rel->rd_indexprs)
 	{
-		Expr	   *e = (Expr *) lfirst(lc);
-
 		index->expressions = lappend(index->expressions,
-									 expression_planner(e));
+									 plan_index_expr((Node *) lfirst(lc)));
 	}
 
 	/*
@@ -820,7 +887,7 @@ o_table_fill_constr(OTable *o_table, Relation rel, int fieldnum,
 	else
 		defaultexpr = NULL;
 
-	has_domain_constraints = DomainHasConstraints(field->typid);
+	has_domain_constraints = ODomainHasConstraints(field->typid);
 
 	/*
 	 * is_domain_override detects the late call that must override a domain
@@ -1026,6 +1093,7 @@ o_table_fields_make_tupdesc(OTableField *fields, int nfields)
 		field = &fields[i];
 		o_table_tupdesc_init_entry(tupdesc, i + 1, NameStr(field->name), field);
 	}
+	TupleDescFinalize(tupdesc);
 	return tupdesc;
 }
 
@@ -1165,7 +1233,7 @@ o_table_tupdesc(OTable *o_table)
 		 * get_rel_type_id().  Set tdtypeid to the reloid directly as a proxy
 		 * to ensure it is not left as RECORDOID.  Any non-RECORDOID value is
 		 * sufficient because the sole consumer of tdtypeid in the orioledb
-		 * slot code (tts_orioledb_getsomeattrs) only checks whether it equals
+		 * slot code (tts_orioledb_deform) only checks whether it equals
 		 * RECORDOID to decide if the tuple is stored in index column order.
 		 * Table leaf tuples are always stored in table column order, so
 		 * index_order must be false; leaving tdtypeid as RECORDOID would
@@ -1632,7 +1700,7 @@ o_tables_evict(Oid datoid, List **evicted)
 }
 
 void
-o_tables_truncate_all_unlogged()
+o_tables_truncate_all_unlogged(void)
 {
 	OTablesDropAllArg arg = {0};
 
@@ -2289,7 +2357,7 @@ o_table_tupdesc_init_entry(TupleDesc desc, AttrNumber att_num, char *name,
 	/*
 	 * sanity checks
 	 */
-	Assert(PointerIsValid(desc));
+	Assert(desc != NULL);
 	Assert(att_num >= 1);
 	Assert(att_num <= desc->natts);
 	Assert(field != NULL);

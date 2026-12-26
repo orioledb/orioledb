@@ -18,7 +18,7 @@
 #include "access/tableam.h"
 
 extern void orioledb_vacuum_bridged_indexes(Relation rel, OTableDescr *descr,
-											struct VacuumParams *params,
+											OVacuumParams *params,
 											BufferAccessStrategy bstrategy);
 
 #endif							/* __TABLEAM_VACUUM_H__ */

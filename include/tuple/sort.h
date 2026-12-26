@@ -15,6 +15,7 @@
 #define __TUPLE_SORT_H
 
 #include "tableam/descr.h"
+#include "utils/tuplesort.h"
 
 extern Tuplesortstate *tuplesort_begin_orioledb_index(OIndexDescr *idx,
 													  int workMem,

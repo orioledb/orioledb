@@ -37,22 +37,22 @@ if [ $GITHUB_JOB != "run-benchmark" ] && [ $GITHUB_JOB != "pgindent" ] && [ $GIT
     else
         pgvector_make_args=""
     fi
-    wget https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.1
-    tar -zxf v0.8.1
-    rm v0.8.1
-    (cd pgvector-0.8.1 && make $pgvector_make_args && make install)
+    wget https://codeload.github.com/pgvector/pgvector/tar.gz/refs/tags/v0.8.7
+    tar -zxf v0.8.7
+    rm v0.8.7
+    (cd pgvector-0.8.7 && make $pgvector_make_args && make install)
 
     # hypopg lets test/sql/hypothetical.sql verify that the planner hook
     # skips hypothetical indexes (no catalog entry to open).
-    wget https://codeload.github.com/HypoPG/hypopg/tar.gz/refs/tags/1.4.2
-    tar -zxf 1.4.2
-    rm 1.4.2
-    (cd hypopg-1.4.2 && make && make install)
+    wget https://codeload.github.com/HypoPG/hypopg/tar.gz/refs/tags/1.4.6
+    tar -zxf 1.4.6
+    rm 1.4.6
+    (cd hypopg-1.4.6 && make && make install)
 
-    wget https://codeload.github.com/eulerto/wal2json/tar.gz/refs/tags/wal2json_2_6
-    tar -zxf wal2json_2_6
-    rm wal2json_2_6
-    cd wal2json-wal2json_2_6
+    wget https://codeload.github.com/eulerto/wal2json/tar.gz/refs/tags/wal2json_2_7
+    tar -zxf wal2json_2_7
+    rm wal2json_2_7
+    cd wal2json-wal2json_2_7
     make
     make install
 fi

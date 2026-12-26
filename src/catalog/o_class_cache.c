@@ -30,8 +30,11 @@
 #include "catalog/pg_range.h"
 #include "commands/defrem.h"
 #include "miscadmin.h"
+#include "storage/sinval.h"
 #include "tuple/format.h"
 #include "utils/catcache.h"
+#include "utils/inval.h"
+#include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
@@ -54,6 +57,9 @@ struct OClass
 	Oid			reltype;
 	int			natts;
 	FormData_pg_attribute *attrs;
+#ifdef O_HAVE_ATTR_VERSIONS
+	XLogRecPtr *attVersions;
+#endif
 };
 
 O_SYS_CACHE_FUNCS(class_cache, OClass, 1);
@@ -88,16 +94,26 @@ o_class_cache_fill_entry(Pointer *entry_ptr, OSysCacheKey *key, Pointer arg)
 	OClass	   *o_class = (OClass *) *entry_ptr;
 	OClassArg  *carg = (OClassArg *) arg;
 	Oid			classoid = DatumGetObjectId(key->keys[0]);
+#ifdef O_HAVE_ATTR_VERSIONS
+	Size		versions_len;
+#endif
 
 	rel = relation_open(classoid, AccessShareLock);
 
 	prev_context = MemoryContextSwitchTo(class_cache->mcxt);
 	len = rel->rd_att->natts * sizeof(FormData_pg_attribute);
+#ifdef O_HAVE_ATTR_VERSIONS
+	versions_len = rel->rd_att->natts * sizeof(XLogRecPtr);
+#endif
 	if (o_class != NULL)		/* Existed o_class updated */
 	{
 		o_class->attrs = (FormData_pg_attribute *) repalloc(o_class->attrs,
 															len);
 		memset(o_class->attrs, 0, len);
+#ifdef O_HAVE_ATTR_VERSIONS
+		o_class->attVersions = (XLogRecPtr *) repalloc(o_class->attVersions,
+													   versions_len);
+#endif
 		carg->found = true;
 	}
 	else
@@ -105,6 +121,9 @@ o_class_cache_fill_entry(Pointer *entry_ptr, OSysCacheKey *key, Pointer arg)
 		o_class = palloc0(sizeof(OClass));
 		*entry_ptr = (Pointer) o_class;
 		o_class->attrs = (FormData_pg_attribute *) palloc0(len);
+#ifdef O_HAVE_ATTR_VERSIONS
+		o_class->attVersions = (XLogRecPtr *) palloc(versions_len);
+#endif
 	}
 	o_class->data_version = ORIOLEDB_SYS_TREE_VERSION;
 	o_class->reltype = rel->rd_rel->reltype;
@@ -145,6 +164,9 @@ o_class_cache_fill_entry(Pointer *entry_ptr, OSysCacheKey *key, Pointer arg)
 		class_attr->attisdropped = typcache_attr->attisdropped ||
 			(carg && carg->column_drop &&
 			 carg->dropped - 1 == i);
+#ifdef O_HAVE_ATTR_VERSIONS
+		o_class->attVersions[i] = TupleDescGetAttrVersion(rel->rd_att, i + 1);
+#endif
 	}
 	MemoryContextSwitchTo(prev_context);
 	relation_close(rel, AccessShareLock);
@@ -156,6 +178,9 @@ o_class_cache_free_entry(Pointer entry)
 	OClass	   *o_class = (OClass *) entry;
 
 	pfree(o_class->attrs);
+#ifdef O_HAVE_ATTR_VERSIONS
+	pfree(o_class->attVersions);
+#endif
 	pfree(o_class);
 }
 
@@ -175,6 +200,10 @@ o_class_cache_serialize_entry(Pointer entry, int *len)
 						   offsetof(OClass, attrs));
 	appendBinaryStringInfo(&str, (Pointer) o_class->attrs,
 						   o_class->natts * sizeof(FormData_pg_attribute));
+#ifdef O_HAVE_ATTR_VERSIONS
+	appendBinaryStringInfo(&str, (Pointer) o_class->attVersions,
+						   o_class->natts * sizeof(XLogRecPtr));
+#endif
 
 	*len = str.len;
 	return str.data;
@@ -200,9 +229,25 @@ o_class_cache_deserialize_entry(MemoryContext mcxt, Pointer data, Size length)
 
 	len = o_class->natts * sizeof(FormData_pg_attribute);
 	o_class->attrs = MemoryContextAlloc(mcxt, len);
-	Assert((ptr - data) + len == length);
+	Assert((ptr - data) + len <= length);
 	memcpy(o_class->attrs, ptr, len);
 	ptr += len;
+
+#ifdef O_HAVE_ATTR_VERSIONS
+	len = o_class->natts * sizeof(XLogRecPtr);
+	o_class->attVersions = MemoryContextAllocZero(mcxt, len);
+
+	/*
+	 * An entry written before the attribute versions existed lacks them.
+	 * PostgreSQL treats such attributes as having version 0.
+	 */
+	if ((ptr - data) + len <= length)
+	{
+		memcpy(o_class->attVersions, ptr, len);
+		ptr += len;
+	}
+#endif
+	Assert((ptr - data) == length);
 
 	return (Pointer) o_class;
 }
@@ -223,8 +268,43 @@ o_class_cache_refresh(Oid datoid, Oid classoid, Pointer arg)
 	o_sys_cache_refresh_transactional(class_cache, (OSysCacheKey *) &key, arg);
 }
 
+/*
+ * Make every process forget what it cached about the class, including the
+ * descriptor of its composite type in the typcache.
+ *
+ * Recovery does this for each entry it replays or rolls back.  The
+ * invalidations of the transaction's commit record come too late for the
+ * rows it inserted itself, and don't come at all without hot standby.
+ */
+void
+o_class_cache_invalidate(Oid classoid)
+{
+	SharedInvalidationMessage msgs[2];
+
+	msgs[0].cc.id = RELOID;
+	msgs[0].cc.dbId = InvalidOid;
+	msgs[0].cc.hashValue = GetSysCacheHashValue1(RELOID,
+												 ObjectIdGetDatum(classoid));
+	msgs[1].rc.id = SHAREDINVALRELCACHE_ID;
+	msgs[1].rc.dbId = InvalidOid;
+	msgs[1].rc.relId = classoid;
+
+	/* check AddCatcacheInvalidationMessage() for an explanation */
+	VALGRIND_MAKE_MEM_DEFINED(msgs, sizeof(msgs));
+
+	SendSharedInvalidMessages(msgs, lengthof(msgs));
+
+	/* The startup process doesn't receive messages without hot standby. */
+	for (int i = 0; i < lengthof(msgs); i++)
+		LocalExecuteInvalidationMessage(&msgs[i]);
+}
+
+/*
+ * Get the descriptor of a class.  With reltype given, the descriptor is of that
+ * composite type.  Otherwise, it's of an anonymous record.
+ */
 TupleDesc
-o_class_cache_search_tupdesc(Oid cc_reloid)
+o_class_cache_search_tupdesc(Oid cc_reloid, Oid reltype)
 {
 	TupleDesc	result = NULL;
 	Oid			datoid;
@@ -262,6 +342,18 @@ o_class_cache_search_tupdesc(Oid cc_reloid)
 #endif
 
 		result->tdrefcount = 0;
+
+		if (OidIsValid(reltype))
+		{
+			result->tdtypeid = reltype;
+#ifdef O_HAVE_ATTR_VERSIONS
+			for (int i = 0; i < o_class->natts; i++)
+				TupleDescSetAttrVersion(result, i + 1, o_class->attVersions[i]);
+			if (o_class->natts > 0)
+				TupleDescSetVersion(result,
+									o_class->attVersions[o_class->natts - 1]);
+#endif
+		}
 	}
 	return result;
 }

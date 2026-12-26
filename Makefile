@@ -134,6 +134,7 @@ REGRESSCHECKS = btree_sys_check \
 				indices_build \
 				inherits \
 				ioc \
+				ioc_select \
 				iterator \
 				joins \
 				multi_insert \
@@ -144,6 +145,7 @@ REGRESSCHECKS = btree_sys_check \
 				partition \
 				pgvector \
 				primary_key \
+				row_compare \
 				row_level_locks \
 				row_security \
 				sanitizers \

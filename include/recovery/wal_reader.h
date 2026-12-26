@@ -143,7 +143,7 @@ typedef struct WalContainer
 
 	struct
 	{
-		RepOriginId id;
+		ReplOriginId id;
 		XLogRecPtr	lsn;
 	}			origin_info;
 } WalContainer;

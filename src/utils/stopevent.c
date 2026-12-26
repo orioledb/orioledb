@@ -26,6 +26,7 @@
 #include "postmaster/bgworker.h"
 #include "recovery/recovery.h"
 #include "storage/condition_variable.h"
+#include "storage/proc.h"
 #include "storage/proclist.h"
 #include "storage/shmem.h"
 #include "utils/builtins.h"
@@ -34,6 +35,8 @@
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/stopevents_data.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 #include "workers/interrupt.h"
 #include "varatt.h"
 
@@ -188,6 +191,7 @@ pg_stopevents(PG_FUNCTION_ARGS)
 	TupleDescInitEntry(tupdesc, attnum, "condition", JSONPATHOID, -1, 0);
 	attnum++;
 	TupleDescInitEntry(tupdesc, attnum, "waiters", INT4ARRAYOID, -1, 0);
+	TupleDescFinalize(tupdesc);
 
 	randomAccess = (rsinfo->allowedModes & SFRM_Materialize_Random) != 0;
 	tupstore = tuplestore_begin_heap(randomAccess, false, work_mem);

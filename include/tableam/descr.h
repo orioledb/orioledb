@@ -26,6 +26,7 @@
 
 #include "access/htup_details.h"
 #include "utils/resowner.h"
+#include "utils/sortsupport.h"
 #include "access/nbtree.h"
 #include "access/skey.h"
 #include "commands/explain.h"

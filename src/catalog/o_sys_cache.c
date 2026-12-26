@@ -343,19 +343,19 @@ compute_hash_value(O_CCHashFN *cc_hashfunc, int nkeys, OSysCacheKey *key)
 
 			hashValue ^= oneHash << 24;
 			hashValue ^= oneHash >> 8;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 3:
 			oneHash = (cc_hashfunc[2]) (key, 2);
 
 			hashValue ^= oneHash << 16;
 			hashValue ^= oneHash >> 16;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 2:
 			oneHash = (cc_hashfunc[1]) (key, 1);
 
 			hashValue ^= oneHash << 8;
 			hashValue ^= oneHash >> 24;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 1:
 			oneHash = (cc_hashfunc[0]) (key, 0);
 
@@ -1830,6 +1830,32 @@ o_cache_type_opclasses(Oid datoid, Oid typoid,
 	}
 }
 
+/*
+ * Cache the type of an array element or a record field.  Equality functions
+ * of arrays and records look for the default equality operator of these types,
+ * which o_cache_type_safe() doesn't cache.
+ */
+void
+o_cache_member_type(Oid datoid, Oid typoid, XLogRecPtr insert_lsn,
+					List **processed)
+{
+	TypeCacheEntry *typentry;
+	XLogRecPtr	sys_lsn;
+	Oid			sys_datoid;
+
+	o_cache_type_safe(datoid, typoid, InvalidOid, insert_lsn, processed);
+
+	typentry = lookup_type_cache(typoid, TYPECACHE_EQ_OPR);
+	if (!OidIsValid(typentry->eq_opr))
+		return;
+
+	o_sys_cache_set_datoid_lsn(&sys_lsn, &sys_datoid);
+	o_class_cache_add_if_needed(sys_datoid, OperatorRelationId, sys_lsn, NULL);
+	o_operator_cache_add_if_needed(datoid, typentry->eq_opr, insert_lsn, NULL);
+	o_collect_function_by_oid(get_opcode(typentry->eq_opr), InvalidOid,
+							  processed);
+}
+
 void
 o_cache_type(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn)
 {
@@ -1890,9 +1916,8 @@ o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn,
 
 					typcache_attr = TupleDescAttr(rel->rd_att, i);
 					if (!typcache_attr->attisdropped)
-						o_cache_type_safe(datoid, typcache_attr->atttypid,
-										  InvalidOid, insert_lsn,
-										  processed);
+						o_cache_member_type(datoid, typcache_attr->atttypid,
+											insert_lsn, processed);
 				}
 				relation_close(rel, AccessShareLock);
 			}
@@ -1963,8 +1988,8 @@ o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn,
 		default:
 			if (typeform->typcategory == TYPCATEGORY_ARRAY)
 			{
-				o_cache_type_safe(datoid, typeform->typelem, InvalidOid,
-								  insert_lsn, processed);
+				o_cache_member_type(datoid, typeform->typelem, insert_lsn,
+									processed);
 			}
 			break;
 	}
@@ -2366,7 +2391,7 @@ o_SearchCatCacheInternal_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 			if (cache->cc_tupdesc)
 				tupdesc = cache->cc_tupdesc;
 			else
-				tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid);
+				tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid, InvalidOid);
 			break;
 		default:
 			break;
@@ -2590,7 +2615,7 @@ o_SearchCatCacheList_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 				if (cache->cc_tupdesc)
 					tupdesc = cache->cc_tupdesc;
 				else
-					tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid);
+					tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid, InvalidOid);
 
 				Assert(nkeys == 1);
 				amopopr = DatumGetObjectId(v1);
@@ -2659,7 +2684,7 @@ o_SysCacheGetAttr_hook(CatCache *SysCache)
 			if (SysCache->cc_tupdesc)
 				tupdesc = SysCache->cc_tupdesc;
 			else
-				tupdesc = o_class_cache_search_tupdesc(SysCache->cc_reloid);
+				tupdesc = o_class_cache_search_tupdesc(SysCache->cc_reloid, InvalidOid);
 			break;
 		default:
 			break;
@@ -2684,17 +2709,14 @@ o_GetCatCacheHashValue_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 static void
 o_load_typcache_tupdesc_hook(TypeCacheEntry *typentry)
 {
-	typentry->tupDesc = o_class_cache_search_tupdesc(typentry->typrelid);
-
 	/*
-	 * o_class_cache_search_tupdesc() builds the tupdesc via
-	 * CreateTemplateTupleDesc(), which initializes tdtypeid to RECORDOID. The
-	 * real composite type OID must be set here so that datums built from this
-	 * tupdesc carry the correct type id — record_cmp() and
+	 * The descriptor must be of the composite type rather than RECORDOID, so
+	 * that datums built from it carry the correct type id -- record_cmp() and
 	 * lookup_rowtype_tupdesc() rely on it to avoid "record type has not been
 	 * registered" errors during recovery.
 	 */
-	typentry->tupDesc->tdtypeid = typentry->type_id;
+	typentry->tupDesc = o_class_cache_search_tupdesc(typentry->typrelid,
+													 typentry->type_id);
 	typentry->tupDesc->tdrefcount++;
 }
 

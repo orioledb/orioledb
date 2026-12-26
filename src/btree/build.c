@@ -40,6 +40,8 @@
 #include "pgstat.h"
 #include "utils/lsyscache.h"
 #include "utils/memdebug.h"
+#include "utils/tuplesort.h"
+#include "utils/wait_event.h"
 
 typedef struct OIndexBuildStackItem
 {

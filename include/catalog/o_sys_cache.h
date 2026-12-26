@@ -118,7 +118,7 @@ typedef struct
 {
 	OSysCacheToastChunkKeyCommon common;
 	OSysCacheKey1 sys_cache_key;
-}			OSysCacheToastChunkKey1;
+} OSysCacheToastChunkKey1;
 
 /* Key of chunks of entry stored in TOAST sys cache tree */
 typedef struct
@@ -275,6 +275,8 @@ extern void o_cache_type(Oid datoid, Oid typoid, Oid opclass,
  */
 extern void o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass,
 							  XLogRecPtr insert_lsn, List **processed);
+extern void o_cache_member_type(Oid datoid, Oid typoid, XLogRecPtr insert_lsn,
+								List **processed);
 extern bool custom_type_try_add_hash_fn_if_needed(Oid typoid,
 												  Oid opclass,
 												  List **processed);
@@ -491,7 +493,9 @@ typedef struct OClassArg
 } OClassArg;
 
 O_SYS_CACHE_DECLS(class_cache, OClass, 1);
-extern TupleDesc o_class_cache_search_tupdesc(Oid cc_reloid);
+extern TupleDesc o_class_cache_search_tupdesc(Oid cc_reloid,
+											  Oid reltype);
+extern void o_class_cache_invalidate(Oid classoid);
 extern void o_class_cache_refresh(Oid datoid, Oid classoid, Pointer arg);
 extern void o_class_cache_preload_for_column(Oid typoid);
 

@@ -33,6 +33,7 @@
 #include "funcapi.h"
 #include "utils/builtins.h"
 #include "utils/fmgrprotos.h"
+#include "utils/tuplestore.h"
 
 typedef struct
 {
@@ -630,6 +631,7 @@ orioledb_sys_tree_rows(PG_FUNCTION_ARGS)
 	/* Base data type, i.e. scalar */
 	tupdesc = CreateTemplateTupleDesc(1);
 	TupleDescInitEntry(tupdesc, (AttrNumber) 1, NULL, funcrettype, -1, 0);
+	TupleDescFinalize(tupdesc);
 	tupstore = tuplestore_begin_heap(true, false, work_mem);
 	rsinfo->returnMode = SFRM_Materialize;
 	rsinfo->setResult = tupstore;

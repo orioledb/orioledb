@@ -4,7 +4,7 @@
 from collections import Counter
 import time
 
-from .base_test import BaseTest, ThreadQueryExecutor, wait_stopevent, wait_for_wait_event
+from .base_test import PAGE_LOCK_WAIT_EVENT, BaseTest, ThreadQueryExecutor, wait_stopevent, wait_for_wait_event
 
 
 class TransactionTest(BaseTest):
@@ -52,7 +52,7 @@ class TransactionTest(BaseTest):
 			t_waiter.start()
 
 			# Now wait until the waiter backend is actually blocked on the page lock.
-			wait_for_wait_event(node, waiter_pid, 'BufferContent')
+			wait_for_wait_event(node, waiter_pid, PAGE_LOCK_WAIT_EVENT)
 			ctl.execute(
 			    "SELECT pg_stopevent_reset('before_get_waiters_with_tuples');")
 
@@ -133,7 +133,7 @@ class TransactionTest(BaseTest):
 			t_waiter = ThreadQueryExecutor(
 			    waiter, "INSERT INTO t VALUES (300, 'waiter');")
 			t_waiter.start()
-			wait_for_wait_event(node, waiter_pid, 'BufferContent')
+			wait_for_wait_event(node, waiter_pid, PAGE_LOCK_WAIT_EVENT)
 			ctl.execute(
 			    "SELECT pg_stopevent_reset('before_get_waiters_with_tuples');")
 
@@ -207,7 +207,7 @@ class TransactionTest(BaseTest):
 			    waiter, "INSERT INTO t (k, v) VALUES "
 			    "('k0014', repeat('w', 600));")
 			t_waiter.start()
-			wait_for_wait_event(node, waiter_pid, 'BufferContent')
+			wait_for_wait_event(node, waiter_pid, PAGE_LOCK_WAIT_EVENT)
 
 			ctl.execute(
 			    "SELECT pg_stopevent_reset('before_get_waiters_with_tuples');")

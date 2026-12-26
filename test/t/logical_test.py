@@ -772,6 +772,54 @@ class LogicalTest(BaseTest):
 
 	@unittest.skipIf(not BaseTest.extension_installed("test_decoding"),
 	                 "'test_decoding' is not installed")
+	def test_replident_full_added_column(self):
+		"""
+		The old image of a row stored before ADD COLUMN ... DEFAULT carries the
+		default, or a subscriber can't find the row by it.
+		"""
+		node = self.node
+		node.start()
+		setup_sql = """
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+		"""
+		for table, column in (('o_fixed', ''), ('o_toastable', ', t text')):
+			setup_sql += f"""
+				CREATE TABLE {table} (
+					id int PRIMARY KEY,
+					v int NOT NULL{column}
+				) USING orioledb;
+				ALTER TABLE {table} REPLICA IDENTITY FULL;
+				INSERT INTO {table} (id, v) VALUES (1, 1), (2, 2);
+				ALTER TABLE {table} ADD COLUMN d int DEFAULT 5;
+				ALTER TABLE {table} ADD COLUMN e text DEFAULT 'def';
+			"""
+		node.safe_psql(setup_sql)
+		create_slot(node)
+		node.safe_psql("""
+			BEGIN;
+			DELETE FROM o_fixed WHERE id = 1;
+			UPDATE o_fixed SET v = 20 WHERE id = 2;
+			DELETE FROM o_toastable WHERE id = 1;
+			UPDATE o_toastable SET v = 20 WHERE id = 2;
+			COMMIT;
+		""")
+		added = "d[integer]:5 e[text]:'def'"
+		self.assertEqual(
+		    self.retrieve_logical_changes(), "BEGIN\n"
+		    "table public.o_fixed: DELETE: "
+		    f"id[integer]:1 v[integer]:1 {added}\n"
+		    "table public.o_fixed: UPDATE: "
+		    f"old-key: id[integer]:2 v[integer]:2 {added} "
+		    f"new-tuple: id[integer]:2 v[integer]:20 {added}\n"
+		    "table public.o_toastable: DELETE: "
+		    f"id[integer]:1 v[integer]:1 {added}\n"
+		    "table public.o_toastable: UPDATE: "
+		    f"old-key: id[integer]:2 v[integer]:2 {added} "
+		    f"new-tuple: id[integer]:2 v[integer]:20 t[text]:null {added}\n"
+		    "COMMIT\n")
+
+	@unittest.skipIf(not BaseTest.extension_installed("test_decoding"),
+	                 "'test_decoding' is not installed")
 	def test_switch_logical_xid_BUG_COMMIT(self):
 		# System catalogs Oriole changes visibility during logical decoding
 		node = self.node

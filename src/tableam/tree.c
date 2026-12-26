@@ -202,7 +202,7 @@ static bool
 o_key_attrs_not_null(OIndexDescr *id, OTuple tuple, OIndexType type, int ctid_off)
 {
 	OTupleHeader header = (OTupleHeader) tuple.data;
-	bits8	   *bits;
+	uint8	   *bits;
 	int			i;
 
 	for (i = 0; i < id->nonLeafTupdesc->natts; i++)
@@ -219,7 +219,7 @@ o_key_attrs_not_null(OIndexDescr *id, OTuple tuple, OIndexType type, int ctid_of
 			return false;
 		if (header->hasnulls)
 		{
-			bits = (bits8 *) (tuple.data + OTupleHeaderDataOff(header));
+			bits = (uint8 *) (tuple.data + OTupleHeaderDataOff(header));
 			if (att_isnull(attnum - 1, bits))
 				return false;
 		}
@@ -1099,8 +1099,8 @@ o_key_to_jsonb_internal(TupleDesc tupleDesc, OTupleFixedFormatSpec *spec,
 		{
 			case TEXTOID:
 				jval.type = jbvString;
-				jval.val.string.len = VARSIZE_ANY_EXHDR(value);
-				jval.val.string.val = VARDATA_ANY(value);
+				jval.val.string.len = VARSIZE_ANY_EXHDR(DatumGetPointer(value));
+				jval.val.string.val = VARDATA_ANY(DatumGetPointer(value));
 				(void) pushJsonbValue(state, WJB_VALUE, &jval);
 				break;
 

@@ -27,6 +27,7 @@
 #include "catalog/pg_type.h"
 #include "executor/nodeIndexscan.h"
 #include "nodes/execnodes.h"
+#include "storage/condition_variable.h"
 #include "utils/memutils.h"
 #include "utils/wait_event.h"
 
@@ -958,7 +959,7 @@ exec_bitmap_index_state(OBitmapHeapPlanState *bitmap_state, PlanState *planstate
 {
 	double		nTuples = 0;
 	BitmapIndexScanState *node;
-	Instrumentation *instrument;
+	NodeInstrumentation *instrument;
 	OBTOptions *options;
 	ExprContext *econtext = bitmap_state->scan->ss->ps.ps_ExprContext;
 
@@ -1046,7 +1047,10 @@ exec_bitmap_index_state(OBitmapHeapPlanState *bitmap_state, PlanState *planstate
 			else
 				*rbt_result = o_keybitmap_create();
 		}
-#if PG_VERSION_NUM >= 180000
+#if PG_VERSION_NUM >= 190000
+		if (node->biss_Instrument)
+			node->biss_Instrument->nsearches++;
+#elif PG_VERSION_NUM >= 180000
 		node->biss_Instrument.nsearches++;
 #endif
 		nTuples = o_index_getbitmap(bitmap_state, node, *rbt_result, *tbm_result);
@@ -1120,7 +1124,7 @@ o_exec_bitmapqual(OBitmapHeapPlanState *bitmap_state, PlanState *planstate,
 			{
 				BitmapAndState *node = (BitmapAndState *) planstate;
 				int			i;
-				Instrumentation *instrument = node->ps.instrument;
+				NodeInstrumentation *instrument = node->ps.instrument;
 
 				if (instrument)
 					InstrStartNode(instrument);
@@ -1202,7 +1206,7 @@ o_exec_bitmapqual(OBitmapHeapPlanState *bitmap_state, PlanState *planstate,
 			{
 				BitmapOrState *node = (BitmapOrState *) planstate;
 				int			i;
-				Instrumentation *instrument = node->ps.instrument;
+				NodeInstrumentation *instrument = node->ps.instrument;
 
 				if (instrument)
 					InstrStartNode(instrument);

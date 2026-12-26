@@ -49,9 +49,12 @@
 #include "storage/bufmgr.h"
 #include "storage/checksum.h"
 #include "storage/checksum_impl.h"
+#include "storage/condition_variable.h"
 #include "utils/memutils.h"
 #include "utils/inval.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 #include "funcapi.h"
 
 static int	btree_smgr_read(BTreeDescr *desc, char *buffer, uint32 chkpNum,

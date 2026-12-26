@@ -659,17 +659,21 @@ CREATE TABLE o_test_column_options (
 ALTER TABLE o_test_column_options ALTER COLUMN t SET (n_distinct = 100, n_distinct_inherited = 50);
 
 -- Verify options are set
-SELECT attname, attoptions
+SELECT attname,
+	(SELECT array_agg(opt) FROM unnest(attoptions) opt
+	 WHERE opt NOT LIKE 'pg_attver=%') AS attoptions
 FROM pg_attribute
 WHERE attrelid = 'o_test_column_options'::regclass
   AND attnum > 0
-  AND attoptions IS NOT NULL;
+  AND attoptions::text LIKE '%n_distinct%';
 
 -- Reset specific option
 ALTER TABLE o_test_column_options ALTER COLUMN t RESET (n_distinct);
 
 -- Verify reset
-SELECT attname, attoptions
+SELECT attname,
+	(SELECT array_agg(opt) FROM unnest(attoptions) opt
+	 WHERE opt NOT LIKE 'pg_attver=%') AS attoptions
 FROM pg_attribute
 WHERE attrelid = 'o_test_column_options'::regclass
   AND attname = 't';
@@ -677,7 +681,9 @@ WHERE attrelid = 'o_test_column_options'::regclass
 -- Reset all options
 ALTER TABLE o_test_column_options ALTER COLUMN t RESET (n_distinct_inherited);
 
-SELECT attname, attoptions
+SELECT attname,
+	(SELECT array_agg(opt) FROM unnest(attoptions) opt
+	 WHERE opt NOT LIKE 'pg_attver=%') AS attoptions
 FROM pg_attribute
 WHERE attrelid = 'o_test_column_options'::regclass
   AND attname = 't';

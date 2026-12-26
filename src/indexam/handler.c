@@ -130,19 +130,40 @@ static IndexScanDesc bridged_ambeginscan(Relation rel, int nkeys, int norderbys)
 
 typedef struct BridgedIndexAmRoutine
 {
-	IndexAmRoutine *original_routine;
+	const IndexAmRoutine *original_routine;
 	IndexAmRoutine routine;
 	Oid			amhandler;
 } BridgedIndexAmRoutine;
 
 static List *bridged_ams = NIL;
 
-static IndexAmRoutine *
+/*
+ * Since PostgreSQL 19 callers keep the pointer they get, so it must stay
+ * valid for the process lifetime.  Older versions pfree() their copy.
+ */
+static OIndexAmRoutineResult *
+export_index_am_routine(const IndexAmRoutine *routine)
+{
+#if PG_VERSION_NUM >= 190000
+	return routine;
+#else
+	IndexAmRoutine *result = palloc(sizeof(IndexAmRoutine));
+
+	*result = *routine;
+	return result;
+#endif
+}
+
+static const IndexAmRoutine *
 orioledb_btree_handler(void)
 {
-	IndexAmRoutine *amroutine = makeNode(IndexAmRoutine);
+	static IndexAmRoutine btree_routine;
+	IndexAmRoutine *amroutine = &btree_routine;
 
 	orioledb_check_shmem();
+
+	if (IsA(amroutine, IndexAmRoutine))
+		return amroutine;
 
 	amroutine->amstrategies = BTMaxStrategyNumber;
 	amroutine->amsupport = BTNProcs;
@@ -198,11 +219,12 @@ orioledb_btree_handler(void)
 	amroutine->aminitparallelscan = orioledb_aminitparallelscan;
 	amroutine->amparallelrescan = orioledb_amparallelrescan;
 	amroutine->amnblocks = orioledb_amnblocks;
+	amroutine->type = T_IndexAmRoutine;
 
 	return amroutine;
 }
 
-IndexAmRoutine *
+OIndexAmRoutineResult *
 orioledb_indexam_routine_hook(Oid tamoid, Oid amhandler)
 {
 	static Oid	orioledb_tam_oid = InvalidOid;
@@ -218,28 +240,26 @@ orioledb_indexam_routine_hook(Oid tamoid, Oid amhandler)
 	{
 		if (amhandler == F_BTHANDLER)
 		{
-			return orioledb_btree_handler();
+			return export_index_am_routine(orioledb_btree_handler());
 		}
 		else
 		{
-			IndexAmRoutine *amroutine = NULL;
+			BridgedIndexAmRoutine *bridged = NULL;
 			ListCell   *lc;
 
 			foreach(lc, bridged_ams)
 			{
-				BridgedIndexAmRoutine *bridged = lfirst(lc);
+				BridgedIndexAmRoutine *candidate = lfirst(lc);
 
-				if (bridged->amhandler == amhandler)
+				if (candidate->amhandler == amhandler)
 				{
-					amroutine = palloc0(sizeof(IndexAmRoutine));
-					memcpy(amroutine, &bridged->routine, sizeof(IndexAmRoutine));
+					bridged = candidate;
 					break;
 				}
 			}
 
-			if (amroutine == NULL)
+			if (bridged == NULL)
 			{
-				BridgedIndexAmRoutine *bridged;
 				MemoryContext old_mcxt;
 				Datum		datum;
 
@@ -256,10 +276,8 @@ orioledb_indexam_routine_hook(Oid tamoid, Oid amhandler)
 				bridged->routine.ambeginscan = bridged_ambeginscan;
 				bridged->routine.amcanreturn = NULL;
 				MemoryContextSwitchTo(old_mcxt);
-				amroutine = palloc0(sizeof(IndexAmRoutine));
-				memcpy(amroutine, &bridged->routine, sizeof(IndexAmRoutine));
 			}
-			return amroutine;
+			return export_index_am_routine(&bridged->routine);
 		}
 	}
 
@@ -639,7 +657,7 @@ detoast_passed_values(OIndexDescr *index_descr, Datum *values, bool *isnull, boo
 		Datum		tmp;
 
 		if (!isnull[i] && att->attlen == -1 &&
-			VARATT_IS_EXTENDED(values[i]))
+			VARATT_IS_EXTENDED(DatumGetPointer(values[i])))
 		{
 			tmp = PointerGetDatum(PG_DETOAST_DATUM(values[i]));
 			Assert(values[i] != tmp);
@@ -2464,10 +2482,10 @@ orioledb_amnblocks(Relation indexRelation, ForkNumber forkNum)
 	return InvalidBlockNumber;
 }
 
-static IndexAmRoutine *
+static const IndexAmRoutine *
 find_bridged_am(Relation index)
 {
-	IndexAmRoutine *amroutine = NULL;
+	const IndexAmRoutine *amroutine = NULL;
 	ListCell   *lc;
 
 	foreach(lc, bridged_ams)
@@ -2509,7 +2527,7 @@ bridged_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 	}
 	else
 	{
-		IndexAmRoutine *amroutine = find_bridged_am(index);
+		const IndexAmRoutine *amroutine = find_bridged_am(index);
 
 		Assert(amroutine != NULL);
 
@@ -2528,7 +2546,7 @@ bridged_aminsert(Relation rel, Datum *values, bool *isnull,
 	OTableDescr *descr;
 	bytea	   *rowid;
 	Pointer		p;
-	IndexAmRoutine *amroutine = NULL;
+	const IndexAmRoutine *amroutine = NULL;
 	ORowIdBridgeData *bridgeData;
 
 	ORelOidsSetFromRel(oids, heapRel);
@@ -2573,7 +2591,7 @@ bridged_aminsert(Relation rel, Datum *values, bool *isnull,
 static IndexScanDesc
 bridged_ambeginscan(Relation rel, int nkeys, int norderbys)
 {
-	IndexAmRoutine *amroutine = find_bridged_am(rel);
+	const IndexAmRoutine *amroutine = find_bridged_am(rel);
 
 	Assert(amroutine != NULL);
 
