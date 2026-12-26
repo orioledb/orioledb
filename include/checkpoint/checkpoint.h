@@ -209,6 +209,13 @@ typedef struct
 	uint64		controlIdentifier;
 	uint32		changecount;
 	uint32		lastCheckpointNumber;
+
+	/*
+	 * The oldest checkpoint whose image is kept whole for a base backup in
+	 * progress: nothing a later checkpoint has freed is reused or removed.
+	 * CHECKPOINT_NO_BACKUP_PIN when there is none.
+	 */
+	pg_atomic_uint32 backupPinChkpNum;
 	OIndexType	treeType;
 	Oid			datoid;
 	Oid			reloid;
@@ -327,6 +334,12 @@ extern bool tree_is_held_by_checkpoint(BTreeDescr *desc);
 extern bool get_checkpoint_number(BTreeDescr *desc, OInMemoryBlkno blkno, uint32 *checkpoint_number, bool *copy_blkno);
 extern uint32 get_cur_checkpoint_number(ORelOids *oids, OIndexType type, bool *checkpoint_concurrent);
 extern bool can_use_checkpoint_extents(BTreeDescr *desc, uint32 chkp_num);
+
+#define CHECKPOINT_NO_BACKUP_PIN	PG_UINT32_MAX
+#define checkpoint_backup_pin() \
+	pg_atomic_read_u32(&checkpoint_state->backupPinChkpNum)
+#define checkpoint_backup_pinned() \
+	(checkpoint_backup_pin() != CHECKPOINT_NO_BACKUP_PIN)
 extern void free_extent_for_checkpoint(BTreeDescr *desc, FileExtent *extent, uint32 chkp_num);
 extern void backend_set_autonomous_level(CheckpointState *state, uint32 level);
 extern bool tbl_data_exists(ORelOids *oids);

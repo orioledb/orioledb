@@ -21,6 +21,7 @@
 #include "btree/io.h"
 #include "checkpoint/control.h"
 
+#include "access/xlog.h"
 #include "storage/fd.h"
 #include "utils/wait_event.h"
 
@@ -160,6 +161,175 @@ write_checkpoint_control(CheckpointControl *control)
 						errmsg("could not write checkpoint control to file %s: %m", CONTROL_FILENAME)));
 
 	FileClose(controlFile);
+}
+
+/*
+ * Keep a copy of the control file a checkpoint is about to write, under the
+ * checkpoint's own name.  A base backup taken across later checkpoints starts
+ * from such a copy, see restore_backup_checkpoint_control().
+ */
+void
+write_checkpoint_control_snapshot(CheckpointControl *control)
+{
+	char		path[MAXPGPATH];
+	char		buffer[CHECKPOINT_CONTROL_FILE_SIZE];
+	int			fd;
+
+	control->pgVersion = PG_VERSION_NUM;
+	INIT_CRC32C(control->crc);
+	COMP_CRC32C(control->crc, control, offsetof(CheckpointControl, crc));
+	FIN_CRC32C(control->crc);
+
+	memset(buffer, 0, CHECKPOINT_CONTROL_FILE_SIZE);
+	memcpy(buffer, control, sizeof(CheckpointControl));
+
+	snprintf(path, sizeof(path), CONTROL_SNAPSHOT_FILENAME_FORMAT,
+			 control->lastCheckpointNumber);
+	fd = BasicOpenFile(path, O_RDWR | O_CREAT | PG_BINARY);
+	if (fd < 0)
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not open file \"%s\": %m", path)));
+	if (pg_pwrite(fd, buffer, CHECKPOINT_CONTROL_FILE_SIZE, 0) != CHECKPOINT_CONTROL_FILE_SIZE ||
+		pg_fsync(fd) != 0)
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not write file \"%s\": %m", path)));
+	close(fd);
+	fsync_fname_ext(ORIOLEDB_DATA_DIR, true, false, FATAL);
+}
+
+/*
+ * Remove the control file copies of the checkpoints before the given one.
+ */
+void
+remove_checkpoint_control_snapshots(uint32 below)
+{
+	DIR		   *dir;
+	struct dirent *file;
+	bool		removed = false;
+
+	dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	while ((file = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		uint32		chkp_num;
+		char		c;
+		char		path[MAXPGPATH];
+
+		if (sscanf(file->d_name, "control.%u%c", &chkp_num, &c) != 1 ||
+			chkp_num >= below)
+			continue;
+
+		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", file->d_name);
+		if (unlink(path) < 0 && errno != ENOENT)
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not remove file \"%s\": %m", path)));
+		removed = true;
+	}
+	FreeDir(dir);
+	if (removed)
+		fsync_fname_ext(ORIOLEDB_DATA_DIR, true, false, FATAL);
+}
+
+/*
+ * A base backup holds files copied at different times, and only the
+ * checkpoints that were complete when it started are whole in it.  So when
+ * starting from a backup, replace the control file with the copy of the
+ * oldest checkpoint the WAL of the backup can be replayed onto: the one whose
+ * replay starts at or after the backup's start location.
+ */
+void
+restore_backup_checkpoint_control(void)
+{
+	FILE	   *lfp;
+	uint32		hi,
+				lo;
+	XLogRecPtr	redo;
+	DIR		   *dir;
+	struct dirent *file;
+	CheckpointControl best = {0};
+	bool		found = false;
+
+	lfp = AllocateFile(BACKUP_LABEL_FILE, "r");
+	if (lfp == NULL)
+		return;
+	if (fscanf(lfp, "START WAL LOCATION: %X/%X", &hi, &lo) != 2)
+	{
+		FreeFile(lfp);
+		return;
+	}
+	FreeFile(lfp);
+	redo = ((uint64) hi << 32) | lo;
+
+	dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	if (dir == NULL)
+		return;
+	while ((file = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		uint32		chkp_num;
+		char		c;
+		char		path[MAXPGPATH];
+		CheckpointControl control;
+		pg_crc32c	crc;
+		int			fd;
+		int			nbytes;
+
+		if (sscanf(file->d_name, "control.%u%c", &chkp_num, &c) != 1)
+			continue;
+
+		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", file->d_name);
+		fd = BasicOpenFile(path, O_RDONLY | PG_BINARY);
+		if (fd < 0)
+			continue;
+		nbytes = read(fd, (Pointer) &control, sizeof(CheckpointControl));
+		close(fd);
+		if (nbytes != sizeof(CheckpointControl) ||
+			control.controlFileVersion != ORIOLEDB_CHECKPOINT_CONTROL_VERSION ||
+			control.lastCheckpointNumber != chkp_num)
+			continue;
+		INIT_CRC32C(crc);
+		COMP_CRC32C(crc, &control, offsetof(CheckpointControl, crc));
+		FIN_CRC32C(crc);
+		if (crc != control.crc)
+			continue;
+
+		if (control.sysTreesStartPtr < redo)
+			continue;
+
+		if (!found || control.lastCheckpointNumber < best.lastCheckpointNumber)
+		{
+			best = control;
+			found = true;
+		}
+	}
+	FreeDir(dir);
+
+	if (found)
+	{
+		char		buffer[CHECKPOINT_CONTROL_FILE_SIZE];
+		int			fd;
+
+		ereport(LOG,
+				(errmsg("orioledb starts the base backup from checkpoint %u",
+						best.lastCheckpointNumber),
+				 errdetail("Backup start location is %X/%X, checkpoint replay starts at %X/%X.",
+						   LSN_FORMAT_ARGS(redo),
+						   LSN_FORMAT_ARGS(best.sysTreesStartPtr))));
+
+		memset(buffer, 0, CHECKPOINT_CONTROL_FILE_SIZE);
+		memcpy(buffer, &best, sizeof(CheckpointControl));
+		fd = BasicOpenFile(CONTROL_FILENAME, O_RDWR | O_CREAT | PG_BINARY);
+		if (fd < 0)
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not open file \"%s\": %m", CONTROL_FILENAME)));
+		if (pg_pwrite(fd, buffer, CHECKPOINT_CONTROL_FILE_SIZE, 0) != CHECKPOINT_CONTROL_FILE_SIZE ||
+			pg_fsync(fd) != 0)
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not write file \"%s\": %m", CONTROL_FILENAME)));
+		close(fd);
+	}
+	else
+		ereport(LOG,
+				(errmsg("orioledb found no checkpoint copy for the base backup starting at %X/%X",
+						LSN_FORMAT_ARGS(redo))));
 }
 
 #define ORIOLEDB_VERSION_TMP_FILENAME	ORIOLEDB_VERSION_FILENAME ".tmp"

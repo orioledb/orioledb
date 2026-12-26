@@ -349,6 +349,11 @@ checkpoint_shmem_init(Pointer ptr, bool found)
 		for (i = 0; i < XID_RECS_QUEUE_SIZE; i++)
 			checkpoint_state->xidRecQueue[i].oxid = InvalidOXid;
 
+		pg_atomic_init_u32(&checkpoint_state->backupPinChkpNum,
+						   CHECKPOINT_NO_BACKUP_PIN);
+
+		restore_backup_checkpoint_control();
+
 		if (!get_checkpoint_control_data(&control))
 			return;
 
@@ -1927,6 +1932,7 @@ o_perform_checkpoint_guts(int flags)
 	OXid		checkpoint_xmin,
 				checkpoint_xmax;
 	int			i;
+	bool		backup_in_progress;
 
 	orioledb_check_shmem();
 
@@ -2244,6 +2250,23 @@ o_perform_checkpoint_guts(int flags)
 	control.checksums_enabled = orioledb_checksums_enabled;
 	control.controlFileVersion = ORIOLEDB_CHECKPOINT_CONTROL_VERSION;
 
+	/*
+	 * A base backup in progress may have copied any of the files already, so
+	 * it needs the checkpoints that were complete at its start kept whole.
+	 * The first checkpoint to complete during a backup pins the one it
+	 * replaces, and nothing is released until no backup is running.
+	 */
+	backup_in_progress = have_backup_in_progress();
+	if (backup_in_progress)
+	{
+		if (!checkpoint_backup_pinned())
+			pg_atomic_write_u32(&checkpoint_state->backupPinChkpNum,
+								checkpoint_state->lastCheckpointNumber);
+	}
+	else
+		remove_checkpoint_control_snapshots(control.lastCheckpointNumber);
+
+	write_checkpoint_control_snapshot(&control);
 	write_checkpoint_control(&control);
 
 	/*
@@ -2284,6 +2307,10 @@ o_perform_checkpoint_guts(int flags)
 		UndoMeta   *undo_meta = get_undo_meta_by_type(undoType);
 
 		SpinLockAcquire(&undo_meta->minUndoLocationsMutex);
+		/* Keep the undo of the checkpoints a backup has pinned */
+		if (backup_in_progress)
+			checkpoint_start_loc[i] = Min(checkpoint_start_loc[i],
+										  pg_atomic_read_u64(&undo_meta->checkpointRetainStartLocation));
 		pg_atomic_write_u64(&undo_meta->checkpointRetainStartLocation,
 							checkpoint_start_loc[i]);
 		pg_atomic_write_u64(&undo_meta->checkpointRetainEndLocation,
@@ -2292,6 +2319,9 @@ o_perform_checkpoint_guts(int flags)
 	}
 
 	SpinLockAcquire(&xid_meta->xminMutex);
+	if (backup_in_progress)
+		checkpoint_xmin = Min(checkpoint_xmin,
+							  pg_atomic_read_u64(&xid_meta->checkpointRetainXmin));
 	pg_atomic_write_u64(&xid_meta->checkpointRetainXmin, checkpoint_xmin);
 	pg_atomic_write_u64(&xid_meta->checkpointRetainXmax, checkpoint_xmax);
 	SpinLockRelease(&xid_meta->xminMutex);
@@ -2338,7 +2368,7 @@ o_perform_checkpoint_guts(int flags)
 				o_tables_rel_unlock_extended(&item->oids, AccessShareLock, true);
 			}
 
-			if (item->cleanupMap)
+			if (item->cleanupMap && !backup_in_progress)
 			{
 				SeqBufTag	cleanup_tag;
 
@@ -2379,8 +2409,24 @@ o_perform_checkpoint_guts(int flags)
 	}
 	list_free_deep(chkp_tbl_arg.postProcessList);
 
-	if (remove_old_checkpoint_files)
+	if (remove_old_checkpoint_files && !backup_in_progress)
+	{
+		uint32		pin = checkpoint_backup_pin();
+
+		/* Also the xid files kept for a backup that has finished */
+		if (pin != CHECKPOINT_NO_BACKUP_PIN)
+		{
+			uint32		chkp_num;
+
+			for (chkp_num = pin; chkp_num < prev_chkp_num; chkp_num++)
+				unlink_xids_file(chkp_num);
+		}
 		unlink_xids_file(prev_chkp_num);
+	}
+
+	if (!backup_in_progress)
+		pg_atomic_write_u32(&checkpoint_state->backupPinChkpNum,
+							CHECKPOINT_NO_BACKUP_PIN);
 
 	CheckPointProgress = o_checkpoint_completion_ratio;
 
@@ -6160,6 +6206,10 @@ can_use_checkpoint_extents(BTreeDescr *desc, uint32 chkp_num)
 	BTreeMetaPage *metaPageBlkno = BTREE_GET_META(desc);
 
 	if (chkp_num > checkpoint_state->lastCheckpointNumber)
+		return false;
+
+	/* What a checkpoint after the pinned one freed is in the pinned image */
+	if (chkp_num > checkpoint_backup_pin())
 		return false;
 
 	/*

@@ -87,6 +87,9 @@ typedef struct
 
 #define CONTROL_FILENAME    ORIOLEDB_DATA_DIR"/control"
 
+/* A copy of the control file as checkpoint %u wrote it */
+#define CONTROL_SNAPSHOT_FILENAME_FORMAT	ORIOLEDB_DATA_DIR"/control.%u"
+
 #define GetCheckpointableUndoLog(i) \
 	(AssertMacro((i) >= 0 && (i) < 2), \
 		(i) == 0 ? UndoLogRegular : UndoLogSystem)
@@ -103,6 +106,9 @@ typedef struct
 extern bool get_checkpoint_control_data(CheckpointControl *control);
 extern void check_checkpoint_control(CheckpointControl *control);
 extern void write_checkpoint_control(CheckpointControl *control);
+extern void write_checkpoint_control_snapshot(CheckpointControl *control);
+extern void remove_checkpoint_control_snapshots(uint32 below);
+extern void restore_backup_checkpoint_control(void);
 extern void write_orioledb_version_file(void);
 
 #endif							/* __CHECKPOINT_CONTROL_H__ */
