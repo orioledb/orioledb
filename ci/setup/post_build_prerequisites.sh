@@ -32,7 +32,7 @@ if [ $GITHUB_JOB != "run-benchmark" ] && [ $GITHUB_JOB != "pgindent" ] && [ $GIT
     # vector value dies with SIGILL.  Build it for the baseline architecture
     # there instead, which costs nothing but the speed of an access method we
     # only test for correctness.
-    if [ "${CHECK_TYPE:-}" = "valgrind_1" ] || [ "${CHECK_TYPE:-}" = "valgrind_2" ]; then
+    if [ "${CHECK_TYPE:-}" = "valgrind_1" ] || [ "${CHECK_TYPE:-}" = "valgrind_2" ] || [ "${CHECK_TYPE:-}" = "valgrind_3" ]; then
         pgvector_make_args="OPTFLAGS= PG_CPPFLAGS=-DDISABLE_DISPATCH"
     else
         pgvector_make_args=""
