@@ -8,6 +8,9 @@ EXTENSION = orioledb
 PGFILEDESC = "orioledb - orioledb transactional storage engine via TableAm"
 SHLIB_LINK += -lzstd -lcurl -lssl -lcrypto
 
+PG_REWIND_EXTENSION = pg_rewind_orioledb$(DLSUFFIX)
+PG_REWIND_EXTENSION_SOURCES = src/pg_rewind_orioledb.c src/recovery/wal_reader.c
+
 DATA_built = $(patsubst %_prod.sql,%.sql,$(wildcard sql/*_prod.sql)) orioledb_version.txt
 DATA = $(filter-out $(wildcard sql/*_*.sql) $(DATA_built), $(wildcard sql/*sql))
 
@@ -16,7 +19,9 @@ EXTRA_CLEAN = include/utils/stopevents_defs.h \
 			  orioledb_version.txt \
 			  test/valgrind_bin \
 			  test/regresscheck_part_1 \
-			  test/regresscheck_part_2
+			  test/regresscheck_part_2 \
+			  $(PG_REWIND_EXTENSION) \
+			  $(PG_REWIND_EXTENSION).dSYM
 OBJS = src/btree/btree.o \
 	   src/btree/build.o \
 	   src/btree/check.o \
@@ -526,6 +531,37 @@ check_patchset_version:
 	@python3 scripts/dev/check_patchset_version.py $(MAJORVERSION) $(ORIOLEDB_PATCHSET_VERSION)
 
 $(OBJS): include/utils/stopevents_defs.h check_patchset_version
+
+all: $(PG_REWIND_EXTENSION)
+
+# Based on coresponding src/makefiles/Makefile.(darwin/linux) in pg srcs
+ifeq ($(PORTNAME), darwin)
+    ifdef PGXS
+        $(PG_REWIND_EXTENSION): LINK_FLAGS = -bundle -bundle_loader $(bindir)/pg_rewind
+    else
+        $(PG_REWIND_EXTENSION): LINK_FLAGS = -bundle -bundle_loader $(top_builddir)/src/bin/pg_rewind
+    endif
+    $(PG_REWIND_EXTENSION): PG_REWIND_SHLIB_LINK = $(libpq)
+else
+    $(PG_REWIND_EXTENSION): LINK_FLAGS = -shared $(rpath)
+    $(PG_REWIND_EXTENSION): PG_REWIND_LDFLAGS_SL = $(LDFLAGS_SL)
+    $(PG_REWIND_EXTENSION): PG_REWIND_SHLIB_LINK = $(SHLIB_LINK)
+endif
+
+$(PG_REWIND_EXTENSION): CPPFLAGS += -I$(includedir) -DFRONTEND=1
+# Keep LDFLAGS_SL after sources so --as-needed retains sanitizer runtimes.
+$(PG_REWIND_EXTENSION): $(PG_REWIND_EXTENSION_SOURCES) \
+	$(wildcard include/*.h include/*/*.h)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(LDFLAGS) $(filter %.c,$^) $(LINK_FLAGS) $(PG_REWIND_LDFLAGS_SL) $(PG_REWIND_SHLIB_LINK) -o $@
+
+install: install-pg-rewind-ext
+install-pg-rewind-ext: $(PG_REWIND_EXTENSION)
+	$(MKDIR_P) '$(DESTDIR)$(pkglibdir)'
+	$(INSTALL_SHLIB) $< '$(DESTDIR)$(pkglibdir)/$(PG_REWIND_EXTENSION)'
+
+uninstall-pg-rewind-ext:
+	rm -f '$(DESTDIR)$(pkglibdir)/$(PG_REWIND_EXTENSION)'
+uninstall: uninstall-pg-rewind-ext
 
 submake-regress:
 	$(MAKE) -C $(top_builddir)/src/test/regress all
