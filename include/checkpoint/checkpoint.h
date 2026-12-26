@@ -325,6 +325,7 @@ extern bool page_is_under_checkpoint(BTreeDescr *desc, OInMemoryBlkno blkno,
 extern bool tree_is_under_checkpoint(BTreeDescr *desc);
 extern bool tree_is_held_by_checkpoint(BTreeDescr *desc);
 extern bool get_checkpoint_number(BTreeDescr *desc, OInMemoryBlkno blkno, uint32 *checkpoint_number, bool *copy_blkno);
+extern bool checkpoint_leaf_split_behind(BTreeDescr *desc, Page page);
 extern uint32 get_cur_checkpoint_number(ORelOids *oids, OIndexType type, bool *checkpoint_concurrent);
 extern bool can_use_checkpoint_extents(BTreeDescr *desc, uint32 chkp_num);
 extern void free_extent_for_checkpoint(BTreeDescr *desc, FileExtent *extent, uint32 chkp_num);

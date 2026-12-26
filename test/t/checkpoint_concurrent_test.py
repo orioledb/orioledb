@@ -883,3 +883,128 @@ class CheckpointConcurrentTest(BaseTest):
 		    INVALID_UNDO_LOCATION)
 		self.assertEqual(retain.get(UNDO_LOG_SYSTEM), INVALID_UNDO_LOCATION)
 		node.stop()
+
+	def test_leaf_merges_behind_checkpoint_walk(self):
+		"""Leaf merges behind the checkpoint walk must count in its header.
+
+		The checkpoint image keeps the leaves it wrote before they were
+		merged, so a header taking only the live leafPagesNum undercounts
+		the image.  Recovery then merges those leaves again and wraps the
+		counter: an assertion failure, or a table reported as terabytes.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY,
+				val text
+			) USING orioledb;""")
+
+		con1 = node.connect()
+		con2 = node.connect()
+		con3 = node.connect()
+		con1.begin()
+		con1.execute("INSERT INTO o_test SELECT id, repeat('x', 200)"
+		             " FROM generate_series(1, 20000) id;")
+
+		con3.execute("SELECT pg_stopevent_set('checkpoint_step',"
+		             " '$.action == \"walkDownwards\" &&"
+		             " $.treeName == \"o_test_pkey\" &&"
+		             " $.lokey.id > 19000');")
+		t1 = ThreadQueryExecutor(con2, "CHECKPOINT;")
+		t1.start()
+		wait_checkpointer_stopevent(node)
+
+		# Merges the leaves the checkpoint has already written.
+		con1.rollback()
+
+		con3.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+		t1.join()
+		con1.close()
+		con2.close()
+		con3.close()
+
+		node.stop(['-m', 'immediate'])
+		node.start()
+		node.safe_psql("CHECKPOINT;")
+		self.assertEqual(node.execute("SELECT count(*) FROM o_test;")[0][0], 0)
+		self.assertLess(
+		    node.execute("SELECT pg_relation_size('o_test');")[0][0],
+		    1024 * 1024 * 1024)
+		node.stop()
+
+	def test_leaf_splits_and_merges_behind_checkpoint_walk(self):
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', """
+			orioledb.enable_stopevents = true
+			checkpoint_timeout = 1d
+			autovacuum = off
+		""")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (id integer PRIMARY KEY, val text)
+				USING orioledb;
+			INSERT INTO o_test
+				SELECT id, repeat('x', 200)
+				FROM generate_series(1, 20000, 2) id;
+			UPDATE o_test SET val = repeat('y', 200);
+		""")
+		size_query = "SELECT pg_relation_size('o_test');"
+		size_before = node.execute(size_query)[0][0]
+		datoid, relnode = node.execute("""
+			SELECT oid, pg_relation_filenode('o_test_pkey')
+			FROM pg_database WHERE datname = current_database();
+		""")[0]
+
+		with node.connect() as control, node.connect() as checkpoint:
+			control.execute("""
+				SELECT pg_stopevent_set('checkpoint_step',
+					'$.action == "walkDownwards" &&
+					 $.treeName == "o_test_pkey" && $.lokey.id > 19000');
+			""")
+			checkpoint_thread = ThreadQueryExecutor(checkpoint, "CHECKPOINT;")
+			checkpoint_thread.start()
+			wait_checkpointer_stopevent(node)
+
+			# Split leaves the walk has already passed, then roll back so
+			# that merges can retire those newly created leaves.
+			with node.connect() as writer:
+				writer.begin()
+				writer.execute("""
+					INSERT INTO o_test
+						SELECT id, repeat('z', 200)
+						FROM generate_series(2, 18000, 2) id;
+				""")
+				size_after_insert = writer.execute(size_query)[0][0]
+				writer.rollback()
+
+			control.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+			checkpoint_thread.join()
+
+		self.assertGreater(size_after_insert, size_before)
+
+		# The insert and rollback were behind the walk, so the image still
+		# has the original leaves.  Read leafPagesNum from CheckpointFileHeader
+		# before crash recovery can change the live count by replaying WAL.
+		map_dir = os.path.join(node.data_dir, 'orioledb_data', str(datoid))
+		map_files = glob.glob(os.path.join(map_dir, f'{relnode}-*.map'))
+		map_path, = map_files
+		header = struct.Struct('=5QI')
+		with open(map_path, 'rb') as f:
+			saved_leaves = header.unpack(f.read(header.size))[-1]
+		self.assertEqual(saved_leaves * 8192, size_before)
+
+		self.crash_with_os_buffer_loss()
+		node.start()
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test;")[0][0], 10000)
+		size_after_replay = node.execute(size_query)[0][0]
+		self.crash_with_os_buffer_loss()
+		node.start()
+		self.assertEqual(node.execute(size_query)[0][0], size_after_replay)
+		node.stop()
