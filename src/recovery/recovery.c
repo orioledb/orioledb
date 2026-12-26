@@ -67,6 +67,7 @@
 #include "storage/shm_mq.h"
 #include "storage/standby.h"
 #include "storage/lmgr.h"
+#include "tcop/tcopprot.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/typcache.h"
@@ -4818,9 +4819,124 @@ recovery_apply_systree_modify(int sys_tree_num, uint16 type, OTuple tuple,
 	return success;
 }
 
+/*
+ * The table definition a WAL_REC_O_TABLES_META_UNLOCK record replaced.
+ */
+static OTable *
+get_unlock_old_o_table(OTable *new_o_table, ORelOids oids, Oid oldRelnode)
+{
+	if (!OidIsValid(oldRelnode))
+	{
+		uint32		version;
+
+		/* new_o_table->version may be 0 */
+		if (new_o_table->version == O_TABLE_INVALID_VERSION || new_o_table->version == 0)
+		{
+			version = O_TABLE_INVALID_VERSION;
+		}
+		else
+		{
+			version = new_o_table->version - 1;
+		}
+
+		return o_tables_get_extended(oids, build_fetch_context(&o_non_deleted_snapshot, version));
+	}
+	else
+	{
+		ORelOids	oldOids = {oids.datoid, oids.reloid, oldRelnode};
+
+		return o_tables_get(oldOids);
+	}
+}
+
+static bool
+o_table_has_tree(OTable *o_table, ORelOids oids)
+{
+	int			i;
+
+	if (ORelOidsIsEqual(o_table->oids, oids) ||
+		ORelOidsIsEqual(o_table->toast_oids, oids) ||
+		ORelOidsIsEqual(o_table->bridge_oids, oids))
+		return true;
+
+	for (i = 0; i < o_table->nindices; i++)
+	{
+		if (ORelOidsIsEqual(o_table->indices[i].oids, oids))
+			return true;
+	}
+	return false;
+}
+
+/*
+ * Whether the trees a WAL_REC_O_TABLES_META_UNLOCK record brought are yet to
+ * be built.  After the consistency point they always are.  Before it the
+ * files normally hold them: this node has built them itself before a
+ * restart.  But a base backup may have copied the files before the build or
+ * in the middle of it.
+ */
+static bool
+unlock_trees_need_build(ORelOids oids, Oid oldRelnode)
+{
+	OTable	   *new_o_table;
+	OTable	   *old_o_table;
+	bool		result = false;
+	int			i;
+
+	if (reachedConsistency)
+		return true;
+
+	/* Local files of a crashed node are all there is */
+	if (!InArchiveRecovery)
+		return false;
+
+	new_o_table = o_tables_get(oids);
+	if (!new_o_table)
+		return false;
+	old_o_table = get_unlock_old_o_table(new_o_table, oids, oldRelnode);
+	if (!old_o_table)
+	{
+		o_table_free(new_o_table);
+		return false;
+	}
+
+	if (!new_o_table->has_primary &&
+		!o_table_has_tree(old_o_table, new_o_table->oids))
+		result = !tree_build_on_disk(new_o_table->oids, oIndexPrimary,
+									 new_o_table->primary_compress);
+
+	if (!result && ORelOidsIsValid(new_o_table->toast_oids) &&
+		!o_table_has_tree(old_o_table, new_o_table->toast_oids))
+		result = !tree_build_on_disk(new_o_table->toast_oids, oIndexToast,
+									 new_o_table->toast_compress);
+
+	if (!result && ORelOidsIsValid(new_o_table->bridge_oids) &&
+		!o_table_has_tree(old_o_table, new_o_table->bridge_oids))
+		result = !tree_build_on_disk(new_o_table->bridge_oids, oIndexBridge,
+									 new_o_table->primary_compress);
+
+	for (i = 0; i < new_o_table->nindices && !result; i++)
+	{
+		OTableIndex *index = &new_o_table->indices[i];
+		OCompress	compress = index->compress;
+
+		if (o_table_has_tree(old_o_table, index->oids))
+			continue;
+
+		if (index->type == oIndexPrimary && !OCompressIsValid(compress))
+			compress = new_o_table->primary_compress;
+		result = !tree_build_on_disk(index->oids, index->type, compress);
+	}
+
+	o_table_free(old_o_table);
+	o_table_free(new_o_table);
+	return result;
+}
+
 static void
 handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 {
+	bool		build = false;
+
 	if (!cur_recovery_xid_state->o_tables_meta_locked)
 	{
 		/*
@@ -4840,9 +4956,12 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 	o_tables_meta_lock_no_wal();
 
 	if (ORelOidsIsValid(oids))
+	{
+		build = unlock_trees_need_build(oids, oldRelnode);
 		recreate_table_descr_by_oids(oids);
+	}
 
-	if (reachedConsistency && ORelOidsIsValid(oids))
+	if (build)
 	{
 		OTable	   *new_o_table = NULL;
 		OTable	   *old_o_table = NULL;
@@ -4853,29 +4972,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 
 		new_o_table = o_tables_get(oids);
 		Assert(new_o_table);
-
-		if (!OidIsValid(oldRelnode))
-		{
-			uint32		version;
-
-			/* new_o_table->version may be 0 */
-			if (new_o_table->version == O_TABLE_INVALID_VERSION || new_o_table->version == 0)
-			{
-				version = O_TABLE_INVALID_VERSION;
-			}
-			else
-			{
-				version = new_o_table->version - 1;
-			}
-
-			old_o_table = o_tables_get_extended(oids, build_fetch_context(&o_non_deleted_snapshot, version));
-		}
-		else
-		{
-			ORelOids	oldOids = {oids.datoid, oids.reloid, oldRelnode};
-
-			old_o_table = o_tables_get(oldOids);
-		}
+		old_o_table = get_unlock_old_o_table(new_o_table, oids, oldRelnode);
 		Assert(old_o_table);
 
 
@@ -5023,6 +5120,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 						FreeErrorData(edata);
 						for (int i = 0; i < (int) UndoLogsCount; i++)
 							clear_my_snapshot_retain_location((UndoLogType) i);
+						ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
 					}
 					PG_END_TRY();
 

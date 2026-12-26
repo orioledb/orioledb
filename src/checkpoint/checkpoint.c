@@ -6555,6 +6555,72 @@ evictable_tree_init_meta(BTreeDescr *desc, EvictedTreeData **evicted_data,
 	return result;
 }
 
+/*
+ * Whether the files hold the tree an index build has written.  The build
+ * appends the pages to the data file, the root last, and then writes the map
+ * file naming the root.  So files copied while the build is running, as a
+ * base backup may copy them, lack the map file or end before the root.
+ */
+bool
+tree_build_on_disk(ORelOids oids, OIndexType type, OCompress compress)
+{
+	SeqBufTag	tag;
+	CheckpointFileHeader header;
+	OIndexKey	key = {.oids = oids};
+	char	   *filename;
+	File		file;
+	bool		concurrent;
+	bool		read;
+	off_t		rootEnd;
+	int			segno;
+
+	/* The checks below know the layout of local files only */
+	if (orioledb_s3_mode || use_device)
+		return true;
+
+	memset(&tag, 0, sizeof(tag));
+	tag.key.oids = oids;
+	tag.type = 'm';
+	tag.num = o_get_latest_chkp_num(oids.datoid, oids.relnode, oids.spcoid,
+									get_cur_checkpoint_number(&oids, type,
+															  &concurrent),
+									NULL);
+	filename = get_seq_buf_filename(&tag);
+	file = PathNameOpenFile(filename, O_RDONLY | PG_BINARY);
+	pfree(filename);
+	if (file < 0)
+		return false;
+	read = OFileRead(file, (Pointer) &header, sizeof(header), 0,
+					 WAIT_EVENT_SLRU_READ) == sizeof(header);
+	FileClose(file);
+
+	if (!read || !DiskDownlinkIsValid(header.rootDownlink) ||
+		!FileExtentLenIsValid(DOWNLINK_GET_DISK_LEN(header.rootDownlink)))
+		return false;
+
+	rootEnd = (off_t) DOWNLINK_GET_DISK_OFF(header.rootDownlink);
+	if (OCompressIsValid(compress))
+		rootEnd = rootEnd * ORIOLEDB_COMP_BLCKSZ + 1;
+	else
+		rootEnd = (rootEnd + 1) * ORIOLEDB_BLCKSZ;
+
+	for (segno = 0; (off_t) segno * ORIOLEDB_SEGMENT_SIZE < rootEnd; segno++)
+	{
+		off_t		length = Min(rootEnd - (off_t) segno * ORIOLEDB_SEGMENT_SIZE,
+								 ORIOLEDB_SEGMENT_SIZE);
+		struct stat st;
+		int			rc;
+
+		filename = btree_filename(key, segno, 0);
+		rc = stat(filename, &st);
+		pfree(filename);
+		if (rc != 0 || st.st_size < length)
+			return false;
+	}
+
+	return true;
+}
+
 /* TODO: move this method ? */
 bool
 tbl_data_exists(ORelOids *oids)
