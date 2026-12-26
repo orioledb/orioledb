@@ -51,6 +51,7 @@
 #include "storage/lmgr.h"
 #include "storage/md.h"
 #include "storage/proc.h"
+#include "tcop/tcopprot.h"
 #include "utils/memutils.h"
 #include "utils/tuplestore.h"
 #include "btree/iterator.h"
@@ -3683,6 +3684,10 @@ undo_xact_callback(XactEvent event, void *arg)
 	XLogRecPtr	flushPos;
 	LogicalXidCtx logicalXidContext;
 
+	/* An error has likely left frames below, see the macro */
+	if (event == XACT_EVENT_ABORT)
+		ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
+
 	/* elog(LOG, "UNDO XACT CALLBACK"); */
 	isParallelWorker = (MyProc->lockGroupLeader != NULL &&
 						MyProc->lockGroupLeader != MyProc) ||
@@ -4241,6 +4246,9 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	TransactionId parentLogicalXid;
 	int			i;
 	LogicalXidCtx logicalXidContext;
+
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
 
 	/*
 	 * No subtransaction starts inside an autonomous transaction.  The
