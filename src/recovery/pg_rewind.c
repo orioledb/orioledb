@@ -2386,3 +2386,650 @@ static OXid rewind_keys_xid_floor = InvalidOXid;
 
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_keys);
 PG_FUNCTION_INFO_V1(orioledb_pg_rewind_divergence_timeline);
+
+static void
+rewind_keys_path(char *path, int worker_id, const char *suffix)
+{
+	snprintf(path, MAXPGPATH, REWIND_KEYS_FILE_FORMAT, worker_id, suffix);
+}
+
+/* Gives up the keys of this process: they will not be logged */
+static void
+rewind_keys_fail(const char *what, const char *path)
+{
+	char		failed_path[MAXPGPATH];
+	int			fd;
+
+	ereport(WARNING,
+			(errcode_for_file_access(),
+			 errmsg("could not %s rewind keys file \"%s\": %m", what, path),
+			 errdetail("pg_rewind will not be able to rewind the old primary "
+					   "of this promotion.")));
+	rewind_keys_failed = true;
+	rewind_keys_capturing = false;
+	if (rewind_keys_fd >= 0)
+		(void) CloseTransientFile(rewind_keys_fd);
+	rewind_keys_fd = -1;
+
+	rewind_keys_path(failed_path, rewind_keys_worker_id, "failed");
+	fd = OpenTransientFile(failed_path, O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
+	if (fd >= 0)
+		(void) CloseTransientFile(fd);
+}
+
+/* Writes the buffered keys to the file of this process */
+static void
+rewind_keys_flush(void)
+{
+	char		path[MAXPGPATH];
+	uint64		offset = 0;
+
+	if (rewind_keys_failed || rewind_keys == NULL || rewind_keys->len == 0)
+		return;
+
+	rewind_keys_path(path, rewind_keys_worker_id, "tmp");
+#ifdef IS_DEV
+	if (unlikely(debug_rewind_keys_fail))
+	{
+		errno = ENOSPC;
+		rewind_keys_fail("write", path);
+		return;
+	}
+#endif
+	if (rewind_keys_fd < 0)
+	{
+		rewind_keys_fd = OpenTransientFile(path,
+										   O_WRONLY | O_CREAT | O_TRUNC | PG_BINARY);
+		if (rewind_keys_fd < 0)
+		{
+			rewind_keys_fail("create", path);
+			return;
+		}
+	}
+	while (offset < rewind_keys->len)
+	{
+		ssize_t		written = write(rewind_keys_fd, rewind_keys->data + offset,
+									rewind_keys->len - offset);
+
+		if (written < 0 && errno == EINTR)
+			continue;
+		if (written <= 0)
+		{
+			if (written == 0)
+				errno = ENOSPC;
+			rewind_keys_fail("write", path);
+			return;
+		}
+		offset += written;
+	}
+	resetStringInfo(rewind_keys);
+}
+
+/*
+ * Called by each recovery process before it rolls back the transactions in
+ * progress at the end of recovery.  Only a promotion captures the keys: its
+ * switchpoint is set.
+ */
+void
+rewind_keys_start(int worker_id)
+{
+	rewind_keys_capturing =
+		XLogRecPtrIsValid(pg_atomic_read_u64(recovery_rewind_keys_switchpoint));
+	rewind_keys_worker_id = worker_id;
+	rewind_keys_failed = false;
+}
+
+void
+rewind_keys_capture(BTreeDescr *desc, BTreeOperationType action, OTuple tuple,
+					bool isKey, OXid oxid)
+{
+	OIndexType	type = desc->type;
+	ORelOids	oids = desc->oids;
+	OTuple		key = tuple;
+	uint8		key_action = 0;
+	bool		key_allocated = false;
+	int			len;
+	MemoryContext oldcxt;
+
+	if (action == BTreeOperationLock)
+		return;
+	if (action != BTreeOperationInsert &&
+		action != BTreeOperationUpdate &&
+		action != BTreeOperationDelete)
+		elog(ERROR, "unsupported undo action %d in rewind key capture", action);
+
+	/* System trees are logged under their own oids.  */
+	if (!IS_SYS_TREE_OIDS(oids))
+	{
+		/*
+		 * Record only the rows of the trees whose changes go to WAL, and name
+		 * their trees as WAL does, so pg_rewind takes these keys like the
+		 * ones it finds in WAL.  The primary index is logged as table rows.
+		 * TOAST and bridge index rows have records of their own, under their
+		 * own oids, so the rewind needs their keys too.  Secondary index rows
+		 * are not logged at all: apply_tbl_modify_record() updates them with
+		 * the table row.
+		 */
+		if (type == oIndexPrimary)
+		{
+			oids = ((OIndexDescr *) desc->arg)->tableOids;
+			type = oIndexInvalid;
+		}
+		else if (type != oIndexToast && type != oIndexBridge)
+			return;
+	}
+
+	/*
+	 * A full update undo record keeps the whole old tuple; the others,
+	 * including an update difference record, keep the key.
+	 */
+	if (!isKey)
+		key = o_btree_tuple_make_key(desc, tuple, NULL, true, &key_allocated);
+	len = o_btree_len(desc, key, OKeyLength);
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	if (rewind_keys == NULL)
+		rewind_keys = makeStringInfo();
+	appendHton64StringInfo(rewind_keys, oxid);
+	appendHton32StringInfo(rewind_keys, (uint32) type);
+	appendHton32StringInfo(rewind_keys, oids.datoid);
+	appendHton32StringInfo(rewind_keys, oids.reloid);
+	appendHton32StringInfo(rewind_keys, oids.relnode);
+	appendHton32StringInfo(rewind_keys, oids.spcoid);
+	if (action == BTreeOperationDelete)
+		key_action = REWIND_PROMOTION_KEY_DELETED;
+	else if (action == BTreeOperationInsert && type == oIndexInvalid &&
+			 !IS_SYS_TREE_OIDS(oids))
+		key_action = REWIND_PROMOTION_KEY_INSERTED;
+	appendStringInfoChar(rewind_keys, key_action);
+	appendStringInfoChar(rewind_keys, (char) key.formatFlags);
+	appendHton32StringInfo(rewind_keys, (uint32) len);
+	appendBinaryStringInfoNT(rewind_keys, key.data, len);
+	MemoryContextSwitchTo(oldcxt);
+
+	if (key_allocated)
+		pfree(key.data);
+
+	if (rewind_keys->len >= REWIND_KEYS_BUFFER_SIZE)
+		rewind_keys_flush();
+}
+
+/* Removes the rewind keys files of the data dir.  */
+void
+rewind_keys_remove_parts(void)
+{
+	DIR		   *dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	struct dirent *de;
+
+	while ((de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		char		path[MAXPGPATH];
+
+		if (strncmp(de->d_name, "pg_rewind_keys.", 15) != 0)
+			continue;
+		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", de->d_name);
+		if (unlink(path) < 0 && errno != ENOENT)
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not remove rewind keys file \"%s\": %m", path)));
+	}
+	FreeDir(dir);
+}
+
+/*
+ * Called by each recovery process at the end of its undo: completes its file
+ * of keys.  It is read at the same start by the startup process: no need to
+ * sync.
+ */
+void
+rewind_keys_finish_process(int worker_id)
+{
+	char		tmp_path[MAXPGPATH];
+	char		part_path[MAXPGPATH];
+
+	if (!rewind_keys_capturing && !rewind_keys_failed)
+		return;
+	rewind_keys_capturing = false;
+	Assert(worker_id == rewind_keys_worker_id);
+
+	rewind_keys_flush();
+	if (rewind_keys != NULL)
+	{
+		pfree(rewind_keys->data);
+		pfree(rewind_keys);
+		rewind_keys = NULL;
+	}
+	if (rewind_keys_failed || rewind_keys_fd < 0)
+		return;
+
+	rewind_keys_path(tmp_path, worker_id, "tmp");
+	rewind_keys_path(part_path, worker_id, "part");
+	if (CloseTransientFile(rewind_keys_fd) != 0)
+	{
+		rewind_keys_fd = -1;
+		rewind_keys_fail("close", tmp_path);
+		return;
+	}
+	rewind_keys_fd = -1;
+	if (rename(tmp_path, part_path) != 0)
+		rewind_keys_fail("rename", tmp_path);
+}
+
+/*
+ * Called by the startup process after all the recovery processes finished.
+ * Their keys stay in their files until rewind_keys_save() can log them.  The
+ * switchpoint is the end of recovery.
+ */
+void
+rewind_keys_captured_all(XLogRecPtr switchpoint, OXid xid_floor)
+{
+	rewind_keys_switchpoint = switchpoint;
+	rewind_keys_xid_floor = xid_floor;
+	rewind_keys_captured = true;
+
+	STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_CAPTURE, NULL);
+}
+
+static XLogRecPtr
+log_rewind_keys_record(XLogRecPtr switchpoint, uint16 flags,
+					   const char *data, uint32 len)
+{
+	XLogRecPtr	lsn;
+	StringInfoData header;
+
+	initStringInfo(&header);
+	appendHton16StringInfo(&header, REWIND_KEYS_WAL_VERSION);
+	appendHton16StringInfo(&header, flags);
+	appendHton64StringInfo(&header, switchpoint);
+	appendHton32StringInfo(&header, len);
+	appendHton64StringInfo(&header, rewind_keys_xid_floor);
+	Assert(header.len == REWIND_KEYS_WAL_HEADER_SIZE);
+
+	XLogBeginInsert();
+	XLogRegisterData(header.data, header.len);
+	if (len > 0)
+		XLogRegisterData((char *) data, len);
+	lsn = XLogInsert(ORIOLEDB_RMGR_ID, ORIOLEDB_XLOG_REWIND_KEYS);
+	pfree(header.data);
+	return lsn;
+}
+
+/* Reads exactly len bytes, or warns and returns false */
+static bool
+rewind_keys_read(int fd, char *buf, size_t len, const char *path, bool *eof)
+{
+	size_t		offset = 0;
+
+	*eof = false;
+	while (offset < len)
+	{
+		ssize_t		done = read(fd, buf + offset, len - offset);
+
+		if (done < 0 && errno == EINTR)
+			continue;
+		if (done == 0 && offset == 0)
+		{
+			*eof = true;
+			return false;
+		}
+		if (done <= 0)
+		{
+			if (done == 0)
+				ereport(WARNING,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("rewind keys file \"%s\" is truncated", path)));
+			else
+				ereport(WARNING,
+						(errcode_for_file_access(),
+						 errmsg("could not read rewind keys file \"%s\": %m", path)));
+			return false;
+		}
+		offset += done;
+	}
+	return true;
+}
+
+/*
+ * Logs the entries of the keys files as ORIOLEDB_XLOG_REWIND_KEYS records of
+ * whole entries, and flushes them.  The first record has REWIND_KEYS_FIRST,
+ * the last one REWIND_KEYS_LAST.  There is at least one record, even for no
+ * keys, so pg_rewind can tell this promotion from the one without the keys.
+ * Returns false if a file could not be read: the set has no last record.
+ */
+static bool
+log_rewind_keys(XLogRecPtr switchpoint)
+{
+	DIR		   *dir;
+	struct dirent *de;
+	StringInfoData chunk;
+	uint16		flags = REWIND_KEYS_FIRST;
+	bool		ok = true;
+	XLogRecPtr	lsn = InvalidXLogRecPtr;
+
+	initStringInfo(&chunk);
+	dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	while (ok && (de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		int			worker_id;
+		char		stop;
+		char		path[MAXPGPATH];
+		int			fd;
+
+		if (sscanf(de->d_name, "pg_rewind_keys.%d.part%c", &worker_id,
+				   &stop) != 1)
+			continue;
+		snprintf(path, sizeof(path), ORIOLEDB_DATA_DIR "/%s", de->d_name);
+		fd = OpenTransientFile(path, O_RDONLY | PG_BINARY);
+		if (fd < 0)
+		{
+			ereport(WARNING,
+					(errcode_for_file_access(),
+					 errmsg("could not open rewind keys file \"%s\": %m", path)));
+			ok = false;
+			break;
+		}
+		while (true)
+		{
+			char		header[REWIND_KEY_ENTRY_HEADER_SIZE];
+			uint32		key_len;
+			bool		eof;
+
+			if (!rewind_keys_read(fd, header, sizeof(header), path, &eof))
+			{
+				ok = eof;
+				break;
+			}
+			memcpy(&key_len, header + sizeof(header) - sizeof(uint32),
+				   sizeof(key_len));
+			key_len = pg_ntoh32(key_len);
+			if (key_len == 0 || key_len > O_BTREE_MAX_TUPLE_SIZE)
+			{
+				ereport(WARNING,
+						(errcode(ERRCODE_DATA_CORRUPTED),
+						 errmsg("invalid key length %u in rewind keys file \"%s\"",
+								key_len, path)));
+				ok = false;
+				break;
+			}
+
+			/* Log the full chunk now that another entry follows it */
+			if (chunk.len >= REWIND_KEYS_WAL_CHUNK)
+			{
+				lsn = log_rewind_keys_record(switchpoint, flags, chunk.data,
+											 chunk.len);
+				flags = 0;
+				resetStringInfo(&chunk);
+			}
+			appendBinaryStringInfoNT(&chunk, header, sizeof(header));
+			enlargeStringInfo(&chunk, key_len);
+			if (!rewind_keys_read(fd, chunk.data + chunk.len, key_len, path,
+								  &eof))
+			{
+				if (eof)
+					ereport(WARNING,
+							(errcode(ERRCODE_DATA_CORRUPTED),
+							 errmsg("rewind keys file \"%s\" is truncated", path)));
+				ok = false;
+				break;
+			}
+			chunk.len += key_len;
+		}
+		(void) CloseTransientFile(fd);
+	}
+	FreeDir(dir);
+
+	if (ok)
+		lsn = log_rewind_keys_record(switchpoint, flags | REWIND_KEYS_LAST,
+									 chunk.data, chunk.len);
+	pfree(chunk.data);
+	if (XLogRecPtrIsValid(lsn))
+		XLogFlush(lsn);
+	return ok;
+}
+
+/* Whether a recovery process left a ".failed" or an unfinished file */
+static bool
+rewind_keys_any_failed(void)
+{
+	DIR		   *dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	struct dirent *de;
+	bool		failed = false;
+
+	while (!failed && (de = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		size_t		len = strlen(de->d_name);
+
+		if (strncmp(de->d_name, "pg_rewind_keys.", 15) != 0)
+			continue;
+		failed = (len > 7 && strcmp(de->d_name + len - 7, ".failed") == 0) ||
+			(len > 4 && strcmp(de->d_name + len - 4, ".tmp") == 0);
+	}
+	FreeDir(dir);
+	return failed;
+}
+
+/*
+ * Called by the startup process at the end of recovery, when WAL insertion
+ * is allowed.  The end of archive recovery is a promotion, so log the keys
+ * its recovery processes captured.
+ */
+void
+rewind_keys_save(XLogRecPtr switchpoint)
+{
+	if (rewind_keys_captured || ArchiveRecoveryRequested)
+	{
+		if (rewind_keys_captured && rewind_keys_switchpoint != switchpoint)
+			ereport(WARNING,
+					(errcode(ERRCODE_DATA_CORRUPTED),
+					 errmsg("rewind keys switchpoint %X/%X differs from the end of "
+							"recovery %X/%X, the keys are not logged",
+							LSN_FORMAT_ARGS(rewind_keys_switchpoint),
+							LSN_FORMAT_ARGS(switchpoint))));
+		else if (rewind_keys_any_failed())
+			ereport(WARNING,
+					(errmsg("rewind keys of the promotion at %X/%X are incomplete, "
+							"they are not logged",
+							LSN_FORMAT_ARGS(switchpoint)),
+					 errdetail("pg_rewind will not be able to rewind the old primary "
+							   "of this promotion.")));
+		else
+		{
+			/*
+			 * Recovery that replayed no records at all never ran
+			 * rewind_keys_captured_all(), but it still forks a timeline: it
+			 * has no keys, and no files.  Nor did it move the horizon the
+			 * control file gave, which is the OXid floor then.
+			 */
+			if (!rewind_keys_captured)
+				rewind_keys_xid_floor = pg_atomic_read_u64(&xid_meta->globalXmin);
+			STOPEVENT(STOPEVENT_PG_REWIND_KEYS_BEFORE_WAL_FLUSH, NULL);
+			if (log_rewind_keys(switchpoint))
+				STOPEVENT(STOPEVENT_PG_REWIND_KEYS_AFTER_WAL_FLUSH, NULL);
+		}
+	}
+	rewind_keys_captured = false;
+
+	/* The logged files, or the ones a crashed start left */
+	rewind_keys_remove_parts();
+}
+
+/*
+ * Returns the timeline of this server that begins at switchpoint, or NULL if
+ * none does.  pg_rewind reads the promotion's keys from that timeline's WAL
+ * in the archive when this server has recycled it.
+ */
+Datum
+orioledb_pg_rewind_divergence_timeline(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	switchpoint = PG_GETARG_LSN(0);
+	TimeLineID	tli;
+	List	   *history;
+	ListCell   *lc;
+	TimeLineID	result = 0;
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&tli);
+	else
+		tli = GetWALInsertionTimeLine();
+	history = readTimeLineHistory(tli);
+	foreach(lc, history)
+	{
+		TimeLineHistoryEntry *entry = (TimeLineHistoryEntry *) lfirst(lc);
+
+		if (entry->begin == switchpoint)
+			result = entry->tli;
+	}
+	list_free_deep(history);
+	if (result == 0)
+		PG_RETURN_NULL();
+	PG_RETURN_INT64((int64) result);
+}
+
+/*
+ * Reads the keys the promotion that forked at switchpoint logged, for the
+ * source of pg_rewind.  Returns no rows if this server is not on a timeline
+ * forked at the switchpoint, so it did not promote there: pg_rewind looks
+ * for the keys at the other side then. Otherwise returns each payload, or
+ * the whole record including the promotion's OXid floor for pg_rewind.
+ */
+Datum
+orioledb_pg_rewind_divergence_keys(PG_FUNCTION_ARGS)
+{
+	XLogRecPtr	switchpoint = PG_GETARG_LSN(0);
+	bool		include_header = PG_GETARG_BOOL(1);
+	TimeLineID	tli;
+	List	   *history;
+	ListCell   *lc;
+	bool		forked = false;
+	XLogReaderState *reader;
+	ReadLocalXLogPageNoWaitPrivate *private_data;
+	bool		complete = false;
+	ReturnSetInfo *rsinfo;
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+
+	if (RecoveryInProgress())
+		(void) GetXLogReplayRecPtr(&tli);
+	else
+		tli = GetWALInsertionTimeLine();
+	history = readTimeLineHistory(tli);
+	foreach(lc, history)
+	{
+		if (((TimeLineHistoryEntry *) lfirst(lc))->end == switchpoint)
+			forked = true;
+	}
+	list_free_deep(history);
+	if (!forked)
+		return (Datum) 0;
+
+	private_data = (ReadLocalXLogPageNoWaitPrivate *)
+		palloc0(sizeof(ReadLocalXLogPageNoWaitPrivate));
+	reader = XLogReaderAllocate(wal_segment_size, NULL,
+								XL_ROUTINE(.page_read = &read_local_xlog_page_no_wait,
+										   .segment_open = &wal_segment_open,
+										   .segment_close = &wal_segment_close),
+								private_data);
+	if (reader == NULL)
+		ereport(ERROR, (errcode(ERRCODE_OUT_OF_MEMORY),
+						errmsg("out of memory")));
+	XLogBeginRead(reader, switchpoint);
+
+	while (!complete)
+	{
+		char	   *errormsg;
+		XLogRecord *record;
+		const char *rec;
+		uint16		version;
+		uint16		flags;
+		uint32		payload_len;
+		uint32		result_len;
+		XLogRecPtr	rec_switchpoint;
+		bytea	   *payload;
+		Datum		value;
+		bool		isnull = false;
+
+		CHECK_FOR_INTERRUPTS();
+		record = XLogReadRecord(reader, &errormsg);
+		if (record == NULL)
+			break;
+		if (XLogRecGetRmid(reader) != ORIOLEDB_RMGR_ID ||
+			(XLogRecGetInfo(reader) & ~XLR_INFO_MASK) != ORIOLEDB_XLOG_REWIND_KEYS)
+			continue;
+
+		rec = XLogRecGetData(reader);
+		/* The switchpoint is at the same offset in earlier versions. */
+		if (XLogRecGetDataLen(reader) < 12)
+			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("truncated OrioleDB rewind keys WAL record at %X/%X",
+								   LSN_FORMAT_ARGS(reader->ReadRecPtr))));
+		memcpy(&version, rec, sizeof(version));
+		memcpy(&flags, rec + 2, sizeof(flags));
+		memcpy(&rec_switchpoint, rec + 4, sizeof(rec_switchpoint));
+		rec_switchpoint = pg_ntoh64(rec_switchpoint);
+		if (rec_switchpoint != switchpoint)
+			continue;
+		if (XLogRecGetDataLen(reader) < REWIND_KEYS_WAL_HEADER_SIZE ||
+			pg_ntoh16(version) != REWIND_KEYS_WAL_VERSION)
+			ereport(ERROR,
+					(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
+					 errmsg("OrioleDB rewind keys lack the OXid floor of the promotion at %X/%X",
+							LSN_FORMAT_ARGS(switchpoint))));
+		memcpy(&payload_len, rec + 12, sizeof(payload_len));
+		flags = pg_ntoh16(flags);
+		payload_len = pg_ntoh32(payload_len);
+		if (payload_len != XLogRecGetDataLen(reader) - REWIND_KEYS_WAL_HEADER_SIZE)
+			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid OrioleDB rewind keys WAL record at %X/%X",
+								   LSN_FORMAT_ARGS(reader->ReadRecPtr))));
+
+		/*
+		 * A set starts at its first record.  A failure or a crash between the
+		 * records leaves it without the last one, and nothing logs it again:
+		 * no keys.
+		 */
+		if (flags & REWIND_KEYS_FIRST)
+			tuplestore_clear(rsinfo->setResult);
+		result_len = include_header ? XLogRecGetDataLen(reader) : payload_len;
+		payload = (bytea *) palloc(VARHDRSZ + result_len);
+		SET_VARSIZE(payload, VARHDRSZ + result_len);
+		memcpy(VARDATA(payload), include_header ? rec : rec + REWIND_KEYS_WAL_HEADER_SIZE,
+			   result_len);
+		value = PointerGetDatum(payload);
+		tuplestore_putvalues(rsinfo->setResult, rsinfo->setDesc, &value,
+							 &isnull);
+		pfree(payload);
+		complete = (flags & REWIND_KEYS_LAST) != 0;
+	}
+	XLogReaderFree(reader);
+	if (!complete)
+		ereport(ERROR,
+				(errcode(ERRCODE_DATA_CORRUPTED),
+				 errmsg("no complete OrioleDB rewind keys of the promotion at %X/%X in WAL",
+						LSN_FORMAT_ARGS(switchpoint))));
+
+	return (Datum) 0;
+}
+
+void
+rewind_keys_desc(StringInfo buf, XLogReaderState *record)
+{
+	const char *rec = XLogRecGetData(record);
+	uint16		flags;
+	XLogRecPtr	switchpoint;
+
+	if (XLogRecGetDataLen(record) < REWIND_KEYS_WAL_HEADER_SIZE)
+	{
+		appendStringInfoString(buf, "truncated rewind keys");
+		return;
+	}
+	memcpy(&flags, rec + 2, sizeof(flags));
+	memcpy(&switchpoint, rec + 4, sizeof(switchpoint));
+	flags = pg_ntoh16(flags);
+	switchpoint = pg_ntoh64(switchpoint);
+	appendStringInfo(buf, "rewind keys of the promotion at %X/%X: %u bytes%s%s",
+					 LSN_FORMAT_ARGS(switchpoint),
+					 (unsigned) (XLogRecGetDataLen(record) - REWIND_KEYS_WAL_HEADER_SIZE),
+					 (flags & REWIND_KEYS_FIRST) ? ", first" : "",
+					 (flags & REWIND_KEYS_LAST) ? ", last" : "");
+}
