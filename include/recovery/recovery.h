@@ -71,6 +71,8 @@ extern void recovery_cleanup_old_files(uint32 max_chkp_num,
 									   bool before_recovery);
 
 extern void recovery_load_state_from_file(int worker_id, uint32 chkpnum, bool shutdown);
+extern void recovery_main_before_checkpoint_wait(void);
+extern void recovery_main_after_checkpoint_wait(void);
 extern bool check_recovery_workers_finished(void);
 
 #endif							/* __RECOVERY_H__ */

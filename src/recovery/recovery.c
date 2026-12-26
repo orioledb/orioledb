@@ -4312,6 +4312,34 @@ recovery_on_proc_exit(int code, Datum arg)
 	pg_atomic_test_set_flag(&worker_ptrs[worker_id].hasTempFile);
 }
 
+/*
+ * A restartpoint waits for the startup process's in-progress transactions,
+ * so while the startup process itself waits for a checkpoint, hand them over
+ * in a file, as on exit.  No restartpoint still reads the file when the flag
+ * is cleared: the wait ends only once a checkpoint requested after it has
+ * completed.
+ */
+void
+recovery_main_before_checkpoint_wait(void)
+{
+	if (!AmStartupProcess() || recovery_xid_state_hash == NULL)
+		return;
+
+	save_state_to_file(-1);
+	/* wait_recovery_undo_loc_flushed() relies on this order */
+	pg_write_barrier();
+	pg_atomic_test_set_flag(&recovery_undo_loc_flush->mainHasTempFile);
+}
+
+void
+recovery_main_after_checkpoint_wait(void)
+{
+	if (!AmStartupProcess() || recovery_xid_state_hash == NULL)
+		return;
+
+	pg_atomic_clear_flag(&recovery_undo_loc_flush->mainHasTempFile);
+}
+
 static void
 o_handle_startup_proc_interrupts_hook(void)
 {

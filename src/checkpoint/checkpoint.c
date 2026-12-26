@@ -1288,14 +1288,13 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 
 		/*
 		 * The startup process answers by itself while it runs, and leaves a
-		 * file when it exits.  Check the flag before the number: the startup
-		 * process sets the flag after its last answer, so a set flag with an
-		 * old number means it exited without answering this request.
+		 * file when it exits or waits for a checkpoint itself
+		 * (o_checkpoint_before_database_copy()).  Check the flag before the
+		 * number: the startup process sets the flag after its last answer, so
+		 * a set flag with an old number means it can't answer this request.
 		 *
-		 * Only single-process recovery waits for a running startup process.
-		 * Otherwise the startup process may itself wait for this restartpoint
-		 * (o_checkpoint_before_database_copy()), so the workers' answers are
-		 * enough.
+		 * Wait for a running startup process even with recovery workers: it
+		 * holds undo stacks they don't, e.g. those read_xids() gave it.
 		 */
 		if (!main_temp_file_loaded)
 		{
@@ -1311,7 +1310,7 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 					recovery_load_state_from_file(-1, chkpnum, shutdown);
 					main_temp_file_loaded = true;
 				}
-				else if (*recovery_single_process)
+				else
 					all_done = false;
 			}
 		}
@@ -1348,6 +1347,12 @@ wait_recovery_undo_loc_flushed(uint32 chkpnum, bool shutdown)
 		 * because the caller has already released oXidQueueLock.
 		 */
 		CHECK_FOR_INTERRUPTS();
+
+		/*
+		 * The startup process may wait for room in the sync request queue
+		 * (RegisterSyncRequest()), which only the checkpointer empties.
+		 */
+		AbsorbSyncRequests();
 
 		WakeupRecovery();
 		pg_usleep(10000L);
@@ -2404,7 +2409,9 @@ o_perform_checkpoint_guts(int flags)
 void
 o_checkpoint_before_database_copy(void)
 {
+	recovery_main_before_checkpoint_wait();
 	RequestCheckpoint(CHECKPOINT_IMMEDIATE | CHECKPOINT_FORCE | CHECKPOINT_WAIT);
+	recovery_main_after_checkpoint_wait();
 }
 
 static void
