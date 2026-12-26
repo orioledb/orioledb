@@ -1511,3 +1511,241 @@ finish_definition_trees_before(RewindOutput *out, ORelOids *oids)
 		finish_definition_tree(out, num);
 	}
 }
+
+/*
+ * Tells the plugin the lengths of the primary index leaf fields of a table
+ * version: it needs them to walk the fields of a WAL_REC_UPDATE_PARTIAL
+ * payload, see src/recovery/wal_partial.c.  NULL if this server has no such
+ * version of the table, or the table gets no such records.
+ */
+Datum
+orioledb_pg_rewind_leaf_attlens(PG_FUNCTION_ARGS)
+{
+	ORelOids	oids;
+	OTableFetchContext ctx = {.snapshot = &o_non_deleted_snapshot};
+	OTable	   *table;
+	Datum	   *lens;
+	int			i;
+
+	oids.datoid = PG_GETARG_OID(0);
+	oids.reloid = PG_GETARG_OID(1);
+	oids.relnode = PG_GETARG_OID(2);
+	oids.spcoid = PG_GETARG_OID(3);
+	ctx.version = (uint32) PG_GETARG_INT32(4);
+
+	if (IS_SYS_TREE_OIDS(oids))
+		PG_RETURN_NULL();
+	table = o_tables_get_extended(oids, ctx);
+	if (table == NULL)
+		PG_RETURN_NULL();
+	/* the leaf fields are the table's columns unless these add one */
+	if (table->version != ctx.version || !table->has_primary ||
+		table->index_bridging)
+	{
+		o_table_free(table);
+		PG_RETURN_NULL();
+	}
+
+	lens = palloc(sizeof(Datum) * table->nfields);
+	for (i = 0; i < table->nfields; i++)
+		lens[i] = Int16GetDatum(table->fields[i].typlen);
+	i = table->nfields;
+	o_table_free(table);
+	PG_RETURN_ARRAYTYPE_P(construct_array_builtin(lens, i, INT2OID));
+}
+
+/*
+ * Takes a row of the target's keys: the keys of a tree, which may take
+ * several consecutive rows.  Nothing the plugin sends is trusted.
+ *
+ * The rows of REWIND_CHECK_OXIDS_TYPE come first and are not kept: they name
+ * the transactions that must have finished here, see
+ * check_rewind_source_oxids().
+ */
+Datum
+orioledb_pg_rewind_add_keys(PG_FUNCTION_ARGS)
+{
+	RewindKeysRow row = {0};
+	bytea	   *keys = PG_GETARG_BYTEA_PP(6);
+
+	row.ix_type = PG_GETARG_INT32(0);
+	row.oids.datoid = PG_GETARG_OID(1);
+	row.oids.reloid = PG_GETARG_OID(2);
+	row.oids.relnode = PG_GETARG_OID(3);
+	row.oids.spcoid = PG_GETARG_OID(4);
+	row.nkeys = PG_GETARG_INT32(5);
+	row.len = VARSIZE_ANY_EXHDR(keys);
+
+	if (row.ix_type == REWIND_CHECK_OXIDS_TYPE)
+	{
+		if (rewind_target_keys_size > 0)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("OrioleDB rewind transaction list must precede tree keys")));
+		check_rewind_source_oxids(row.nkeys, VARDATA_ANY(keys), row.len);
+		PG_RETURN_VOID();
+	}
+	if (row.ix_type == REWIND_TARGET_TREES_TYPE)
+	{
+		if (rewind_target_keys_size > 0)
+			ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+							errmsg("OrioleDB rewind target tree list must precede tree keys")));
+		add_rewind_target_trees(row.nkeys, VARDATA_ANY(keys), row.len);
+		PG_RETURN_VOID();
+	}
+
+	if (row.ix_type < oIndexInvalid || row.ix_type > oIndexExclusion)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid tree type %d in the target's keys",
+							   row.ix_type)));
+	if (IS_SYS_TREE_OIDS(row.oids) &&
+		(row.oids.relnode < 1 || row.oids.relnode > SYS_TREES_NUM ||
+		 sys_tree_get_storage_type(row.oids.relnode) != BTreeStoragePersistence))
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid system tree %u in the target's keys",
+							   row.oids.relnode)));
+	if (row.nkeys <= 0)
+		ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+						errmsg("invalid number of keys %d in the target's keys",
+							   row.nkeys)));
+
+	if (rewind_target_keys < 0)
+	{
+		PrepareTempTablespaces();
+		rewind_target_keys = OpenTemporaryFile(true);
+		rewind_target_keys_size = 0;
+	}
+	write_target_keys((Pointer) &row, sizeof(row));
+	write_target_keys(VARDATA_ANY(keys), row.len);
+	PG_RETURN_VOID();
+}
+
+/*
+ * Returns the source's version of the rows the target's keys name, as pieces
+ * of one stream, see finish_tree().  The keys are what the session sent with
+ * orioledb_pg_rewind_add_keys(); they are gone once this returns.
+ */
+Datum
+orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
+{
+	RewindOutput out;
+	TreeKeys	tree = {0};
+	MemoryContext tree_cxt;
+	MemoryContext row_cxt;
+	MemoryContext oldcxt;
+	HASHCTL		ctl;
+	HTAB	   *done;
+	off_t		offset = 0;
+
+	InitMaterializedSRF(fcinfo, MAT_SRF_USE_EXPECTED_DESC);
+	out.rsinfo = (ReturnSetInfo *) fcinfo->resultinfo;
+	initStringInfo(&out.buf);
+
+	/* The trees already processed: the rows of a tree must be consecutive */
+	memset(&ctl, 0, sizeof(ctl));
+	ctl.keysize = offsetof(TreeKeys, keys);
+	ctl.entrysize = sizeof(TreeKeys);
+	ctl.hcxt = CurrentMemoryContext;
+	done = hash_create("orioledb rewind trees", 256, &ctl,
+					   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+
+	tree_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									 "orioledb rewind tree keys",
+									 ALLOCSET_DEFAULT_SIZES);
+	/* The keys of a row are read before the tree before them is processed */
+	row_cxt = AllocSetContextCreate(CurrentMemoryContext,
+									"orioledb rewind keys row",
+									ALLOCSET_DEFAULT_SIZES);
+	oldcxt = MemoryContextSwitchTo(tree_cxt);
+
+	PG_TRY();
+	{
+		check_rewind_source_definitions();
+		rewind_defs_start(oldcxt);
+		while (true)
+		{
+			RewindKeysRow row = {0};
+			Pointer		keys = NULL;
+			bool		has_row;
+
+			CHECK_FOR_INTERRUPTS();
+			MemoryContextReset(row_cxt);
+			MemoryContextSwitchTo(row_cxt);
+			has_row = read_target_keys_row(&offset, &row, &keys);
+			MemoryContextSwitchTo(tree_cxt);
+
+			if (tree.started &&
+				(!has_row || row.ix_type != tree.ix_type ||
+				 !ORelOidsIsEqual(row.oids, tree.oids)))
+			{
+				bool		found;
+
+				(void) hash_search(done, &tree, HASH_ENTER, &found);
+				finish_tree(&out, &tree);
+				MemoryContextReset(tree_cxt);
+				memset(&tree, 0, sizeof(tree));
+			}
+			if (!tree.started)
+				finish_definition_trees_before(&out, has_row ? &row.oids : NULL);
+			if (!has_row)
+				break;
+
+			if (!tree.started)
+			{
+				TreeKeys	probe = {0};
+
+				probe.oids = row.oids;
+				probe.ix_type = row.ix_type;
+				if (hash_search(done, &probe, HASH_FIND, NULL) != NULL)
+					ereport(ERROR, (errcode(ERRCODE_INVALID_PARAMETER_VALUE),
+									errmsg("the keys of tree (%u, %u, %u) are not consecutive",
+										   row.oids.datoid, row.oids.reloid,
+										   row.oids.relnode)));
+				tree.oids = row.oids;
+				tree.ix_type = row.ix_type;
+				start_tree(&out, &tree);
+			}
+			add_tree_row(&tree, row.nkeys, keys, row.len);
+		}
+	}
+	PG_FINALLY();
+	{
+		close_target_keys();
+		if (rewind_target_trees)
+			hash_destroy(rewind_target_trees);
+		rewind_target_trees = NULL;
+	}
+	PG_END_TRY();
+	MemoryContextSwitchTo(oldcxt);
+	MemoryContextDelete(tree_cxt);
+	MemoryContextDelete(row_cxt);
+	hash_destroy(done);
+
+	rewind_output_flush(&out, true);
+	pfree(out.buf.data);
+	return (Datum) 0;
+}
+
+#define REWIND_OXID 0
+
+/*
+ * The rows are applied under REWIND_OXID, and the transaction is finished
+ * every so many rows: finishing synchronizes with the recovery workers.  A
+ * crash applies the whole file again, so nothing depends on the batches.
+ */
+#define REWIND_ROWS_PER_OXID 1024
+
+bool		rewind_rows_applying = false;
+static OXid rewind_xid_floor = InvalidOXid;
+static int	rewind_rows_in_oxid = 0;
+
+/*
+ * The deleted row the last delete of a table row met in the primary index
+ * while the first pass applied the rewind file, see rewind_take_deleted_row().
+ */
+static OTuple rewind_deleted_row = {0};
+
+/* Set when a delete of a table row could not tell what the row was */
+static bool rewind_old_row_unknown = false;
+
+/* Indexes whose old keys the current rewind row cannot supply. */
+static Bitmapset *rewind_old_indexes_unknown = NULL;
