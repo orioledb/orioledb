@@ -149,8 +149,8 @@ tts_orioledb_make_key(TupleTableSlot *slot, OTableDescr *descr)
 								attnum - 1 - ctid_off);
 			if (!slot->tts_isnull[attindex] && att->attlen < 0)
 			{
-				Assert(!VARATT_IS_EXTERNAL(slot->tts_values[attindex]));
-				Assert(!VARATT_IS_COMPRESSED(slot->tts_values[attindex]));
+				Assert(!VARATT_IS_EXTERNAL(DatumGetPointer(slot->tts_values[attindex])));
+				Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(slot->tts_values[attindex])));
 			}
 #endif
 			key[i] = slot->tts_values[attindex];
@@ -184,8 +184,8 @@ make_key_from_secondary_slot(TupleTableSlot *slot, OIndexDescr *idx, OTableDescr
 		att = TupleDescAttr(slot->tts_tupleDescriptor, pk_attnum - 1);
 		if (!slot->tts_isnull[attindex] && att->attlen < 0)
 		{
-			Assert(!VARATT_IS_EXTERNAL(slot->tts_values[attindex]));
-			Assert(!VARATT_IS_COMPRESSED(slot->tts_values[attindex]));
+			Assert(!VARATT_IS_EXTERNAL(DatumGetPointer(slot->tts_values[attindex])));
+			Assert(!VARATT_IS_COMPRESSED(DatumGetPointer(slot->tts_values[attindex])));
 		}
 #endif
 		key[i] = slot->tts_values[attindex];
@@ -218,7 +218,7 @@ alloc_to_toast_vfree_detoasted(TupleTableSlot *slot)
  * and null flags accordingly.
  */
 static void
-tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
+tts_orioledb_deform(TupleTableSlot *slot, int __natts)
 {
 	/*
 	 * Cast the generic TupleTableSlot to an OTableSlot for OrioleDB specific
@@ -693,6 +693,21 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 
 }
 
+static void
+tts_orioledb_getsomeattrs(TupleTableSlot *slot, int natts)
+{
+	tts_orioledb_deform(slot, natts);
+
+#if PG_VERSION_NUM >= 190000
+	/* Before PostgreSQL 19, it's up to slot_getsomeattrs_int() */
+	if (slot->tts_nvalid < natts)
+	{
+		slot_getmissingattrs(slot, slot->tts_nvalid, natts);
+		slot->tts_nvalid = natts;
+	}
+#endif
+}
+
 static Datum
 tts_orioledb_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 {
@@ -727,7 +742,7 @@ tts_orioledb_getsysattr(TupleTableSlot *slot, int attnum, bool *isnull)
 
 		if (!primary->primaryIsCtid)
 		{
-			tts_orioledb_getsomeattrs(slot, primary->maxTableAttnum - ctid_off);
+			tts_orioledb_deform(slot, primary->maxTableAttnum - ctid_off);
 			tts_orioledb_get_index_values(slot, primary, values, isnulls, false);
 		}
 		result = o_new_rowid(primary, slot, values, isnulls,
@@ -919,8 +934,8 @@ detoast_key_attrs(TupleTableSlot *slot, OTableDescr *descr)
 		 * every short key -- which shifted tuple sizes enough to alter
 		 * row-lock and serialization outcomes in the isolation suite.
 		 */
-		if (!VARATT_IS_COMPRESSED(slot->tts_values[attindex]) &&
-			!VARATT_IS_EXTERNAL(slot->tts_values[attindex]))
+		if (!VARATT_IS_COMPRESSED(DatumGetPointer(slot->tts_values[attindex])) &&
+			!VARATT_IS_EXTERNAL(DatumGetPointer(slot->tts_values[attindex])))
 			continue;
 
 		if (!oslot->vfree)
@@ -952,7 +967,7 @@ tts_orioledb_detoast(TupleTableSlot *slot)
 		Datum		tmp;
 
 		if (!slot->tts_isnull[i] && att->attlen == -1 &&
-			VARATT_IS_EXTENDED(slot->tts_values[i]))
+			VARATT_IS_EXTENDED(DatumGetPointer(slot->tts_values[i])))
 		{
 			MemoryContext mctx;
 
@@ -1043,6 +1058,7 @@ tts_orioledb_copy_heap_tuple(TupleTableSlot *slot)
 	result = heap_form_tuple(slot->tts_tupleDescriptor,
 							 slot->tts_values,
 							 slot->tts_isnull);
+	o_heap_tuple_clear_datum(result);
 
 	ItemPointerCopy(&slot->tts_tid, &result->t_self);
 
@@ -1238,7 +1254,7 @@ tts_orioledb_store_index_values(TupleTableSlot *slot, OTuple tuple,
 		!O_TUPLE_IS_NULL(oslot->tuple))
 		tts_orioledb_clear(slot);
 
-	/* See the fast path in tts_orioledb_getsomeattrs() */
+	/* See the fast path in tts_orioledb_deform() */
 	if ((tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
 		natts == idx->leafSpec.natts)
 	{
@@ -1352,7 +1368,7 @@ o_get_tbl_att(TupleTableSlot *slot, int attnum, bool primaryIsCtid,
 	value = slot->tts_values[i];
 
 	if (!*isnull && att->attlen < 0 &&
-		(VARATT_IS_EXTENDED(value) && (decompress || !VARATT_IS_COMPRESSED(value))))
+		(VARATT_IS_EXTENDED(DatumGetPointer(value)) && (decompress || !VARATT_IS_COMPRESSED(DatumGetPointer(value)))))
 	{
 		if (!oSlot->to_toast)
 			alloc_to_toast_vfree_detoasted(&oSlot->base);
@@ -1639,8 +1655,8 @@ tts_orioledb_toast(TupleTableSlot *slot, OTableDescr *descr)
 	{
 		att = TupleDescAttr(tupdesc, i);
 		if (att->attlen <= 0 && !slot->tts_isnull[i]
-			&& (VARATT_IS_EXTERNAL_ONDISK(slot->tts_values[i]) ||
-				VARATT_IS_EXTERNAL_ORIOLEDB(slot->tts_values[i])))
+			&& (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(slot->tts_values[i])) ||
+				VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(slot->tts_values[i]))))
 			has_toasted = true;
 	}
 
@@ -1684,8 +1700,8 @@ tts_orioledb_toast(TupleTableSlot *slot, OTableDescr *descr)
 		if (slot->tts_isnull[toast_attn])
 			continue;
 
-		if (VARATT_IS_EXTERNAL_ONDISK(slot->tts_values[toast_attn]) ||
-			VARATT_IS_EXTERNAL_ORIOLEDB(slot->tts_values[toast_attn]))
+		if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(slot->tts_values[toast_attn])) ||
+			VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(slot->tts_values[toast_attn])))
 		{
 			oslot->to_toast[toast_attn] = ORIOLEDB_TO_TOAST_ON;
 			to_toastn++;
@@ -1713,10 +1729,10 @@ tts_orioledb_toast(TupleTableSlot *slot, OTableDescr *descr)
 				Assert(att->attstorage != TYPSTORAGE_PLAIN);
 
 				if (att->attstorage == TYPSTORAGE_MAIN &&
-					VARATT_IS_COMPRESSED(slot->tts_values[toast_attn]))
+					VARATT_IS_COMPRESSED(DatumGetPointer(slot->tts_values[toast_attn])))
 					continue;
 
-				var_size = VARSIZE_ANY(slot->tts_values[toast_attn]);
+				var_size = VARSIZE_ANY(DatumGetPointer(slot->tts_values[toast_attn]));
 				if (var_size > max)
 				{
 					max = var_size;
@@ -1736,7 +1752,7 @@ tts_orioledb_toast(TupleTableSlot *slot, OTableDescr *descr)
 		 * If the value is already compressed or can not be compressed - it
 		 * must be toasted
 		 */
-		if (VARATT_IS_COMPRESSED(slot->tts_values[max_attn])
+		if (VARATT_IS_COMPRESSED(DatumGetPointer(slot->tts_values[max_attn]))
 			|| att->attstorage == TYPSTORAGE_EXTERNAL)
 		{
 			oslot->to_toast[max_attn] = ORIOLEDB_TO_TOAST_ON;
@@ -1808,7 +1824,7 @@ tts_orioledb_toast(TupleTableSlot *slot, OTableDescr *descr)
 			if (att->attstorage != TYPSTORAGE_MAIN)
 				continue;
 
-			var_size = VARSIZE_ANY(slot->tts_values[toast_attn]);
+			var_size = VARSIZE_ANY(DatumGetPointer(slot->tts_values[toast_attn]));
 			if (var_size > max)
 			{
 				max = var_size;
@@ -2051,7 +2067,7 @@ tts_orioledb_remove_toast_values(TupleTableSlot *slot,
 			continue;
 
 		value = slot->tts_values[toast_attn];
-		if (VARATT_IS_EXTERNAL_ORIOLEDB(value))
+		if (VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(value)))
 		{
 			OToastExternal ote;
 			OFixedKey	key;
@@ -2164,7 +2180,7 @@ tts_orioledb_update_toast_values(TupleTableSlot *oldSlot,
 		if (!oldSlot->tts_isnull[toast_attn])
 		{
 			oldValue = oldSlot->tts_values[toast_attn];
-			if (VARATT_IS_EXTERNAL_ORIOLEDB(oldValue))
+			if (VARATT_IS_EXTERNAL_ORIOLEDB(DatumGetPointer(oldValue)))
 				oldToast = true;
 		}
 

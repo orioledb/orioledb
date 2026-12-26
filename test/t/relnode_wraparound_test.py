@@ -48,6 +48,15 @@ class RelnodeWraparoundTest(BaseTest):
 		node.safe_psql('postgres', "CREATE EXTENSION orioledb;")
 		self._start_binary_upgrade()
 
+		# Newer minor releases of PostgreSQL insist on being told the versions
+		# of the attributes too.
+		set_versions = ''
+		if node.execute("SELECT count(*) FROM pg_proc WHERE proname = "
+		                "'binary_upgrade_set_next_attribute_versions';")[0][0]:
+			set_versions = (
+			    "SELECT binary_upgrade_set_next_attribute_versions("
+			    "'{0/0,0/0}'::pg_lsn[]);")
+
 		# The wraparound bites the CREATE below as well, through the bound
 		# oTablesGetNextKey() puts on the new table's own chunks.  That loop
 		# never reaches a CHECK_FOR_INTERRUPTS, so statement_timeout does not
@@ -55,14 +64,15 @@ class RelnodeWraparoundTest(BaseTest):
 		# CI to it.
 		self._bounded(
 		    lambda: node.safe_psql(
-		        'postgres', """
+		        'postgres', f"""
+			{set_versions}
 			SELECT binary_upgrade_set_next_pg_type_oid(930001);
 			SELECT binary_upgrade_set_next_array_pg_type_oid(930002);
 			SELECT binary_upgrade_set_next_heap_pg_class_oid(930003);
-			SELECT binary_upgrade_set_next_heap_relfilenode(%d);
+			SELECT binary_upgrade_set_next_heap_relfilenode({MAX_RELNODE});
 			CREATE TABLE o_maxrelnode (id int NOT NULL, v int) USING orioledb;
 			INSERT INTO o_maxrelnode VALUES (1, 1), (2, 2);
-		""" % MAX_RELNODE), "creating a table at the largest relnode")
+		"""), "creating a table at the largest relnode")
 
 		con = node.connect()
 		counted = {}

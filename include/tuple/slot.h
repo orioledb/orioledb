@@ -42,7 +42,7 @@ typedef struct OTableSlot
 
 	/*
 	 * Scratch "has this attribute been filled" flags for
-	 * tts_orioledb_getsomeattrs().  Kept with the slot and grown when a wider
+	 * tts_orioledb_deform().  Kept with the slot and grown when a wider
 	 * descriptor needs it: allocating and freeing one per row is a measurable
 	 * share of a scan.
 	 */

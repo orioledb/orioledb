@@ -714,6 +714,11 @@ def generate_string(size, seed=None):
 	return ''.join(random.choice(chars) for _ in range(size))
 
 
+# Wait event of a backend waiting for a lock on an orioledb page.
+PAGE_LOCK_WAIT_EVENT = ('BufferExclusive' if BaseTest.get_pg_version() >= 19
+                        else 'BufferContent')
+
+
 def wait_for_wait_event(node, blocked_pid, event_name):
 	while node.execute(
 	    """SELECT EXISTS(SELECT sa.* FROM pg_stat_activity sa WHERE wait_event = '%s' AND pid = %d);"""

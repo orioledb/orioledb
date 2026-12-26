@@ -36,7 +36,7 @@ on:
       pg_version:
         description: 'Narrow to one PostgreSQL major'
         type: choice
-        options: [all, '16', '17', '18']
+        options: [all, '16', '17', '18', '19']
         default: all
       compiler:
         description: 'Narrow to one compiler'
@@ -156,18 +156,18 @@ jobs:
               }
 
           full_combos = list(itertools.product(
-              ["amd64", "arm64"], [16, 17, 18], ["clang", "gcc"]
+              ["amd64", "arm64"], [16, 17, 18, 19], ["clang", "gcc"]
           ))
 
           # Push to non-main branches: limited set to save CI time.
-          # PG18 is the current development target, so it keeps both
-          # cpu/compiler combos; PG16 and PG17 each get one combo as a
+          # PG18 and PG19 are the current development targets, so they keep
+          # both cpu/compiler combos; PG16 and PG17 each get one combo as a
           # smoke check.  We rotate which cpu+compiler each older major
           # lands on between (amd64,gcc) and (arm64,clang) using the
           # commit SHA, so a feature branch series exercises both
           # architectures for both older majors over time.  Each push
           # still has all four cpu/compiler cells covered (across the
-          # three majors), and the total job count is unchanged.
+          # majors), and the total job count is unchanged.
           # Main pushes and fork PRs continue to exercise the full
           # matrix unconditionally.
           sha_hex = os.environ.get("GITHUB_SHA", "0") or "0"
@@ -179,6 +179,8 @@ jobs:
               (older_b[0], 17, older_b[1]),
               ("amd64", 18, "gcc"),
               ("arm64", 18, "clang"),
+              ("amd64", 19, "gcc"),
+              ("arm64", 19, "clang"),
           ]
 
           # Same-repo PRs: complementary set covering what branch_combos skips
@@ -189,6 +191,8 @@ jobs:
               ("amd64", 17, "clang"),
               ("arm64", 18, "gcc"),
               ("amd64", 18, "clang"),
+              ("arm64", 19, "gcc"),
+              ("amd64", 19, "clang"),
           ]
 
           if event_name == "workflow_dispatch" and narrowed:

@@ -185,12 +185,12 @@ o_get_raw_size(Datum value)
 		memcpy(&ote, VARDATA_EXTERNAL(DatumGetPointer(value)), O_TOAST_EXTERNAL_SZ);
 		return ote.raw_size;
 	}
-	else if (VARATT_IS_EXTERNAL(value))
+	else if (VARATT_IS_EXTERNAL(DatumGetPointer(value)))
 		return toast_raw_datum_size(value) - VARHDRSZ;
 	else if (VARATT_IS_COMPRESSED(attr))
 		return VARDATA_COMPRESSED_GET_EXTSIZE(attr);
 	else
-		return VARSIZE_ANY_EXHDR(value);
+		return VARSIZE_ANY_EXHDR(DatumGetPointer(value));
 }
 
 /* gets full value size */
@@ -204,12 +204,12 @@ o_get_src_size(Datum value)
 		memcpy(&ote, VARDATA_EXTERNAL(DatumGetPointer(value)), O_TOAST_EXTERNAL_SZ);
 		return ote.toasted_size;
 	}
-	else if (VARATT_IS_EXTERNAL_ONDISK(value))
+	else if (VARATT_IS_EXTERNAL_ONDISK(DatumGetPointer(value)))
 		return toast_datum_size(value) + VARHDRSZ;
-	else if (VARATT_IS_EXTERNAL(value))
+	else if (VARATT_IS_EXTERNAL(DatumGetPointer(value)))
 		return toast_datum_size(value);
 	else
-		return VARSIZE_ANY(value);
+		return VARSIZE_ANY(DatumGetPointer(value));
 }
 
 

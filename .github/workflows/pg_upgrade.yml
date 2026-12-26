@@ -34,6 +34,9 @@ jobs:
           - { old: 16, new: 17 }
           - { old: 16, new: 18 }
           - { old: 17, new: 18 }
+          - { old: 16, new: 19 }
+          - { old: 17, new: 19 }
+          - { old: 18, new: 19 }
 
     runs-on: ${{ matrix.cpu == 'arm64' && 'blacksmith-8vcpu-ubuntu-2404-arm' || 'blacksmith-8vcpu-ubuntu-2404' }}
 

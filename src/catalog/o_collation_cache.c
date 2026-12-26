@@ -20,6 +20,7 @@
 
 #include "catalog/o_sys_cache.h"
 #include "catalog/pg_collation.h"
+#include "catalog/pg_database.h"
 #include "utils/syscache.h"
 
 static OSysCache *collation_cache = NULL;
@@ -68,6 +69,27 @@ O_SYS_CACHE_INIT_FUNC(collation_cache)
 										 &collation_cache_funcs);
 }
 
+static bool
+default_collation_is_icu(void)
+{
+#if PG_VERSION_NUM >= 190000
+	HeapTuple	dbtup;
+	bool		result;
+
+	dbtup = SearchSysCache1(DATABASEOID, ObjectIdGetDatum(MyDatabaseId));
+	if (!HeapTupleIsValid(dbtup))
+		elog(ERROR, "cache lookup failed for database %u", MyDatabaseId);
+	result = ((Form_pg_database) GETSTRUCT(dbtup))->datlocprovider == COLLPROVIDER_ICU;
+	ReleaseSysCache(dbtup);
+
+	return result;
+#else
+	pg_locale_t locale = pg_newlocale_from_collation(DEFAULT_COLLATION_OID);
+
+	return locale != NULL && locale->provider == COLLPROVIDER_ICU;
+#endif
+}
+
 static void
 o_collation_cache_fill_entry(Pointer *entry_ptr, OSysCacheKey *key,
 							 Pointer arg)
@@ -97,8 +119,7 @@ o_collation_cache_fill_entry(Pointer *entry_ptr, OSysCacheKey *key,
 #endif
 
 	valid = valid || (colloid == DEFAULT_COLLATION_OID &&
-					  pg_newlocale_from_collation(DEFAULT_COLLATION_OID) != NULL &&
-					  pg_newlocale_from_collation(DEFAULT_COLLATION_OID)->provider == COLLPROVIDER_ICU);
+					  default_collation_is_icu());
 	if (!valid)
 		elog(ERROR,
 			 "Only C, POSIX and ICU collations supported for orioledb tables");

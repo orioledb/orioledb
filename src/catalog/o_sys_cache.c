@@ -343,19 +343,19 @@ compute_hash_value(O_CCHashFN *cc_hashfunc, int nkeys, OSysCacheKey *key)
 
 			hashValue ^= oneHash << 24;
 			hashValue ^= oneHash >> 8;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 3:
 			oneHash = (cc_hashfunc[2]) (key, 2);
 
 			hashValue ^= oneHash << 16;
 			hashValue ^= oneHash >> 16;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 2:
 			oneHash = (cc_hashfunc[1]) (key, 1);
 
 			hashValue ^= oneHash << 8;
 			hashValue ^= oneHash >> 24;
-			/* FALLTHROUGH */
+			pg_fallthrough;
 		case 1:
 			oneHash = (cc_hashfunc[0]) (key, 0);
 
@@ -2391,7 +2391,7 @@ o_SearchCatCacheInternal_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 			if (cache->cc_tupdesc)
 				tupdesc = cache->cc_tupdesc;
 			else
-				tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid);
+				tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid, InvalidOid);
 			break;
 		default:
 			break;
@@ -2615,7 +2615,7 @@ o_SearchCatCacheList_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 				if (cache->cc_tupdesc)
 					tupdesc = cache->cc_tupdesc;
 				else
-					tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid);
+					tupdesc = o_class_cache_search_tupdesc(cache->cc_reloid, InvalidOid);
 
 				Assert(nkeys == 1);
 				amopopr = DatumGetObjectId(v1);
@@ -2684,7 +2684,7 @@ o_SysCacheGetAttr_hook(CatCache *SysCache)
 			if (SysCache->cc_tupdesc)
 				tupdesc = SysCache->cc_tupdesc;
 			else
-				tupdesc = o_class_cache_search_tupdesc(SysCache->cc_reloid);
+				tupdesc = o_class_cache_search_tupdesc(SysCache->cc_reloid, InvalidOid);
 			break;
 		default:
 			break;
@@ -2709,17 +2709,14 @@ o_GetCatCacheHashValue_hook(CatCache *cache, int nkeys, Datum v1, Datum v2,
 static void
 o_load_typcache_tupdesc_hook(TypeCacheEntry *typentry)
 {
-	typentry->tupDesc = o_class_cache_search_tupdesc(typentry->typrelid);
-
 	/*
-	 * o_class_cache_search_tupdesc() builds the tupdesc via
-	 * CreateTemplateTupleDesc(), which initializes tdtypeid to RECORDOID. The
-	 * real composite type OID must be set here so that datums built from this
-	 * tupdesc carry the correct type id — record_cmp() and
+	 * The descriptor must be of the composite type rather than RECORDOID, so
+	 * that datums built from it carry the correct type id -- record_cmp() and
 	 * lookup_rowtype_tupdesc() rely on it to avoid "record type has not been
 	 * registered" errors during recovery.
 	 */
-	typentry->tupDesc->tdtypeid = typentry->type_id;
+	typentry->tupDesc = o_class_cache_search_tupdesc(typentry->typrelid,
+													 typentry->type_id);
 	typentry->tupDesc->tdrefcount++;
 }
 

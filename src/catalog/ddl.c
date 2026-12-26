@@ -1378,27 +1378,36 @@ orioledb_utility_command(PlannedStmt *pstmt,
 			stmt->renameType == OBJECT_ATTRIBUTE)
 			o_composite_alter_index_safe = true;
 	}
+#if PG_VERSION_NUM >= 190000
+	else if (IsA(pstmt->utilityStmt, RepackStmt))
+	{
+		RepackStmt *stmt = (RepackStmt *) pstmt->utilityStmt;
+		RangeVar   *relation = stmt->relation ? stmt->relation->relation : NULL;
+		const char *command = stmt->command == REPACK_COMMAND_CLUSTER ?
+			"CLUSTER" : "REPACK";
+#else
 	else if (IsA(pstmt->utilityStmt, ClusterStmt))
 	{
-		ClusterStmt *stmt = (ClusterStmt *) pstmt->utilityStmt;
+		RangeVar   *relation = ((ClusterStmt *) pstmt->utilityStmt)->relation;
+		const char *command = "CLUSTER";
+#endif
 
-		if (stmt->relation != NULL)
+		if (relation != NULL)
 		{
 			/* This is the single-relation case. */
 			Oid			tableOid;
 			Relation	rel = NULL;
 			bool		orioledb;
 
-			tableOid = RangeVarGetRelid(stmt->relation, AccessShareLock,
-										false);
+			tableOid = RangeVarGetRelid(relation, AccessShareLock, false);
 			rel = table_open(tableOid, AccessShareLock);
 			orioledb = is_orioledb_rel(rel);
 			table_close(rel, AccessShareLock);
 			if (orioledb)
 				ereport(ERROR,
 						(errcode(ERRCODE_FEATURE_NOT_SUPPORTED),
-						 errmsg("orioledb tables do not support CLUSTER")),
-						errdetail("CLUSTER makes little sense for index-organized tables."));
+						 errmsg("orioledb tables do not support %s", command)),
+						errdetail("%s makes little sense for index-organized tables.", command));
 		}
 	}
 	else if (IsA(pstmt->utilityStmt, VacuumStmt))
@@ -2283,7 +2292,7 @@ ATColumnChangeRequiresRewrite(OTableField *old_field, OTableField *field, Oid ob
 			{
 				CoerceToDomain *d = (CoerceToDomain *) expr;
 
-				if (DomainHasConstraints(d->resulttype))
+				if (ODomainHasConstraints(d->resulttype))
 					rewrite = true;
 				expr = (Node *) d->arg;
 			}
@@ -2657,7 +2666,7 @@ rewrite_matview(Relation rel, OTable *old_o_table, OTable *new_o_table)
 	CHECK_FOR_INTERRUPTS();
 
 	/* Plan the query which will generate data for the refresh. */
-	plan = pg_plan_query(query, "ORIOLEDB rewrite_matview", CURSOR_OPT_PARALLEL_OK, NULL);
+	plan = o_pg_plan_query(query, "ORIOLEDB rewrite_matview", CURSOR_OPT_PARALLEL_OK, NULL);
 
 	/*
 	 * Use a snapshot with an updated command ID to ensure this query sees
@@ -2772,6 +2781,7 @@ rewrite_table(Relation rel, OTable *old_o_table, OTable *new_o_table)
 				populate_compact_attribute(old_slot->tts_tupleDescriptor, i);
 #endif
 		}
+		TupleDescFinalize(old_slot->tts_tupleDescriptor);
 	}
 
 	fill_current_oxid_osnapshot(&oxid, &oSnapshot);
@@ -2906,7 +2916,7 @@ rewrite_table(Relation rel, OTable *old_o_table, OTable *new_o_table)
 			 * construct an explicit NULL default value that will be passed
 			 * through CoerceToDomain processing.
 			 */
-			if (!old_attr->attisdropped && !expr && DomainHasConstraints(old_attr->atttypid) &&
+			if (!old_attr->attisdropped && !expr && ODomainHasConstraints(old_attr->atttypid) &&
 				old_slot->tts_isnull[i])
 			{
 				Oid			baseTypeId;

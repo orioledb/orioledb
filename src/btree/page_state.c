@@ -38,6 +38,7 @@
 #include "storage/s_lock.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
+#include "utils/wait_event.h"
 
 /* Maximum simultaneously locked pages per process */
 #define MAX_PAGES_PER_PROCESS 8
@@ -457,7 +458,7 @@ lock_page(OInMemoryBlkno blkno)
 		if (!O_PAGE_STATE_IS_LOCKED(prevState))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		pgstat_report_wait_start(WAIT_EVENT_PAGE_LOCK);
 
 		for (;;)
 		{
@@ -520,7 +521,7 @@ try_lock_page_and_check(OInMemoryBlkno blkno, uint16 level,
 		if (!O_PAGE_STATE_IS_LOCKED(prevState))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		pgstat_report_wait_start(WAIT_EVENT_PAGE_LOCK);
 
 		for (;;)
 		{
@@ -600,7 +601,7 @@ lock_page_with_tuple(BTreeDescr *desc,
 		}
 		Assert(lockResult == LockPageResultQueued);
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		pgstat_report_wait_start(WAIT_EVENT_PAGE_LOCK);
 
 		for (;;)
 		{
@@ -681,7 +682,7 @@ page_wait_for_read_enable(OInMemoryBlkno blkno)
 		if (!(prevState & PAGE_STATE_NO_READ_FLAG))
 			break;
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		pgstat_report_wait_start(WAIT_EVENT_PAGE_LOCK);
 
 		for (;;)
 		{
@@ -723,7 +724,7 @@ page_wait_for_changecount(OInMemoryBlkno blkno, uint64 state)
 			return curState;
 		}
 
-		pgstat_report_wait_start(PG_WAIT_LWLOCK | LWTRANCHE_BUFFER_CONTENT);
+		pgstat_report_wait_start(WAIT_EVENT_PAGE_LOCK);
 
 		for (;;)
 		{

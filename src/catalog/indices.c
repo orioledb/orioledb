@@ -59,11 +59,13 @@
 #include "nodes/nodeFuncs.h"
 #include "parser/parse_utilcmd.h"
 #include "pgstat.h"
+#include "storage/condition_variable.h"
 #include "storage/predicate.h"
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/syscache.h"
 #include "utils/tuplesort.h"
+#include "utils/wait_event.h"
 #include "optimizer/plancat.h"
 #include "optimizer/paths.h"
 

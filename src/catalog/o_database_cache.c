@@ -153,7 +153,7 @@ o_database_cache_free_entry(Pointer entry)
 }
 
 int32
-o_database_cache_get_database_encoding()
+o_database_cache_get_database_encoding(void)
 {
 	XLogRecPtr	cur_lsn;
 	ODatabase  *o_database;
@@ -165,7 +165,7 @@ o_database_cache_get_database_encoding()
 }
 
 void
-o_database_cache_set_database_encoding()
+o_database_cache_set_database_encoding(void)
 {
 	int32		encoding = o_database_cache_get_database_encoding();
 
@@ -208,7 +208,7 @@ o_database_cache_restore_default_locale(void)
 
 #if PG_VERSION_NUM >= 170000
 void
-o_database_cache_set_default_locale_provider()
+o_database_cache_set_default_locale_provider(void)
 {
 	XLogRecPtr	cur_lsn;
 	ODatabase  *o_database;
@@ -246,6 +246,9 @@ o_database_cache_set_default_locale_provider()
 				init_pg_locale_libc(loc, o_database->datcollate,
 									o_database->datctype);
 			}
+#if PG_VERSION_NUM >= 190000
+			loc->is_default = true;
+#endif
 			o_default_locale_initialized = true;
 		}
 #else
@@ -272,7 +275,9 @@ o_database_cache_set_default_locale_provider()
 #endif
 		if (loc != NULL)
 		{
+#if PG_VERSION_NUM < 190000
 			loc->provider = COLLPROVIDER_DEFAULT;
+#endif
 			loc->deterministic = true;
 		}
 	}
@@ -280,7 +285,7 @@ o_database_cache_set_default_locale_provider()
 #endif
 
 void
-o_database_cache_set_lc_collate()
+o_database_cache_set_lc_collate(void)
 {
 	XLogRecPtr	cur_lsn;
 	ODatabase  *o_database;

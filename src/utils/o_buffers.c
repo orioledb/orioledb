@@ -20,6 +20,7 @@
 #include "btree/btree.h"
 #include "btree/io.h"
 #include "utils/o_buffers.h"
+#include "utils/wait_event.h"
 
 #include "pgstat.h"
 
@@ -77,8 +78,8 @@ o_buffers_shmem_init(OBuffersDesc *desc, void *buf, bool found)
 		uint32		i,
 					j;
 
-		desc->metaPageBlkno->groupCtlTrancheId = LWLockNewTrancheId();
-		desc->metaPageBlkno->bufferCtlTrancheId = LWLockNewTrancheId();
+		desc->metaPageBlkno->groupCtlTrancheId = OLWLockNewTrancheId(desc->groupCtlTrancheName);
+		desc->metaPageBlkno->bufferCtlTrancheId = OLWLockNewTrancheId(desc->bufferCtlTrancheName);
 
 		for (i = 0; i < desc->groupsCount; i++)
 		{

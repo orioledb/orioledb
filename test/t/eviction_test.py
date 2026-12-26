@@ -102,13 +102,14 @@ class EvictionTest(BaseTest):
 			# index with KEEP_PARENT.
 			con.execute("SET max_parallel_workers_per_gather = 0;")
 
-			plan = "\n".join(r[0] for r in con.execute(
-			    "EXPLAIN (COSTS OFF) SELECT count(val) FROM o_keep_parent;"))
+			# PostgreSQL 19 turns count(val) of a NOT NULL column into
+			# count(*), which any index can answer.
+			query = "SELECT count(length(val)) FROM o_keep_parent;"
+			plan = "\n".join(
+			    r[0] for r in con.execute(f"EXPLAIN (COSTS OFF) {query}"))
 			self.assertIn("index only scan of: o_keep_parent_val", plan)
 
-			self.assertEqual(
-			    con.execute("SELECT count(val) FROM o_keep_parent;")[0][0],
-			    KEEP_PARENT_ROWS)
+			self.assertEqual(con.execute(query)[0][0], KEEP_PARENT_ROWS)
 		finally:
 			con.close()
 		node.stop()

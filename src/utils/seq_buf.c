@@ -33,6 +33,7 @@
 #include "pgstat.h"
 #include "sys/stat.h"
 #include "utils/memdebug.h"
+#include "utils/wait_event.h"
 
 #include <unistd.h>
 

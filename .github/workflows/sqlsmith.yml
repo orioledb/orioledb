@@ -59,6 +59,7 @@ jobs:
           - { pg_version: 17, check_type: debug }
           - { pg_version: 18, check_type: debug }
           - { pg_version: 18, check_type: check_page }
+          - { pg_version: 19, check_type: debug }
 
     runs-on: blacksmith-8vcpu-ubuntu-2404
     env:

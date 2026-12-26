@@ -46,7 +46,7 @@ o_tuple_init_reader(OTupleReaderState *state, OTuple tuple, TupleDesc desc,
 	}
 	else if (header->hasnulls)
 	{
-		state->bp = (bits8 *) (data + OTupleHeaderDataOff(header));
+		state->bp = (uint8 *) (data + OTupleHeaderDataOff(header));
 		state->tp = (char *) (data + OTupleHeaderDataOff(header) + MAXALIGN(BITMAPLEN(header->natts)));
 		state->hasnulls = true;
 		state->natts = header->natts;
@@ -249,7 +249,7 @@ o_toast_nocachegetattr_ptr(OTuple tuple,
 		 */
 		int			byte = attnum >> 3;
 		int			finalbit = attnum & 0x07;
-		bits8	   *bp = (bits8 *) (tuple.data + OTupleHeaderDataOff(tup));
+		uint8	   *bp = (uint8 *) (tuple.data + OTupleHeaderDataOff(tup));
 
 		/* check for nulls "before" final bit of last byte */
 		if ((~bp[byte]) & ((1 << finalbit) - 1))
@@ -338,7 +338,7 @@ o_toast_nocachegetattr(OTuple tuple,
 		 */
 		int			byte = attnum >> 3;
 		int			finalbit = attnum & 0x07;
-		bits8	   *bp = (bits8 *) (tuple.data + OTupleHeaderDataOff(tup));
+		uint8	   *bp = (uint8 *) (tuple.data + OTupleHeaderDataOff(tup));
 
 		/* check for nulls "before" final bit of last byte */
 		if ((~bp[byte]) & ((1 << finalbit) - 1))
@@ -592,8 +592,8 @@ o_tuple_fill_ex(TupleDesc tupleDesc, OTupleFixedFormatSpec *spec,
 				bool *skip_copy, Size *attr_offsets)
 {
 	OTupleHeader tup = (OTupleHeader) tuple->data;
-	bits8	   *bitP;
-	bits8		bitmask;
+	uint8	   *bitP;
+	uint8		bitmask;
 	int			i;
 	int			natts = tupleDesc->natts;
 	int			hoff;
@@ -649,7 +649,7 @@ o_tuple_fill_ex(TupleDesc tupleDesc, OTupleFixedFormatSpec *spec,
 		hoff = len;
 		if (hasnull)
 		{
-			bitP = (bits8 *) (tuple->data + OTupleHeaderDataOff(tup) - 1);
+			bitP = (uint8 *) (tuple->data + OTupleHeaderDataOff(tup) - 1);
 			bitmask = HIGHBIT;
 		}
 		else

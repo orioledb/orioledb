@@ -48,6 +48,8 @@
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
 #include "utils/rls.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 
 PG_FUNCTION_INFO_V1(orioledb_tbl_structure);
 PG_FUNCTION_INFO_V1(orioledb_idx_structure);
@@ -1198,6 +1200,7 @@ orioledb_table_pages(PG_FUNCTION_ARGS)
 	attnum++;
 	TupleDescInitEntry(tupdesc, attnum, "hikey", JSONBOID, -1, 0);
 	attnum++;
+	TupleDescFinalize(tupdesc);
 
 	randomAccess = (rsinfo->allowedModes & SFRM_Materialize_Random) != 0;
 	tupstore = tuplestore_begin_heap(randomAccess, false, work_mem);

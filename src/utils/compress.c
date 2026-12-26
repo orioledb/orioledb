@@ -94,7 +94,7 @@ o_decompress_page(Pointer src, size_t size, Pointer page)
  * Returns max orioledb compression level.
  */
 OCompress
-o_compress_max_lvl()
+o_compress_max_lvl(void)
 {
 	return ZSTD_maxCLevel();
 }

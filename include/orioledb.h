@@ -29,6 +29,7 @@
 #include "storage/spin.h"
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
+#include "utils/pg_compat.h"
 #include "utils/typcache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
