@@ -54,7 +54,10 @@
 #include "utils/memutils.h"
 #include "utils/pg_locale.h"
 #include "utils/resowner.h"
+#include "utils/sortsupport.h"
 #include "utils/syscache.h"
+#include "utils/tuplestore.h"
+#include "utils/wait_event.h"
 #include "pgstat.h"
 
 static void o_invalidate_comparator_cache(Oid datoid, Oid opfamily,

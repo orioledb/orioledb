@@ -4,7 +4,7 @@
 import re
 import time
 
-from .base_test import BaseTest
+from .base_test import PAGE_LOCK_WAIT_EVENT, BaseTest
 from .base_test import ThreadQueryExecutor
 from .base_test import wait_stopevent
 
@@ -103,10 +103,10 @@ class RightlinkChangeCountTest(BaseTest):
 				wait_event = node.execute(
 				    "SELECT wait_event FROM pg_stat_activity "
 				    f"WHERE pid = {waiter_pid};")[0][0]
-				if wait_event == 'BufferContent':
+				if wait_event == PAGE_LOCK_WAIT_EVENT:
 					break
 				time.sleep(0.1)
-			self.assertEqual(wait_event, 'BufferContent')
+			self.assertEqual(wait_event, PAGE_LOCK_WAIT_EVENT)
 		finally:
 			node.execute("SELECT pg_stopevent_reset('page_split');")
 			node.execute("SELECT pg_stopevent_reset("

@@ -119,7 +119,7 @@ See [our dockerhub](https://hub.docker.com/r/orioledb/orioledb) for details on o
 
 Before building and installing OrioleDB, one should ensure to have the following:
 
- * [PostgreSQL with extensibility patches](https://github.com/orioledb/postgres) checked out at the exact commit/tag listed for your major version in [`.pgtags`](.pgtags) (`16: …`, `17: …` and `18: …`).  The build verifies this and refuses to compile against any other patchset.
+ * [PostgreSQL with extensibility patches](https://github.com/orioledb/postgres) checked out at the exact commit/tag listed for your major version in [`.pgtags`](.pgtags) (`16: …`, `17: …`, `18: …` and `19: …`).  The build verifies this and refuses to compile against any other patchset.
  * Development package of libzstd;
  * python 3.10+ with testgres package.
 

@@ -29,6 +29,7 @@
 #include "storage/spin.h"
 #include "utils/builtins.h"
 #include "utils/jsonb.h"
+#include "utils/pg_compat.h"
 #include "utils/typcache.h"
 #include "utils/rel.h"
 #include "utils/relcache.h"
@@ -43,6 +44,16 @@
 #define ASAN_UNPOISON_MEMORY_REGION(addr, size) \
   ((void)(addr), (void)(size))
 #endif
+
+/*
+ * PostgreSQL's error longjmp skips the epilogues that clear the ASAN redzones
+ * of the frames it leaves, and an ASAN runtime loaded with the extension does
+ * not intercept it.  Clear the `size` bytes of stack below the current frame,
+ * or later frames laid over them trip on the stale redzones.
+ */
+#define ASAN_UNPOISON_STACK_BELOW(size) \
+	ASAN_UNPOISON_MEMORY_REGION((char *) __builtin_frame_address(0) - (size), \
+								(size))
 
 /*
  * Currently OrioleDB has the following version-related values:

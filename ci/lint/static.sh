@@ -33,6 +33,10 @@ elif [ "$COMPILER" = "gcc" ]; then
 
 	CPPCHK_DEFS+=("-DPG_MAJORVERSION=\"${PG_VERSION}\"" "-DPG_MAJORVERSION_NUM=${PG_VERSION}")
 
+	# cppcheck overlooks _Noreturn before "extern", so it would consider the
+	# code after a failed Assert() reachable
+	CPPCHK_DEFS+=("-D_Noreturn=__attribute__((noreturn))")
+
 	# Collect all orioledb's include paths recursively
 	ORIOLEDB_INCLUDE_DIRS=$(find include -type d)
 
@@ -47,7 +51,7 @@ elif [ "$COMPILER" = "gcc" ]; then
 		--suppressions-list=ci/lint/cppcheck-suppress \
 		--std=c99 --inline-suppr --verbose \
 		-D__GNUC__ \
-		${CPPCHK_DEFS[@]} \
+		"${CPPCHK_DEFS[@]}" \
 		-DUSE_ASSERT_CHECKING \
 		$INCLUDE_FLAGS \
 		src/*.c src/*/*.c include/*.h include/*/*.h 2> cppcheck.log

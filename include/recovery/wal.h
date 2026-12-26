@@ -267,7 +267,7 @@ typedef struct
 
 typedef struct
 {
-	uint8		origin_id[sizeof(RepOriginId)];
+	uint8		origin_id[sizeof(ReplOriginId)];
 	uint8		origin_lsn[sizeof(XLogRecPtr)];
 } WALRecOriginInfo;
 

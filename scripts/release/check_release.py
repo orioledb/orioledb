@@ -60,7 +60,7 @@ def check_pgtags(repo):
 			errors.append(f'.pgtags: "{line}" is a tag of a different major')
 		else:
 			majors.add(m.group(1))
-	for major in ('16', '17', '18'):
+	for major in ('16', '17', '18', '19'):
 		if major not in majors:
 			errors.append(f'.pgtags: PostgreSQL {major} is missing')
 	return errors

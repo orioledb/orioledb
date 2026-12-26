@@ -53,6 +53,7 @@ typedef struct
 	OIndexNumber conflictIxNum;
 	bool		copyPrimaryOxid;
 	RowLockMode lockMode;
+	bool		noLock;			/* only fetch the conflicting row */
 } InsertOnConflictCallbackArg;
 
 typedef struct
@@ -89,6 +90,7 @@ typedef struct
 	bool		wouldBlock;
 	bool		modified;
 	bool		selfModified;
+	bool		noLock;			/* only fetch the row */
 } OLockCallbackArg;
 
 extern TupleTableSlot *o_tbl_insert(OTableDescr *descr, Relation relation,
@@ -105,7 +107,8 @@ extern TupleTableSlot *o_tbl_insert_with_arbiter(Relation rel,
 												 LockTupleMode lockmode,
 												 TupleTableSlot *lockedSlot,
 												 EState *estate,
-												 ResultRelInfo *resultRelInfo);
+												 ResultRelInfo *resultRelInfo,
+												 bool noLock);
 extern void fill_key_bound(TupleTableSlot *slot, OIndexDescr *idx,
 						   OBTreeKeyBound *bound);
 extern OBTreeModifyResult o_tbl_index_insert(OTableDescr *descr,

@@ -31,6 +31,7 @@
 #include "common/pg_prng.h"
 #include "pgstat.h"
 #include "storage/fd.h"
+#include "utils/wait_event.h"
 
 #define S3_HEADER_BUFFERS_PER_GROUP 4
 #define S3_HEADER_BUFFERS_PER_GROUP_NUM_BITS 2
@@ -153,8 +154,8 @@ s3_headers_shmem_init(Pointer buf, bool found)
 		uint32		i,
 					j;
 
-		meta->groupCtlTrancheId = LWLockNewTrancheId();
-		meta->bufferCtlTrancheId = LWLockNewTrancheId();
+		meta->groupCtlTrancheId = OLWLockNewTrancheId("S3HeadersGroupTranche");
+		meta->bufferCtlTrancheId = OLWLockNewTrancheId("S3HeadersBufferTranche");
 		pg_atomic_init_u64(&meta->numberOfLoadedParts, 0);
 
 		for (i = 0; i < groupsCount; i++)

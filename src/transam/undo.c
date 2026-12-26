@@ -51,7 +51,9 @@
 #include "storage/lmgr.h"
 #include "storage/md.h"
 #include "storage/proc.h"
+#include "tcop/tcopprot.h"
 #include "utils/memutils.h"
+#include "utils/tuplestore.h"
 #include "btree/iterator.h"
 #include "replication/slot.h"
 
@@ -1250,7 +1252,7 @@ undo_shmem_init(Pointer buf, bool found)
 
 	if (!found)
 	{
-		pending_truncates_meta->pendingTruncatesTrancheId = LWLockNewTrancheId();
+		pending_truncates_meta->pendingTruncatesTrancheId = OLWLockNewTrancheId("OPendingTruncatesTranche");
 		LWLockInitialize(&pending_truncates_meta->pendingTruncatesLock,
 						 pending_truncates_meta->pendingTruncatesTrancheId);
 	}
@@ -1266,8 +1268,8 @@ init_undo_meta(UndoMeta *meta, bool found)
 		SpinLockInit(&meta->minUndoLocationsMutex);
 		meta->minUndoLocationsChangeCount = 0;
 		meta->sysXidUndoLocationChangeCount = 0;
-		meta->undoWriteTrancheId = LWLockNewTrancheId();
-		meta->undoStackLocationsFlushLockTrancheId = LWLockNewTrancheId();
+		meta->undoWriteTrancheId = OLWLockNewTrancheId("OUndoWriteTranche");
+		meta->undoStackLocationsFlushLockTrancheId = OLWLockNewTrancheId("UndoStackPosFlushTranche");
 		LWLockInitialize(&meta->undoWriteLock,
 						 meta->undoWriteTrancheId);
 
@@ -1741,7 +1743,7 @@ o_slot_retain_location(ReplicationSlot *slot)
 {
 	SlotRetainCandidate *cand;
 	XLogRecPtr	restart_lsn;
-	pid_t		active_pid;
+	bool		mine;
 	uint64		result = 0;
 
 	if (!XLogLogicalInfoActive() || oProcData == NULL)
@@ -1771,7 +1773,11 @@ o_slot_retain_location(ReplicationSlot *slot)
 
 	SpinLockAcquire(&slot->mutex);
 	restart_lsn = slot->data.restart_lsn;
-	active_pid = slot->active_pid;
+#if PG_VERSION_NUM >= 190000
+	mine = slot->active_proc == MyProcNumber;
+#else
+	mine = slot->active_pid == MyProcPid;
+#endif
 	SpinLockRelease(&slot->mutex);
 
 	/*
@@ -1786,7 +1792,7 @@ o_slot_retain_location(ReplicationSlot *slot)
 	}
 
 	/* Restored at startup: we know nothing yet, keep what we have */
-	if (active_pid != MyProcPid)
+	if (!mine)
 		return 0;
 
 	if (!XLogRecPtrIsInvalid(cand->lsn) && cand->lsn <= restart_lsn)
@@ -3678,6 +3684,10 @@ undo_xact_callback(XactEvent event, void *arg)
 	XLogRecPtr	flushPos;
 	LogicalXidCtx logicalXidContext;
 
+	/* An error has likely left frames below, see the macro */
+	if (event == XACT_EVENT_ABORT)
+		ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
+
 	/* elog(LOG, "UNDO XACT CALLBACK"); */
 	isParallelWorker = (MyProc->lockGroupLeader != NULL &&
 						MyProc->lockGroupLeader != MyProc) ||
@@ -4236,6 +4246,9 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 	TransactionId parentLogicalXid;
 	int			i;
 	LogicalXidCtx logicalXidContext;
+
+	if (event == SUBXACT_EVENT_ABORT_SUB)
+		ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
 
 	/*
 	 * No subtransaction starts inside an autonomous transaction.  The

@@ -29,6 +29,7 @@
 #include "utils/page_pool.h"
 #include "utils/seq_buf.h"
 #include "utils/ucm.h"
+#include "utils/wait_event.h"
 
 #include "pgstat.h"
 #include "access/transam.h"

@@ -17,6 +17,7 @@
 #include "orioledb.h"
 
 #include "s3/queue.h"
+#include "storage/condition_variable.h"
 
 #include "utils/wait_event.h"
 

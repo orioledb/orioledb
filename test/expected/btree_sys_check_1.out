@@ -158,20 +158,22 @@ SELECT regexp_replace(
      Item 5: offset = 624, tuple = ((NNN, (NNN), X/X, N), opfamily: 434, inputtype: 1114, cmpOid: 2045, ssupOid: 3137)   +
      Item 6: offset = 688, tuple = ((NNN, (NNN), X/X, N), opfamily: 397, inputtype: 2277, cmpOid: 382, ssupOid: 0)       +
      Item 7: offset = 752, tuple = ((NNN, (NNN), X/X, N), opfamily: 627, inputtype: 2277, cmpOid: 626, ssupOid: 782)     +
-     Item 8: offset = 816, tuple = ((NNN, (NNN), X/X, N), opfamily: 1971, inputtype: 701, cmpOid: 452, ssupOid: 444)     +
-     Item 9: offset = 880, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 21, cmpOid: 449, ssupOid: 441)      +
-     Item 10: offset = 944, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 23, cmpOid: 450, ssupOid: 425)     +
-     Item 11: offset = 1008, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 20, cmpOid: 949, ssupOid: 442)    +
-     Item 12: offset = 1072, tuple = ((NNN, (NNN), X/X, N), opfamily: 2994, inputtype: 2249, cmpOid: 2987, ssupOid: 0)   +
-     Item 13: offset = 1136, tuple = ((NNN, (NNN), X/X, N), opfamily: 6194, inputtype: 2249, cmpOid: 6192, ssupOid: 6193)+
-     Item 14: offset = 1200, tuple = ((NNN, (NNN), X/X, N), opfamily: 1995, inputtype: 25, cmpOid: 400, ssupOid: 448)    +
-     Item 15: offset = 1264, tuple = ((NNN, (NNN), X/X, N), opfamily: 2040, inputtype: 1114, cmpOid: 2039, ssupOid: 3411)+
-     Item 16: offset = 1328, tuple = ((NNN, (NNN), X/X, N), opfamily: 2789, inputtype: 27, cmpOid: 2794, ssupOid: 0)     +
-     Item 17: offset = 1392, tuple = ((NNN, (NNN), X/X, N), opfamily: 2227, inputtype: 27, cmpOid: 2233, ssupOid: 2234)  +
-     Item 18: offset = 1456, tuple = ((NNN, (NNN), X/X, N), opfamily: 3522, inputtype: 3500, cmpOid: 3514, ssupOid: 0)   +
-     Item 19: offset = 1520, tuple = ((NNN, (NNN), X/X, N), opfamily: 3523, inputtype: 3500, cmpOid: 3515, ssupOid: 3414)+
-     Item 20: offset = 1584, tuple = ((NNN, (NNN), X/X, N), opfamily: 3901, inputtype: 3831, cmpOid: 3870, ssupOid: 0)   +
-     Item 21: offset = 1648, tuple = ((NNN, (NNN), X/X, N), opfamily: 3903, inputtype: 3831, cmpOid: 3902, ssupOid: 3417)+
+     Item 8: offset = 816, tuple = ((NNN, (NNN), X/X, N), opfamily: 424, inputtype: 16, cmpOid: 1693, ssupOid: 0)        +
+     Item 9: offset = 880, tuple = ((NNN, (NNN), X/X, N), opfamily: 1971, inputtype: 701, cmpOid: 452, ssupOid: 444)     +
+     Item 10: offset = 944, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 21, cmpOid: 449, ssupOid: 441)     +
+     Item 11: offset = 1008, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 23, cmpOid: 450, ssupOid: 425)    +
+     Item 12: offset = 1072, tuple = ((NNN, (NNN), X/X, N), opfamily: 1977, inputtype: 20, cmpOid: 949, ssupOid: 442)    +
+     Item 13: offset = 1136, tuple = ((NNN, (NNN), X/X, N), opfamily: 2994, inputtype: 2249, cmpOid: 2987, ssupOid: 0)   +
+     Item 14: offset = 1200, tuple = ((NNN, (NNN), X/X, N), opfamily: 6194, inputtype: 2249, cmpOid: 6192, ssupOid: 6193)+
+     Item 15: offset = 1264, tuple = ((NNN, (NNN), X/X, N), opfamily: 1995, inputtype: 25, cmpOid: 400, ssupOid: 448)    +
+     Item 16: offset = 1328, tuple = ((NNN, (NNN), X/X, N), opfamily: 2040, inputtype: 1114, cmpOid: 2039, ssupOid: 3411)+
+     Item 17: offset = 1392, tuple = ((NNN, (NNN), X/X, N), opfamily: 2222, inputtype: 16, cmpOid: 454, ssupOid: 446)    +
+     Item 18: offset = 1456, tuple = ((NNN, (NNN), X/X, N), opfamily: 2789, inputtype: 27, cmpOid: 2794, ssupOid: 0)     +
+     Item 19: offset = 1520, tuple = ((NNN, (NNN), X/X, N), opfamily: 2227, inputtype: 27, cmpOid: 2233, ssupOid: 2234)  +
+     Item 20: offset = 1584, tuple = ((NNN, (NNN), X/X, N), opfamily: 3522, inputtype: 3500, cmpOid: 3514, ssupOid: 0)   +
+     Item 21: offset = 1648, tuple = ((NNN, (NNN), X/X, N), opfamily: 3523, inputtype: 3500, cmpOid: 3515, ssupOid: 3414)+
+     Item 22: offset = 1712, tuple = ((NNN, (NNN), X/X, N), opfamily: 3901, inputtype: 3831, cmpOid: 3870, ssupOid: 0)   +
+     Item 23: offset = 1776, tuple = ((NNN, (NNN), X/X, N), opfamily: 3903, inputtype: 3831, cmpOid: 3902, ssupOid: 3417)+
                                                                                                                          +
  
 (1 row)
@@ -285,11 +287,12 @@ SELECT regexp_replace(regexp_replace(
      Rightmost                                                                                  +
    Chunk 0: offset = 0, location = 256, hikey location = 64, hikey = ((NNN, (NNN), X/X, N), 0)  +
      Item 0: offset = 264, tuple = (((NNN, (NNN), X/X, N), 0), 984)                             +
-   Chunk 1: offset = 1, location = 1312, hikey location = 104                                   +
-     Item 1: offset = 1320, tuple = (((NNN, (NNN), X/X, N), 0), 1296)                           +
-     Item 2: offset = 2680, tuple = (((NNN, (NNN), X/X, N), 0), 464)                            +
-     Item 3: offset = 3208, tuple = (((NNN, (NNN), X/X, N), 0), 776)                            +
-     Item 4: deleted, offset = 4048, tuple = (((NNN, (NNN), X/X, Y), 0), 256)                   +
+     Item 1: offset = 1312, tuple = (((NNN, (NNN), X/X, N), 0), 1608)                           +
+   Chunk 1: offset = 2, location = 2984, hikey location = 104                                   +
+     Item 2: offset = 2992, tuple = (((NNN, (NNN), X/X, N), 0), 1296)                           +
+     Item 3: offset = 4352, tuple = (((NNN, (NNN), X/X, N), 0), 464)                            +
+     Item 4: offset = 4880, tuple = (((NNN, (NNN), X/X, N), 0), 776)                            +
+     Item 5: deleted, offset = 5720, tuple = (((NNN, (NNN), X/X, Y), 0), 256)                   +
                                                                                                 +
  
 (1 row)
@@ -327,42 +330,47 @@ SELECT regexp_replace(regexp_replace(
 		': \d+',
 		': NNN',
 		'g');
-                                        regexp_replace                                         
------------------------------------------------------------------------------------------------
- Page 0: level = 0, maxKeyLen = 40, nVacatedBytes = 0                                         +
- state = free, datoid equal, relnode equal, ix_type = primary, clean                          +
-     Leftmost, Rightmost                                                                      +
-   Chunk 0: offset = 0, location = 256, hikey location = 64, hikey = ((NNN, (NNN), X/X, N), 0)+
-     Item 0: offset = 296, tuple = (((NNN, (NNN), X/X, N), 0), 108)                           +
-     Item 1: offset = 464, tuple = (((NNN, (NNN), X/X, N), 0), 108)                           +
-     Item 2: offset = 632, tuple = (((NNN, (NNN), X/X, N), 0), 112)                           +
-     Item 3: offset = 808, tuple = (((NNN, (NNN), X/X, N), 0), 108)                           +
-     Item 4: offset = 976, tuple = (((NNN, (NNN), X/X, N), 0), 110)                           +
-     Item 5: offset = 1152, tuple = (((NNN, (NNN), X/X, N), 0), 102)                          +
-     Item 6: offset = 1320, tuple = (((NNN, (NNN), X/X, N), 0), 102)                          +
-     Item 7: offset = 1488, tuple = (((NNN, (NNN), X/X, N), 0), 102)                          +
-     Item 8: offset = 1656, tuple = (((NNN, (NNN), X/X, N), 0), 106)                          +
-     Item 9: offset = 1824, tuple = (((NNN, (NNN), X/X, N), 0), 106)                          +
-     Item 10: offset = 1992, tuple = (((NNN, (NNN), X/X, N), 0), 108)                         +
-     Item 11: offset = 2160, tuple = (((NNN, (NNN), X/X, N), 0), 102)                         +
-     Item 12: offset = 2328, tuple = (((NNN, (NNN), X/X, N), 0), 114)                         +
-     Item 13: offset = 2504, tuple = (((NNN, (NNN), X/X, N), 0), 116)                         +
-     Item 14: offset = 2680, tuple = (((NNN, (NNN), X/X, N), 0), 100)                         +
-     Item 15: offset = 2840, tuple = (((NNN, (NNN), X/X, N), 0), 106)                         +
-     Item 16: offset = 3008, tuple = (((NNN, (NNN), X/X, N), 0), 112)                         +
-   Chunk 1: offset = 17, location = 3184, hikey location = 104                                +
-     Item 17: offset = 3208, tuple = (((NNN, (NNN), X/X, N), 0), 120)                         +
-     Item 18: offset = 3392, tuple = (((NNN, (NNN), X/X, N), 0), 120)                         +
-     Item 19: offset = 3576, tuple = (((NNN, (NNN), X/X, N), 0), 120)                         +
-     Item 20: offset = 3760, tuple = (((NNN, (NNN), X/X, N), 0), 124)                         +
-     Item 21: offset = 3944, tuple = (((NNN, (NNN), X/X, N), 0), 128)                         +
-     Item 22: offset = 4136, tuple = (((NNN, (NNN), X/X, N), 0), 120)                         +
-     Item 23: offset = 4320, tuple = (((NNN, (NNN), X/X, N), 0), 106)                         +
-     Item 24: offset = 4488, tuple = (((NNN, (NNN), X/X, N), 0), 102)                         +
-     Item 25: offset = 4656, tuple = (((NNN, (NNN), X/X, N), 0), 108)                         +
-     Item 26: offset = 4824, tuple = (((NNN, (NNN), X/X, N), 0), 106)                         +
-     Item 27: offset = 4992, tuple = (((NNN, (NNN), X/X, N), 0), 108)                         +
-                                                                                              +
+                                          regexp_replace                                          
+--------------------------------------------------------------------------------------------------
+ Page 0: level = 0, maxKeyLen = 40, nVacatedBytes = 0                                            +
+ state = free, datoid equal, relnode equal, ix_type = primary, clean                             +
+     Leftmost, Rightmost                                                                         +
+   Chunk 0: offset = 0, location = 256, hikey location = 72, hikey = ((NNN, (NNN), X/X, N), 0)   +
+     Item 0: offset = 280, tuple = (((NNN, (NNN), X/X, N), 0), 102)                              +
+     Item 1: offset = 448, tuple = (((NNN, (NNN), X/X, N), 0), 106)                              +
+     Item 2: offset = 616, tuple = (((NNN, (NNN), X/X, N), 0), 108)                              +
+     Item 3: offset = 784, tuple = (((NNN, (NNN), X/X, N), 0), 108)                              +
+     Item 4: offset = 952, tuple = (((NNN, (NNN), X/X, N), 0), 112)                              +
+     Item 5: offset = 1128, tuple = (((NNN, (NNN), X/X, N), 0), 108)                             +
+     Item 6: offset = 1296, tuple = (((NNN, (NNN), X/X, N), 0), 110)                             +
+     Item 7: offset = 1472, tuple = (((NNN, (NNN), X/X, N), 0), 102)                             +
+     Item 8: offset = 1640, tuple = (((NNN, (NNN), X/X, N), 0), 102)                             +
+     Item 9: offset = 1808, tuple = (((NNN, (NNN), X/X, N), 0), 102)                             +
+     Item 10: offset = 1976, tuple = (((NNN, (NNN), X/X, N), 0), 106)                            +
+     Item 11: offset = 2144, tuple = (((NNN, (NNN), X/X, N), 0), 106)                            +
+   Chunk 1: offset = 12, location = 2312, hikey location = 112, hikey = ((NNN, (NNN), X/X, N), 0)+
+     Item 12: offset = 2336, tuple = (((NNN, (NNN), X/X, N), 0), 108)                            +
+     Item 13: offset = 2504, tuple = (((NNN, (NNN), X/X, N), 0), 102)                            +
+     Item 14: offset = 2672, tuple = (((NNN, (NNN), X/X, N), 0), 108)                            +
+     Item 15: offset = 2840, tuple = (((NNN, (NNN), X/X, N), 0), 114)                            +
+     Item 16: offset = 3016, tuple = (((NNN, (NNN), X/X, N), 0), 116)                            +
+     Item 17: offset = 3192, tuple = (((NNN, (NNN), X/X, N), 0), 114)                            +
+     Item 18: offset = 3368, tuple = (((NNN, (NNN), X/X, N), 0), 100)                            +
+     Item 19: offset = 3528, tuple = (((NNN, (NNN), X/X, N), 0), 106)                            +
+     Item 20: offset = 3696, tuple = (((NNN, (NNN), X/X, N), 0), 112)                            +
+   Chunk 2: offset = 21, location = 3872, hikey location = 152                                   +
+     Item 21: offset = 3896, tuple = (((NNN, (NNN), X/X, N), 0), 120)                            +
+     Item 22: offset = 4080, tuple = (((NNN, (NNN), X/X, N), 0), 120)                            +
+     Item 23: offset = 4264, tuple = (((NNN, (NNN), X/X, N), 0), 120)                            +
+     Item 24: offset = 4448, tuple = (((NNN, (NNN), X/X, N), 0), 124)                            +
+     Item 25: offset = 4632, tuple = (((NNN, (NNN), X/X, N), 0), 128)                            +
+     Item 26: offset = 4824, tuple = (((NNN, (NNN), X/X, N), 0), 120)                            +
+     Item 27: offset = 5008, tuple = (((NNN, (NNN), X/X, N), 0), 106)                            +
+     Item 28: offset = 5176, tuple = (((NNN, (NNN), X/X, N), 0), 102)                            +
+     Item 29: offset = 5344, tuple = (((NNN, (NNN), X/X, N), 0), 108)                            +
+     Item 30: offset = 5512, tuple = (((NNN, (NNN), X/X, N), 0), 106)                            +
+     Item 31: offset = 5680, tuple = (((NNN, (NNN), X/X, N), 0), 108)                            +
+                                                                                                 +
  
 (1 row)
 
@@ -381,24 +389,25 @@ SELECT regexp_replace(regexp_replace(
  state = free, datoid equal, relnode equal, ix_type = primary, dirty                                                                                                                                                                                                                                                                                                                                                                                            +
      Leftmost, Rightmost                                                                                                                                                                                                                                                                                                                                                                                                                                        +
    Chunk 0: offset = 0, location = 256, hikey location = 64, hikey = (NNN, (NNN), X/X, N)                                                                                                                                                                                                                                                                                                                                                                       +
-     Item 0: offset = 272, tuple = ((NNN, (NNN), X/X, N), typname: int8, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
-     Item 1: offset = 448, tuple = ((NNN, (NNN), X/X, N), typname: int2, typlen: NNN, typbyval: Y, typalign: 's', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
-     Item 2: offset = 624, tuple = ((NNN, (NNN), X/X, N), typname: int4, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
-     Item 3: offset = 800, tuple = ((NNN, (NNN), X/X, N), typname: text, typlen: -1, typbyval: N, typalign: 'i', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'S', typispreferred: Y, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                   +
-     Item 4: offset = 976, tuple = ((NNN, (NNN), X/X, N), typname: tid, typlen: NNN, typbyval: N, typalign: 's', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'U', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                   +
-     Item 5: offset = 1152, tuple = ((NNN, (NNN), X/X, N), typname: float8, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: Y, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)               +
-     Item 6: offset = 1328, tuple = ((NNN, (NNN), X/X, N), typname: _int4, typlen: -1, typbyval: N, typalign: 'i', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'A', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                 +
-     Item 7: offset = 1504, tuple = ((NNN, (NNN), X/X, N), typname: timestamp, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'D', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)            +
-   Chunk 1: offset = 8, location = 1680, hikey location = 96                                                                                                                                                                                                                                                                                                                                                                                                    +
-     Item 8: offset = 1704, tuple = ((NNN, (NNN), X/X, N), typname: record, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                +
-     Item 9: offset = 1880, tuple = ((NNN, (NNN), X/X, N), typname: anyarray, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)              +
-     Item 10: offset = 2056, tuple = ((NNN, (NNN), X/X, N), typname: void, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                +
-     Item 11: offset = 2232, tuple = ((NNN, (NNN), X/X, N), typname: internal, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)            +
-     Item 12: offset = 2408, tuple = ((NNN, (NNN), X/X, N), typname: anyenum, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)             +
-     Item 13: offset = 2584, tuple = ((NNN, (NNN), X/X, N), typname: anyrange, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)             +
-     Item 14: deleted, offset = 2760, tuple = ((NNN, (NNN), X/X, Y), typname: o_enum, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'e', typcategory: 'E', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)     +
-     Item 15: deleted, offset = 2936, tuple = ((NNN, (NNN), X/X, Y), typname: custom_range, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'r', typcategory: 'R', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)+
-     Item 16: deleted, offset = 3112, tuple = ((NNN, (NNN), X/X, Y), typname: custom_type, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'c', typcategory: 'C', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN) +
+     Item 0: offset = 280, tuple = ((NNN, (NNN), X/X, N), typname: bool, typlen: NNN, typbyval: Y, typalign: 'c', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'B', typispreferred: Y, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
+     Item 1: offset = 456, tuple = ((NNN, (NNN), X/X, N), typname: int8, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
+     Item 2: offset = 632, tuple = ((NNN, (NNN), X/X, N), typname: int2, typlen: NNN, typbyval: Y, typalign: 's', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
+     Item 3: offset = 808, tuple = ((NNN, (NNN), X/X, N), typname: int4, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
+     Item 4: offset = 984, tuple = ((NNN, (NNN), X/X, N), typname: text, typlen: -1, typbyval: N, typalign: 'i', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'S', typispreferred: Y, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                   +
+     Item 5: offset = 1160, tuple = ((NNN, (NNN), X/X, N), typname: tid, typlen: NNN, typbyval: N, typalign: 's', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'U', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                  +
+     Item 6: offset = 1336, tuple = ((NNN, (NNN), X/X, N), typname: float8, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'N', typispreferred: Y, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)               +
+     Item 7: offset = 1512, tuple = ((NNN, (NNN), X/X, N), typname: _int4, typlen: -1, typbyval: N, typalign: 'i', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'A', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                 +
+     Item 8: offset = 1688, tuple = ((NNN, (NNN), X/X, N), typname: timestamp, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'b', typcategory: 'D', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)            +
+   Chunk 1: offset = 9, location = 1864, hikey location = 96                                                                                                                                                                                                                                                                                                                                                                                                    +
+     Item 9: offset = 1888, tuple = ((NNN, (NNN), X/X, N), typname: record, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                +
+     Item 10: offset = 2064, tuple = ((NNN, (NNN), X/X, N), typname: anyarray, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)             +
+     Item 11: offset = 2240, tuple = ((NNN, (NNN), X/X, N), typname: void, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)                +
+     Item 12: offset = 2416, tuple = ((NNN, (NNN), X/X, N), typname: internal, typlen: NNN, typbyval: Y, typalign: 'd', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)            +
+     Item 13: offset = 2592, tuple = ((NNN, (NNN), X/X, N), typname: anyenum, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)             +
+     Item 14: offset = 2768, tuple = ((NNN, (NNN), X/X, N), typname: anyrange, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'p', typcategory: 'P', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)             +
+     Item 15: deleted, offset = 2944, tuple = ((NNN, (NNN), X/X, Y), typname: o_enum, typlen: NNN, typbyval: Y, typalign: 'i', typstorage: 'p', typcollation: NNN, typrelid: NNN, typtype: 'e', typcategory: 'E', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)     +
+     Item 16: deleted, offset = 3120, tuple = ((NNN, (NNN), X/X, Y), typname: custom_range, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'r', typcategory: 'R', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN)+
+     Item 17: deleted, offset = 3296, tuple = ((NNN, (NNN), X/X, Y), typname: custom_type, typlen: -1, typbyval: N, typalign: 'd', typstorage: 'x', typcollation: NNN, typrelid: NNN, typtype: 'c', typcategory: 'C', typispreferred: N, typisdefined: Y, typinput: NNN, typoutput: NNN, typreceive: NNN, typsend: NNN, typelem: NNN, typdelim: ',', typbasetype: NNN, typtypmod: -1, typsubscript: NNN, default_btree_opclass: NNN, default_hash_opclass: NNN) +
                                                                                                                                                                                                                                                                                                                                                                                                                                                                 +
  
 (1 row)
@@ -431,13 +440,16 @@ SELECT regexp_replace(regexp_replace(
 		': \d+',
 		': NNN',
 		'g');
-                           regexp_replace                            
----------------------------------------------------------------------
- Page 0: level = 0, maxKeyLen = 0, nVacatedBytes = 0                +
- state = free, datoid equal, relnode equal, ix_type = primary, clean+
-     Leftmost, Rightmost                                            +
-   Chunk 0: offset = 0, location = 256, hikey location = 64         +
-                                                                    +
+                             regexp_replace                             
+------------------------------------------------------------------------
+ Page 0: level = 0, maxKeyLen = 32, nVacatedBytes = 0                  +
+ state = free, datoid equal, relnode equal, ix_type = primary, clean   +
+     Leftmost, Rightmost                                               +
+   Chunk 0: offset = 0, location = 256, hikey location = 64            +
+     Item 0: offset = 264, tuple = ((NNN, (NNN), X/X, N), oprcode: NNN)+
+     Item 1: offset = 320, tuple = ((NNN, (NNN), X/X, N), oprcode: NNN)+
+     Item 2: offset = 376, tuple = ((NNN, (NNN), X/X, N), oprcode: NNN)+
+                                                                       +
  
 (1 row)
 
@@ -508,6 +520,9 @@ SELECT regexp_replace(regexp_replace(
      Item 30: offset = 2728, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
      Item 31: offset = 2808, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
      Item 32: offset = 2888, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
+     Item 33: offset = 2968, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
+     Item 34: offset = 3048, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
+     Item 35: offset = 3128, tuple = ((NNN, (NNN), X/X, N), amproc: NNN)+
                                                                         +
  
 (1 row)
@@ -568,50 +583,54 @@ SELECT regexp_replace(regexp_replace(
  state = free, datoid equal, relnode equal, ix_type = primary, clean     +
      Leftmost, Rightmost                                                 +
    Chunk 0: offset = 0, location = 256, hikey location = 64              +
-     Item 0: offset = 344, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 1: offset = 424, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 2: offset = 504, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 3: offset = 584, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 4: offset = 664, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 5: offset = 744, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 6: offset = 824, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 7: offset = 904, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 8: offset = 984, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
-     Item 9: offset = 1064, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN) +
-     Item 10: offset = 1144, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 11: offset = 1224, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 12: offset = 1304, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 13: offset = 1384, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 14: offset = 1464, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 15: offset = 1544, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 16: offset = 1624, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 17: offset = 1704, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 18: offset = 1784, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 19: offset = 1864, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 20: offset = 1944, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 21: offset = 2024, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 22: offset = 2104, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 23: offset = 2184, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 24: offset = 2264, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 25: offset = 2344, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 26: offset = 2424, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 27: offset = 2504, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 28: offset = 2584, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 29: offset = 2664, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 30: offset = 2744, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 31: offset = 2824, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 32: offset = 2904, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 33: offset = 2984, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 34: offset = 3064, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 35: offset = 3144, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 36: offset = 3224, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 37: offset = 3304, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 38: offset = 3384, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 39: offset = 3464, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 40: offset = 3544, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 41: offset = 3624, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 42: offset = 3704, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
-     Item 43: offset = 3784, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 0: offset = 352, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 1: offset = 432, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 2: offset = 512, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 3: offset = 592, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 4: offset = 672, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 5: offset = 752, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 6: offset = 832, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 7: offset = 912, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 8: offset = 992, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)  +
+     Item 9: offset = 1072, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN) +
+     Item 10: offset = 1152, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 11: offset = 1232, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 12: offset = 1312, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 13: offset = 1392, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 14: offset = 1472, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 15: offset = 1552, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 16: offset = 1632, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 17: offset = 1712, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 18: offset = 1792, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 19: offset = 1872, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 20: offset = 1952, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 21: offset = 2032, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 22: offset = 2112, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 23: offset = 2192, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 24: offset = 2272, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 25: offset = 2352, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 26: offset = 2432, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 27: offset = 2512, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 28: offset = 2592, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 29: offset = 2672, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 30: offset = 2752, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 31: offset = 2832, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 32: offset = 2912, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 33: offset = 2992, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 34: offset = 3072, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 35: offset = 3152, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 36: offset = 3232, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 37: offset = 3312, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 38: offset = 3392, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 39: offset = 3472, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 40: offset = 3552, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 41: offset = 3632, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 42: offset = 3712, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 43: offset = 3792, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 44: offset = 3872, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 45: offset = 3952, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 46: offset = 4032, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
+     Item 47: offset = 4112, tuple = ((NNN, (NNN), X/X, N), amopopr: NNN)+
                                                                          +
  
 (1 row)

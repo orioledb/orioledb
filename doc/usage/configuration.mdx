@@ -220,7 +220,7 @@ Maximum number of concurrent IO operations issued by OrioleDB in parallel. We re
 | ----------- | ------- |
 | **Default** | 0 (off) |
 
-PostgreSQL 18 only. Number of leaf pages a sequential scan reads ahead from disk through the asynchronous IO subsystem. Has no effect with `io_method = sync`. Can be changed per session, though with `io_method = worker` the reads need the buffers of `orioledb.btree_prefetch_buffers`, which by default are only allocated when this parameter is set at server start. Reading ahead pays off when leaves have to come from storage; when they are already in the OS page cache, the gain is much smaller and depends on `io_method`, so measure the workload before enabling it.
+PostgreSQL 18 and later. Number of leaf pages a sequential scan reads ahead from disk through the asynchronous IO subsystem. Has no effect with `io_method = sync`. Can be changed per session, though with `io_method = worker` the reads need the buffers of `orioledb.btree_prefetch_buffers`, which by default are only allocated when this parameter is set at server start. Reading ahead pays off when leaves have to come from storage; when they are already in the OS page cache, the gain is much smaller and depends on `io_method`, so measure the workload before enabling it.
 
 ### `orioledb.btree_prefetch_buffers`
 
@@ -228,7 +228,7 @@ PostgreSQL 18 only. Number of leaf pages a sequential scan reads ahead from disk
 | ----------- | ------- |
 | **Default** | -1      |
 
-PostgreSQL 18 only. Number of shared buffers, 8 KB each, into which IO workers read prefetched leaf pages when `io_method = worker`; no buffers are allocated with other IO methods. The default of -1 allocates 1024 buffers if `orioledb.btree_prefetch_depth` is set in the configuration at server start, and none otherwise; set it explicitly to read ahead in sessions that only enable `orioledb.btree_prefetch_depth` themselves. A scan uses up to `orioledb.btree_prefetch_depth` of them, but no more than a quarter, so concurrent scans need about that many each. When all of them are in use, or when there are none, a scan reads its next pages synchronously. Requires a restart to change.
+PostgreSQL 18 and later. Number of shared buffers, 8 KB each, into which IO workers read prefetched leaf pages when `io_method = worker`; no buffers are allocated with other IO methods. The default of -1 allocates 1024 buffers if `orioledb.btree_prefetch_depth` is set in the configuration at server start, and none otherwise; set it explicitly to read ahead in sessions that only enable `orioledb.btree_prefetch_depth` themselves. A scan uses up to `orioledb.btree_prefetch_depth` of them, but no more than a quarter, so concurrent scans need about that many each. When all of them are in use, or when there are none, a scan reads its next pages synchronously. Requires a restart to change.
 
 ### `orioledb.device_filename`
 

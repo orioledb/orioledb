@@ -9,8 +9,12 @@ Usage: sort_dump.py <dump_dir> <output_dir>
 """
 
 import os
+import re
 import subprocess
 import sys
+
+# PostgreSQL 19 pads the low half of a pg_lsn with zeros
+LSN_RE = re.compile(r'(?<![^\t])([0-9A-F]{1,8})/([0-9A-F]{1,8})(?![^\t\n])')
 
 
 def main():
@@ -42,7 +46,9 @@ def main():
 			continue
 
 		with open(dat_file, 'r') as f:
-			rows = f.readlines()
+			rows = [
+			    LSN_RE.sub(lambda m: f"{m[1]}/{m[2]:0>8}", row) for row in f
+			]
 		rows.sort()
 
 		out_file = os.path.join(out_dir, f"{schema}.{table}.dat")

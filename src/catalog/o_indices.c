@@ -30,6 +30,7 @@
 
 #include "access/genam.h"
 #include "access/relation.h"
+#include "access/session.h"
 #include "access/table.h"
 #include "executor/execExpr.h"
 #include "executor/functions.h"
@@ -42,6 +43,7 @@
 #include "utils/builtins.h"
 #include "utils/lsyscache.h"
 #include "utils/rel.h"
+#include "utils/tuplestore.h"
 
 PG_FUNCTION_INFO_V1(orioledb_index_oids);
 PG_FUNCTION_INFO_V1(orioledb_index_description);
@@ -1396,6 +1398,7 @@ cache_scan_tupdesc_and_slot(OIndexDescr *index_descr, OIndex *oIndex)
 			cur_attr++;
 		}
 	}
+	TupleDescFinalize(index_descr->itupdesc);
 
 	index_descr->index_slot = MakeSingleTupleTableSlot(index_descr->itupdesc, &TTSOpsOrioleDB);
 }
@@ -1659,6 +1662,7 @@ o_index_fill_descr(OIndexDescr *descr, OIndex *oIndex, void *o_table_source, OTa
 			TupleDescCopyEntry(descr->nonLeafTupdesc, i + 1,
 							   descr->leafTupdesc, i + 1);
 	}
+	TupleDescFinalize(descr->nonLeafTupdesc);
 	descr->primaryIsCtid = oIndex->primaryIsCtid;
 	descr->bridging = oIndex->bridging;
 	descr->insertHint.blkno = OInvalidInMemoryBlkno;
@@ -1778,6 +1782,10 @@ o_index_fill_descr(OIndexDescr *descr, OIndex *oIndex, void *o_table_source, OTa
 		if (oIndex->indexType != oIndexBridge)
 			cache_scan_tupdesc_and_slot(descr, oIndex);
 	}
+
+	/* The record type cache needs a session, recovery processes have none */
+	if (CurrentSession == NULL)
+		InitializeSession();
 
 	o_set_syscache_hooks();
 	descr->predicate_state = ExecInitQual(descr->predicate, NULL);

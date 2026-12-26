@@ -23,6 +23,7 @@
 #include "catalog/pg_collation_d.h"
 #include "catalog/pg_opclass_d.h"
 #include "utils/fmgroids.h"
+#include "utils/sortsupport.h"
 #include "utils/tuplesort.h"
 
 typedef struct

@@ -388,15 +388,19 @@ static void
 init_lock_hashes(void)
 {
 	HASHCTL		info;
-	long		init_table_size,
-				max_table_size;
+#if PG_VERSION_NUM < 190000
+	long		init_table_size;
+#endif
+	long		max_table_size;
 
 	/*
 	 * Compute init/max size to request for lock hashtables.  Note these
 	 * calculations must agree with LockShmemSize!
 	 */
 	max_table_size = NLOCKENTS();
+#if PG_VERSION_NUM < 190000
 	init_table_size = max_table_size / 2;
+#endif
 
 	/*
 	 * Allocate hash table for LOCK structs.  This stores per-locked-object
@@ -407,14 +411,18 @@ init_lock_hashes(void)
 	info.num_partitions = NUM_LOCK_PARTITIONS;
 
 	LockMethodLockHash = ShmemInitHash("LOCK hash",
+#if PG_VERSION_NUM < 190000
 									   init_table_size,
+#endif
 									   max_table_size,
 									   &info,
 									   HASH_ELEM | HASH_BLOBS | HASH_PARTITION);
 
 	/* Assume an average of 2 holders per lock */
 	max_table_size *= 2;
+#if PG_VERSION_NUM < 190000
 	init_table_size *= 2;
+#endif
 
 	/*
 	 * Allocate hash table for PROCLOCK structs.  This stores
@@ -426,7 +434,9 @@ init_lock_hashes(void)
 	info.num_partitions = NUM_LOCK_PARTITIONS;
 
 	LockMethodProcLockHash = ShmemInitHash("PROCLOCK hash",
+#if PG_VERSION_NUM < 190000
 										   init_table_size,
+#endif
 										   max_table_size,
 										   &info,
 										   HASH_ELEM | HASH_FUNCTION | HASH_PARTITION);
@@ -459,10 +469,10 @@ oxid_init_shmem(Pointer ptr, bool found)
 		for (i = 0; i < XID_BUFFER_DIRTY_WORDS; i++)
 			pg_atomic_init_u32(&xidBufferDirty[i], 0);
 
-		xid_meta->xidMapTrancheId = LWLockNewTrancheId();
+		xid_meta->xidMapTrancheId = OLWLockNewTrancheId("OXidMapWriteTranche");
 		LWLockInitialize(&xid_meta->xidMapWriteLock,
 						 xid_meta->xidMapTrancheId);
-		xid_meta->sysXidUndoLocationTrancheId = LWLockNewTrancheId();
+		xid_meta->sysXidUndoLocationTrancheId = OLWLockNewTrancheId("SysTreesUndoLocationTranche");
 		LWLockInitialize(&xid_meta->sysXidUndoLocationLock,
 						 xid_meta->sysXidUndoLocationTrancheId);
 		xid_meta->sysXidUndoLocationChangeCount = 0;
@@ -1597,7 +1607,7 @@ oxid_notify_all(void)
 
 	dclist_foreach(iter, waitQueue)
 	{
-		proc = dlist_container(PGPROC, links, iter.cur);
+		proc = dlist_container(PGPROC, waitLink, iter.cur);
 		if (
 			proc->waitStatus == PROC_WAIT_STATUS_WAITING &&
 			proc->waitLock->tag.locktag_field1 == tag.locktag_field1 &&

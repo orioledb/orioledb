@@ -33,7 +33,7 @@
 #include "access/detoast.h"
 #include "tuple/toast.h"
 
-static inline bool FilterByOrigin(LogicalDecodingContext *ctx, RepOriginId origin_id);
+static inline bool FilterByOrigin(LogicalDecodingContext *ctx, ReplOriginId origin_id);
 static void o_decoding_startup(LogicalDecodingContext *ctx);
 
 static logical_decoding_startup_hook_type prev_decoding_startup_hook = NULL;
@@ -154,6 +154,7 @@ static HeapTuple
 o_convert_toast_pointers(OTableDescr *descr, OIndexDescr *indexDescr,
 						 OTuple tuple)
 {
+	HeapTuple	result;
 	int			natts = descr->tupdesc->natts;
 	Datum	   *old_values = palloc0(natts * sizeof(Datum));
 	Datum	   *new_values = palloc0(natts * sizeof(Datum));
@@ -229,7 +230,9 @@ o_convert_toast_pointers(OTableDescr *descr, OIndexDescr *indexDescr,
 		memcpy(VARDATA_EXTERNAL(new_toastptr), &ve, sizeof(ve));
 		new_values[toast_attn] = PointerGetDatum(new_toastptr);
 	}
-	return heap_form_tuple(descr->tupdesc, new_values, isnull);
+	result = heap_form_tuple(descr->tupdesc, new_values, isnull);
+	o_heap_tuple_clear_datum(result);
+	return result;
 }
 
 static bool
@@ -413,6 +416,7 @@ o_convert_toast_chunk(ReorderBuffer *reorderbuf, OIndexDescr *indexDescr,
 
 	Assert(heap_toast_tupDesc);
 	toasttup = heap_form_tuple(heap_toast_tupDesc, t_values, t_isnull);
+	o_heap_tuple_clear_datum(toasttup);
 
 	result = record_buffer_tuple(reorderbuf, toasttup, true);
 
@@ -699,7 +703,7 @@ decode_on_container(WalReaderState *r)
 	{
 		DecodeWalDescCtx *ctx = (DecodeWalDescCtx *) r->ctx;
 
-		ctx->has_origin = r->container.origin_info.id != InvalidRepOriginId;
+		ctx->has_origin = r->container.origin_info.id != InvalidReplOriginId;
 	}
 
 	return WALPARSE_OK;
@@ -1114,6 +1118,7 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 					populate_compact_attribute(ctx->heap_toast_tupDesc, 1);
 					populate_compact_attribute(ctx->heap_toast_tupDesc, 2);
 #endif
+					TupleDescFinalize(ctx->heap_toast_tupDesc);
 				}
 				else
 				{
@@ -1440,7 +1445,7 @@ orioledb_decode(LogicalDecodingContext *ctx, XLogRecordBuffer *buf)
 }
 
 static inline bool
-FilterByOrigin(LogicalDecodingContext *ctx, RepOriginId origin_id)
+FilterByOrigin(LogicalDecodingContext *ctx, ReplOriginId origin_id)
 {
 	if (ctx->callbacks.filter_by_origin_cb == NULL)
 		return false;

@@ -1108,25 +1108,25 @@ SELECT * FROM o_test_record_type_alter2;
 (10 rows)
 
 SELECT orioledb_tbl_structure('o_test_record_type_alter2'::regclass, 'ne');
-                       orioledb_tbl_structure                        
----------------------------------------------------------------------
- Index ctid_primary contents                                        +
- Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                +
- state = free, datoid equal, relnode equal, ix_type = primary, dirty+
-     Leftmost, Rightmost                                            +
-   Chunk 0: offset = 0, location = 256, hikey location = 64         +
-     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', null, null)  +
-     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', null, null)  +
-     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', null, null)  +
-     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', null, null)  +
-     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', null, null)  +
-     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', null, null)  +
-     Item 6: offset = 472, tuple = ('(0,7)', '7', '5', null, null)  +
-     Item 7: offset = 504, tuple = ('(0,8)', '8', '5', null, null)  +
-     Item 8: offset = 536, tuple = ('(0,9)', '9', '5', null, null)  +
-     Item 9: offset = 568, tuple = ('(0,10)', '10', '5', null, null)+
-                                                                    +
- Index toast: not loaded                                            +
+                        orioledb_tbl_structure                        
+----------------------------------------------------------------------
+ Index ctid_primary contents                                         +
+ Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                 +
+ state = free, datoid equal, relnode equal, ix_type = primary, dirty +
+     Leftmost, Rightmost                                             +
+   Chunk 0: offset = 0, location = 256, hikey location = 64          +
+     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', '18', 'abc')  +
+     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', '18', 'abc')  +
+     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', '18', 'abc')  +
+     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', '18', 'abc')  +
+     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', '18', 'abc')  +
+     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', '18', 'abc')  +
+     Item 6: offset = 472, tuple = ('(0,7)', '7', '5', '18', 'abc')  +
+     Item 7: offset = 504, tuple = ('(0,8)', '8', '5', '18', 'abc')  +
+     Item 8: offset = 536, tuple = ('(0,9)', '9', '5', '18', 'abc')  +
+     Item 9: offset = 568, tuple = ('(0,10)', '10', '5', '18', 'abc')+
+                                                                     +
+ Index toast: not loaded                                             +
  
 (1 row)
 
@@ -1148,50 +1148,50 @@ SELECT * FROM o_test_record_type_alter2;
 (10 rows)
 
 SELECT orioledb_tbl_structure('o_test_record_type_alter2'::regclass, 'ne');
-                       orioledb_tbl_structure                        
----------------------------------------------------------------------
- Index ctid_primary contents                                        +
- Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                +
- state = free, datoid equal, relnode equal, ix_type = primary, dirty+
-     Leftmost, Rightmost                                            +
-   Chunk 0: offset = 0, location = 256, hikey location = 64         +
-     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', null, null)  +
-     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', null, null)  +
-     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', null, null)  +
-     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', null, null)  +
-     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', null, null)  +
-     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', null, null)  +
-     Item 6: offset = 472, tuple = ('(0,7)', '7', '5', null, null)  +
-     Item 7: offset = 504, tuple = ('(0,8)', '8', '5', null, null)  +
-     Item 8: offset = 536, tuple = ('(0,9)', '9', '5', null, null)  +
-     Item 9: offset = 568, tuple = ('(0,10)', '10', '5', null, null)+
-                                                                    +
- Index toast: not loaded                                            +
+                        orioledb_tbl_structure                        
+----------------------------------------------------------------------
+ Index ctid_primary contents                                         +
+ Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                 +
+ state = free, datoid equal, relnode equal, ix_type = primary, dirty +
+     Leftmost, Rightmost                                             +
+   Chunk 0: offset = 0, location = 256, hikey location = 64          +
+     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', '18', 'abc')  +
+     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', '18', 'abc')  +
+     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', '18', 'abc')  +
+     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', '18', 'abc')  +
+     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', '18', 'abc')  +
+     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', '18', 'abc')  +
+     Item 6: offset = 472, tuple = ('(0,7)', '7', '5', '18', 'abc')  +
+     Item 7: offset = 504, tuple = ('(0,8)', '8', '5', '18', 'abc')  +
+     Item 8: offset = 536, tuple = ('(0,9)', '9', '5', '18', 'abc')  +
+     Item 9: offset = 568, tuple = ('(0,10)', '10', '5', '18', 'abc')+
+                                                                     +
+ Index toast: not loaded                                             +
  
 (1 row)
 
 UPDATE o_test_record_type_alter2 tb SET val3 = 33 WHERE key BETWEEN 6 AND 8;
 UPDATE o_test_record_type_alter2 tb SET val4 = 'c' WHERE key BETWEEN 7 AND 9;
 SELECT orioledb_tbl_structure('o_test_record_type_alter2'::regclass, 'ne');
-                       orioledb_tbl_structure                        
----------------------------------------------------------------------
- Index ctid_primary contents                                        +
- Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                +
- state = free, datoid equal, relnode equal, ix_type = primary, dirty+
-     Leftmost, Rightmost                                            +
-   Chunk 0: offset = 0, location = 256, hikey location = 64         +
-     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', null, null)  +
-     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', null, null)  +
-     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', null, null)  +
-     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', null, null)  +
-     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', null, null)  +
-     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', '33', 'abc') +
-     Item 6: offset = 488, tuple = ('(0,7)', '7', '5', '33', 'c')   +
-     Item 7: offset = 536, tuple = ('(0,8)', '8', '5', '33', 'c')   +
-     Item 8: offset = 584, tuple = ('(0,9)', '9', '5', '18', 'c')   +
-     Item 9: offset = 632, tuple = ('(0,10)', '10', '5', null, null)+
-                                                                    +
- Index toast: not loaded                                            +
+                        orioledb_tbl_structure                        
+----------------------------------------------------------------------
+ Index ctid_primary contents                                         +
+ Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                 +
+ state = free, datoid equal, relnode equal, ix_type = primary, dirty +
+     Leftmost, Rightmost                                             +
+   Chunk 0: offset = 0, location = 256, hikey location = 64          +
+     Item 0: offset = 280, tuple = ('(0,1)', '1', '5', '18', 'abc')  +
+     Item 1: offset = 312, tuple = ('(0,2)', '2', '5', '18', 'abc')  +
+     Item 2: offset = 344, tuple = ('(0,3)', '3', '5', '18', 'abc')  +
+     Item 3: offset = 376, tuple = ('(0,4)', '4', '5', '18', 'abc')  +
+     Item 4: offset = 408, tuple = ('(0,5)', '5', '5', '18', 'abc')  +
+     Item 5: offset = 440, tuple = ('(0,6)', '6', '5', '33', 'abc')  +
+     Item 6: offset = 488, tuple = ('(0,7)', '7', '5', '33', 'c')    +
+     Item 7: offset = 536, tuple = ('(0,8)', '8', '5', '33', 'c')    +
+     Item 8: offset = 584, tuple = ('(0,9)', '9', '5', '18', 'c')    +
+     Item 9: offset = 632, tuple = ('(0,10)', '10', '5', '18', 'abc')+
+                                                                     +
+ Index toast: not loaded                                             +
  
 (1 row)
 

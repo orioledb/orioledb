@@ -206,6 +206,12 @@ Remove the data volume:
 
 To build a Docker image, use one of the following commands:
 
+#### To build PostgreSQL 19 + OrioleDB extension
+
+```
+docker build -t orioletest:19 -f docker/Dockerfile --pull --network=host --progress=plain --build-arg PG_MAJOR="19" .
+```
+
 #### To build PostgreSQL 18 + OrioleDB extension
 
 ```
@@ -245,7 +251,7 @@ Please check the Dockerfiles for the full list of build args!
 Other important build args:
 - `--build-arg PG_MAJOR="18"`
   - Choose the main version of PostgreSQL. Default is `18`.
-  - You can choose from `16`, `17`, `18`.
+  - You can choose from `16`, `17`, `18`, `19`.
 - `--build-arg BUILD_CC_COMPILER="gcc"`
   - Choose the C compiler. Default is `clang`.
   - You can choose either `clang` or `gcc`.
