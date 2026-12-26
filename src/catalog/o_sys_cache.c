@@ -1830,6 +1830,32 @@ o_cache_type_opclasses(Oid datoid, Oid typoid,
 	}
 }
 
+/*
+ * Cache the type of an array element or a record field.  Equality functions
+ * of arrays and records look for the default equality operator of these types,
+ * which o_cache_type_safe() doesn't cache.
+ */
+void
+o_cache_member_type(Oid datoid, Oid typoid, XLogRecPtr insert_lsn,
+					List **processed)
+{
+	TypeCacheEntry *typentry;
+	XLogRecPtr	sys_lsn;
+	Oid			sys_datoid;
+
+	o_cache_type_safe(datoid, typoid, InvalidOid, insert_lsn, processed);
+
+	typentry = lookup_type_cache(typoid, TYPECACHE_EQ_OPR);
+	if (!OidIsValid(typentry->eq_opr))
+		return;
+
+	o_sys_cache_set_datoid_lsn(&sys_lsn, &sys_datoid);
+	o_class_cache_add_if_needed(sys_datoid, OperatorRelationId, sys_lsn, NULL);
+	o_operator_cache_add_if_needed(datoid, typentry->eq_opr, insert_lsn, NULL);
+	o_collect_function_by_oid(get_opcode(typentry->eq_opr), InvalidOid,
+							  processed);
+}
+
 void
 o_cache_type(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn)
 {
@@ -1890,9 +1916,8 @@ o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn,
 
 					typcache_attr = TupleDescAttr(rel->rd_att, i);
 					if (!typcache_attr->attisdropped)
-						o_cache_type_safe(datoid, typcache_attr->atttypid,
-										  InvalidOid, insert_lsn,
-										  processed);
+						o_cache_member_type(datoid, typcache_attr->atttypid,
+											insert_lsn, processed);
 				}
 				relation_close(rel, AccessShareLock);
 			}
@@ -1963,8 +1988,8 @@ o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass, XLogRecPtr insert_lsn,
 		default:
 			if (typeform->typcategory == TYPCATEGORY_ARRAY)
 			{
-				o_cache_type_safe(datoid, typeform->typelem, InvalidOid,
-								  insert_lsn, processed);
+				o_cache_member_type(datoid, typeform->typelem, insert_lsn,
+									processed);
 			}
 			break;
 	}

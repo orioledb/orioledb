@@ -799,9 +799,13 @@ o_collect_function(Node *node, void *context)
 		case T_RowExpr:
 			{
 				RowExpr    *row_expr = (RowExpr *) node;
+				ListCell   *lc;
 
 				o_cache_type_safe(datoid, row_expr->row_typeid, InvalidOid,
 								  cur_lsn, processed);
+				foreach(lc, row_expr->args)
+					o_cache_member_type(datoid, exprType(lfirst(lc)), cur_lsn,
+										processed);
 			}
 			break;
 		case T_FieldSelect:

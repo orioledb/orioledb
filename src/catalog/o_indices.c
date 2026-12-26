@@ -30,6 +30,7 @@
 
 #include "access/genam.h"
 #include "access/relation.h"
+#include "access/session.h"
 #include "access/table.h"
 #include "executor/execExpr.h"
 #include "executor/functions.h"
@@ -1778,6 +1779,10 @@ o_index_fill_descr(OIndexDescr *descr, OIndex *oIndex, void *o_table_source, OTa
 		if (oIndex->indexType != oIndexBridge)
 			cache_scan_tupdesc_and_slot(descr, oIndex);
 	}
+
+	/* The record type cache needs a session, recovery processes have none */
+	if (CurrentSession == NULL)
+		InitializeSession();
 
 	o_set_syscache_hooks();
 	descr->predicate_state = ExecInitQual(descr->predicate, NULL);

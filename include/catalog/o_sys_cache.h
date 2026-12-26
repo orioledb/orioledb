@@ -118,7 +118,7 @@ typedef struct
 {
 	OSysCacheToastChunkKeyCommon common;
 	OSysCacheKey1 sys_cache_key;
-}			OSysCacheToastChunkKey1;
+} OSysCacheToastChunkKey1;
 
 /* Key of chunks of entry stored in TOAST sys cache tree */
 typedef struct
@@ -275,6 +275,8 @@ extern void o_cache_type(Oid datoid, Oid typoid, Oid opclass,
  */
 extern void o_cache_type_safe(Oid datoid, Oid typoid, Oid opclass,
 							  XLogRecPtr insert_lsn, List **processed);
+extern void o_cache_member_type(Oid datoid, Oid typoid, XLogRecPtr insert_lsn,
+								List **processed);
 extern bool custom_type_try_add_hash_fn_if_needed(Oid typoid,
 												  Oid opclass,
 												  List **processed);
