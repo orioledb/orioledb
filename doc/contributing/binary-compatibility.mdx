@@ -17,7 +17,7 @@ related version variables. Currently it contains the following version variables
 
 Three more version variables are defined in other files or have special semantics:
 
-- `ORIOLEDB_WAL_VERSION` (`include/recovery/wal.h`) - version of OrioleDB WAL format
+- `ORIOLEDB_WAL_VERSION` (`include/recovery/wal_record.h`) - version of OrioleDB WAL format
 - `ORIOLEDB_CHECKPOINT_CONTROL_VERSION` (`include/checkpoint/control.h`) - version of OrioleDB control file format
 - `ORIOLEDB_CHECKPOINT_VERSION` (`include/orioledb.h`) - version of checkpoint on-disk format (undo log, xid files, etc.)
 
@@ -32,7 +32,7 @@ is always accepted.
 If you change the relevant format and its version wasn't incremented since the last
 release, you need to increment it. To check whether it was already bumped,
 compare these files against the last release tag, e.g.
-`git diff <last-tag> -- include/orioledb.h include/recovery/wal.h include/checkpoint/control.h`.
+`git diff <last-tag> -- include/orioledb.h include/recovery/wal_record.h include/checkpoint/control.h`.
 
 ### Bumping `ORIOLEDB_BINARY_VERSION`
 
@@ -63,6 +63,21 @@ i.e. the replica is consistent and ready to apply WAL from the primary.
 Additionally, `orioledb_version.txt` is generated at build time and
 installed alongside the extension SQL files (in `$(sharedir)/extension/`),
 so the installed version can be checked without a running server.
+
+### Divergence rewind keys
+
+`ORIOLEDB_XLOG_REWIND_KEYS` records use their own explicit format version
+(`REWIND_KEYS_WAL_VERSION`). Their headers are encoded field by field with
+fixed-width integers in network byte order; they must not be written as a
+native C struct. Readers reject unknown versions.
+
+Introducing version 1 of this format does not bump `ORIOLEDB_BINARY_VERSION`,
+`ORIOLEDB_SYS_TREE_VERSION`, `ORIOLEDB_PAGE_VERSION`, or
+`ORIOLEDB_COMPRESS_VERSION`: the format was added on an unreleased feature
+branch, is not part of pages, system trees, or compressed data, and carries its
+own compatibility boundary. A future incompatible change must bump
+`REWIND_KEYS_WAL_VERSION` and either provide an explicit compatibility path
+or reject the older format.
 
 ## Cross-architecture support
 
