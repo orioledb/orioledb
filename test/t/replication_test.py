@@ -1135,6 +1135,12 @@ class ReplicationTest(BaseTest):
 				master.safe_psql("""
 					CHECKPOINT;
 				""")
+			# The backend drops o_test as it exits, without WAL.  A backup
+			# taken before that would leave its files on the replica for good.
+			deadline = time.monotonic() + 300
+			while not self.all_tables_dropped(master):
+				self.assertLess(time.monotonic(), deadline)
+				time.sleep(0.1)
 			with self.getReplica() as replica:
 				replica.start()
 				with master.connect() as con1:
