@@ -35,6 +35,8 @@ extern void rewind_keys_finish_process(int worker_id);
 extern void rewind_keys_captured_all(XLogRecPtr switchpoint, OXid xid_floor);
 extern void rewind_keys_save(XLogRecPtr switchpoint);
 extern bool rewind_tree_revived(ORelOids oids);
+extern bool rewind_applied;
+extern void rewind_builds_consistent(void);
 
 /*
  * Whether a redo callback meets a tuple its own transaction wrote, and so

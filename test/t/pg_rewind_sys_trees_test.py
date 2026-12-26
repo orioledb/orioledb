@@ -7,6 +7,7 @@ from shutil import rmtree
 import socket
 import struct
 import subprocess
+import threading
 import time
 from tempfile import mkdtemp
 from typing import List
@@ -624,8 +625,7 @@ class PgRewindSysTreesTest(PgRewindBase):
 					                                  replica.port,
 					                                  master_slot,
 					                                  expect_error=True)
-					self.assertIn(b'is changing a table or index definition',
-					              err)
+					self.assertIn(b'could not lock OrioleDB source tree', err)
 				finally:
 					in_progress.rollback_source_ddl()
 				self.pg_rewind_master(master,
@@ -715,8 +715,8 @@ class PgRewindSysTreesTest(PgRewindBase):
 	DDL_CREATE_PAD_IDX = "CREATE INDEX o_test_pad_idx ON o_test (pad)"
 	DDL_ADD_COLUMN = "ALTER TABLE o_test ADD COLUMN x integer"
 
-	def ddl_scans(self, node):
-		con = node.connect()
+	def ddl_scans(self, node, dbname='postgres'):
+		con = node.connect(dbname=dbname)
 		con.execute("SET enable_bitmapscan = off")
 		result = {}
 		for name, qual in [('seq', 'true'), ('pkey', 'id > 0'),
@@ -786,12 +786,18 @@ class PgRewindSysTreesTest(PgRewindBase):
 		    self.DDL_SOURCE_DML
 		], [self.DDL_TARGET_DML], promote_and_update)
 
-	def check_open_source_ddl(self, ddl, commit):
+	def check_open_source_ddl(self,
+	                          ddl,
+	                          commit=True,
+	                          dbname='postgres',
+	                          setup=''):
 		"""
-        The source runs ddl in a transaction open during pg_rewind.  The
-        tree it builds is in neither the committed definitions nor the
-        replay before the consistency point, so pg_rewind refuses and
-        succeeds once the transaction is over.
+        The source runs ddl in a transaction open during pg_rewind and
+        finishes it afterwards.  A tree the DDL builds is not among the
+        committed definitions pg_rewind takes from the source, and the
+        target replays the build before its consistency point.  Every scan
+        of o_test must give the source's rows on both nodes, and the
+        rewound node must stay writable once promoted.
         """
 		with self.node as master:
 			self.enable_archive(master)
@@ -801,8 +807,217 @@ class PgRewindSysTreesTest(PgRewindBase):
                     CREATE EXTENSION orioledb;
                     SELECT pg_create_physical_replication_slot('replica');
                 """)
-				self.run_sql(
-				    master,
+				if dbname != 'postgres':
+					master.safe_psql(f"CREATE DATABASE {dbname}")
+					master.safe_psql("CREATE EXTENSION orioledb",
+					                 dbname=dbname)
+				master.safe_psql(self.create_table_sql('o_test', 1000) +
+				                 self.DDL_SETUP + setup +
+				                 self.create_table_sql('o_other', 10),
+				                 dbname=dbname)
+				replica.append_conf(primary_slot_name='replica')
+				replica.start()
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.promote()
+				replica.safe_psql("CHECKPOINT;")
+				master.safe_psql(self.DDL_TARGET_DML, dbname=dbname)
+				replica.safe_psql(
+				    "SELECT pg_create_physical_replication_slot('origin')")
+				con = replica.connect(dbname=dbname)
+				con.begin()
+				con.execute(ddl)
+				ddl_pid = con.pid
+
+				# A DDL that conflicts with the lock pg_rewind takes on a
+				# tree finishes while pg_rewind waits for it, any other
+				# after pg_rewind
+				result = {}
+
+				def rewind():
+					try:
+						result['ret'] = self.pg_rewind_master(
+						    master, replica.port, 'origin')
+					except Exception as e:
+						result['ret'] = e
+
+				os.environ['PGOPTIONS'] = '-c lock_timeout=5min'
+				try:
+					thread = threading.Thread(target=rewind)
+					thread.start()
+					waited = False
+					while thread.is_alive() and not waited:
+						waited = replica.execute(f"""
+                            SELECT count(*) > 0 FROM pg_locks
+                                WHERE NOT granted AND {ddl_pid} = ANY (
+                                    pg_blocking_pids(pid))
+                        """)[0][0]
+						time.sleep(0.05)
+					if commit:
+						con.commit()
+					else:
+						con.rollback()
+					con.close()
+					thread.join()
+				finally:
+					del os.environ['PGOPTIONS']
+				if isinstance(result['ret'], Exception):
+					raise result['ret']
+				self.start_master_as_standby(
+				    master, replica, {
+				        "host": replica.host,
+				        "port": replica.port,
+				        "gssencmode": 'disable',
+				        "target_session_attrs": 'any'
+				    }, 'origin')
+				replica.safe_psql(self.DDL_SOURCE_DML, dbname=dbname)
+				self.catchup_orioledb(master)
+				expected = self.ddl_scans(replica, dbname)
+				self.assertGreater(len(expected['seq']), 0)
+				self.assertEqual(self.ddl_scans(master, dbname), expected)
+				self.assertEqual(
+				    master.execute("SELECT count(*) FROM o_other",
+				                   dbname=dbname) if self.has_table(
+				                       master, 'o_other', dbname) else None,
+				    replica.execute("SELECT count(*) FROM o_other",
+				                    dbname=dbname) if self.has_table(
+				                        replica, 'o_other', dbname) else None)
+
+				if dbname == 'postgres':
+					for node in (master, replica):
+						self.check_scans_agree(node, [
+						    "SELECT id, val FROM o_test "
+						    "WHERE pad = repeat('x', 60) ORDER BY id"
+						])
+				if self.has_table(replica, 'o_new', dbname):
+					for node in (master, replica):
+						self.check_scans_agree(node, [
+						    "SELECT id, val FROM o_new WHERE val >= '' "
+						    "ORDER BY id"
+						])
+					self.assertEqual(self.table_digest(master, 'o_new'),
+					                 self.table_digest(replica, 'o_new'))
+
+				replica.stop()
+				master.promote()
+				master.safe_psql(
+				    "UPDATE o_test SET val = 'after' WHERE id % 10 = 3",
+				    dbname=dbname)
+				scans = self.ddl_scans(master, dbname)
+				for name, rows in scans.items():
+					self.assertEqual(rows, scans['seq'], name)
+
+	@staticmethod
+	def has_table(node, table, dbname):
+		return node.execute(f"SELECT to_regclass('{table}') IS NOT NULL",
+		                    dbname=dbname)[0][0]
+
+	def test_pg_rewind_sys_trees_source_open_create_index(self):
+		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX)
+
+	def test_pg_rewind_sys_trees_source_open_create_unique_index(self):
+		self.check_open_source_ddl(
+		    "CREATE UNIQUE INDEX o_test_pad_idx ON o_test (pad, id)")
+
+	def test_pg_rewind_sys_trees_source_open_create_index_rolled_back(self):
+		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, False)
+
+	def test_pg_rewind_sys_trees_source_open_reindex_index(self):
+		self.check_open_source_ddl("REINDEX INDEX o_test_val_idx")
+
+	def test_pg_rewind_sys_trees_source_open_reindex_table(self):
+		self.check_open_source_ddl("REINDEX TABLE o_test")
+
+	def test_pg_rewind_sys_trees_source_open_reindex_rolled_back(self):
+		self.check_open_source_ddl("REINDEX TABLE o_test", False)
+
+	def test_pg_rewind_sys_trees_source_open_drop_index(self):
+		self.check_open_source_ddl("DROP INDEX o_test_val_idx")
+
+	def test_pg_rewind_sys_trees_source_open_add_column(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ADD COLUMN x integer DEFAULT 5")
+
+	def test_pg_rewind_sys_trees_source_open_add_column_volatile(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ADD COLUMN x float8 DEFAULT random()")
+
+	def test_pg_rewind_sys_trees_source_open_drop_column(self):
+		self.check_open_source_ddl("ALTER TABLE o_test ADD COLUMN x integer;"
+		                           "ALTER TABLE o_test DROP COLUMN x")
+
+	def test_pg_rewind_sys_trees_source_open_alter_type(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ALTER COLUMN pad TYPE varchar(100) "
+		    "USING pad || ''")
+
+	def test_pg_rewind_sys_trees_source_open_alter_indexed_type(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ALTER COLUMN val TYPE varchar(100) "
+		    "USING val || ''")
+
+	def test_pg_rewind_sys_trees_source_open_alter_type_rolled_back(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ALTER COLUMN pad TYPE varchar(100) "
+		    "USING pad || ''", False)
+
+	def test_pg_rewind_sys_trees_source_open_drop_primary_key(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test DROP CONSTRAINT o_test_pkey")
+
+	def test_pg_rewind_sys_trees_source_open_add_primary_key(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test DROP CONSTRAINT o_test_pkey;"
+		    "ALTER TABLE o_test ADD PRIMARY KEY (id)")
+
+	def test_pg_rewind_sys_trees_source_open_truncate(self):
+		self.check_open_source_ddl(
+		    "TRUNCATE o_test; INSERT INTO o_test "
+		    "SELECT id, 'new', 'p' FROM generate_series(1, 300) id")
+
+	def test_pg_rewind_sys_trees_source_open_truncate_rolled_back(self):
+		self.check_open_source_ddl("TRUNCATE o_test", False)
+
+	def test_pg_rewind_sys_trees_source_open_drop_table(self):
+		self.check_open_source_ddl("DROP TABLE o_other")
+
+	def test_pg_rewind_sys_trees_source_open_create_table(self):
+		self.check_open_source_ddl(
+		    self.create_table_sql('o_new', 100) +
+		    "CREATE INDEX o_new_val_idx ON o_new (val)")
+
+	def test_pg_rewind_sys_trees_source_open_add_bridge(self):
+		self.check_open_source_ddl("ALTER TABLE o_test SET (index_bridging)")
+
+	def test_pg_rewind_sys_trees_source_open_add_bridge_hash_index(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test SET (index_bridging);"
+		    "CREATE INDEX o_test_pad_idx ON o_test USING hash (pad)")
+
+	def test_pg_rewind_sys_trees_source_open_remove_bridge(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test RESET (index_bridging)",
+		    setup="ALTER TABLE o_test SET (index_bridging);")
+
+	def test_pg_rewind_sys_trees_source_open_add_bridge_rolled_back(self):
+		self.check_open_source_ddl("ALTER TABLE o_test SET (index_bridging)",
+		                           False)
+
+	def test_pg_rewind_sys_trees_source_open_ddl_restartpoint_crash(self):
+		"""
+        The rewound target makes a restartpoint before it replays the
+        source's build and crashes.  The rewind file is gone then, but the
+        recovery after the crash must still build the index.
+        """
+		with self.node as master:
+			self.enable_archive(master)
+			master.start()
+			with self.getReplica() as replica:
+				master.safe_psql("""
+                    CREATE EXTENSION orioledb;
+                    SELECT pg_create_physical_replication_slot('replica');
+                """)
+				master.safe_psql(
 				    self.create_table_sql('o_test', 1000) + self.DDL_SETUP)
 				replica.append_conf(primary_slot_name='replica')
 				replica.start()
@@ -813,24 +1028,53 @@ class PgRewindSysTreesTest(PgRewindBase):
 				master.safe_psql(self.DDL_TARGET_DML)
 				replica.safe_psql(
 				    "SELECT pg_create_physical_replication_slot('origin')")
+				replica.safe_psql("CREATE TABLE filler (x int) USING heap")
+
+				# The restartpoint redo in a finished segment, the build in a
+				# later one
+				replica.safe_psql("CHECKPOINT")
+				hold_seg = replica.execute(
+				    "SELECT pg_walfile_name(pg_current_wal_insert_lsn())"
+				)[0][0]
+				replica.safe_psql("SELECT pg_switch_wal()")
 				con = replica.connect()
 				con.begin()
-				con.execute(ddl)
-				_, _, err = self.pg_rewind_master(master,
-				                                  replica.port,
-				                                  'origin',
-				                                  expect_error=True)
-				self.assertIn(b'is changing a table or index definition', err)
-				self.assertFalse(
-				    os.path.exists(
-				        os.path.join(master.data_dir, 'orioledb_data',
-				                     'rewind')))
-				if commit:
-					con.commit()
-				else:
-					con.rollback()
-				con.close()
+				con.execute(self.DDL_CREATE_PAD_IDX)
+				replica.safe_psql("SELECT pg_switch_wal()")
+				replica.safe_psql("INSERT INTO filler VALUES (1)")
 				self.pg_rewind_master(master, replica.port, 'origin')
+
+				# Replay stops before the build, and so before the consistency
+				# point
+				pg_wal = os.path.join(master.data_dir, 'pg_wal')
+				for name in os.listdir(pg_wal):
+					later = name[8:] > hold_seg[8:]
+					if re.fullmatch('[0-9A-F]{24}', name) and later:
+						os.unlink(os.path.join(pg_wal, name))
+				hold = os.path.join(master.base_dir, 'hold')
+				open(hold, 'w').close()
+				master.append_conf(port=master.port,
+				                   restore_command=f'test ! -f {hold} && '
+				                   f'cp {self.archive_dir}/%f %p',
+				                   checkpoint_timeout='30s')
+				signal_name = os.path.join(master.data_dir, "standby.signal")
+				open(signal_name, 'a').close()
+				rewind_file = os.path.join(master.data_dir, 'orioledb_data',
+				                           'rewind')
+				master.start(wait=False)
+				deadline = time.time() + 120
+				while os.path.exists(rewind_file) and time.time() < deadline:
+					time.sleep(0.5)
+				self.assertFalse(os.path.exists(rewind_file),
+				                 "no restartpoint removed the rewind file")
+				with open(master.pg_log_file) as f:
+					self.assertNotIn('consistent recovery state reached',
+					                 f.read())
+				master.stop(['-m', 'immediate'])
+				os.unlink(hold)
+
+				con.commit()
+				con.close()
 				self.start_master_as_standby(
 				    master, replica, {
 				        "host": replica.host,
@@ -840,21 +1084,22 @@ class PgRewindSysTreesTest(PgRewindBase):
 				    }, 'origin')
 				replica.safe_psql(self.DDL_SOURCE_DML)
 				self.catchup_orioledb(master)
-				expected = self.ddl_scans(replica)['seq']
-				self.assertEqual(len(expected), 1000)
-				for node in (master, replica):
-					for name, rows in self.ddl_scans(node).items():
-						self.assertEqual(rows, expected,
-						                 f"{name} scan on port {node.port}")
+				expected = self.ddl_scans(replica)
+				self.assertEqual(len(expected['pad']), 1000)
+				self.assertEqual(self.ddl_scans(master), expected)
+				self.assertFalse(
+				    os.path.exists(
+				        os.path.join(master.data_dir, 'orioledb_data',
+				                     'rewind_builds')))
 
-	def test_pg_rewind_sys_trees_source_open_create_index(self):
-		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, True)
+	def test_pg_rewind_sys_trees_source_open_ddl_other_database(self):
+		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, dbname='db2')
 
-	def test_pg_rewind_sys_trees_source_open_reindex_index(self):
-		self.check_open_source_ddl("REINDEX INDEX o_test_val_idx", True)
-
-	def test_pg_rewind_sys_trees_source_open_ddl_rolled_back(self):
-		self.check_open_source_ddl(self.DDL_CREATE_PAD_IDX, False)
+	def test_pg_rewind_sys_trees_source_open_rewrite_other_database(self):
+		self.check_open_source_ddl(
+		    "ALTER TABLE o_test ALTER COLUMN pad TYPE varchar(100) "
+		    "USING pad || ''",
+		    dbname='db2')
 
 	def test_pg_rewind_sys_trees_source_new_table_index(self):
 		"""

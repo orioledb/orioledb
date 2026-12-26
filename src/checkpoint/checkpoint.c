@@ -2622,6 +2622,7 @@ o_after_checkpoint_cleanup_hook(XLogRecPtr checkPointRedo, int flags)
 
 		/* checkPointRedo is the end of recovery: a new timeline starts here.  */
 		rewind_keys_save(checkPointRedo);
+		rewind_builds_consistent();
 
 		write_orioledb_version_file();
 	}

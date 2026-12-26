@@ -57,11 +57,11 @@ on the source and retry.  To make it wait for the lock instead, set
 `PGOPTIONS="-c lock_timeout=1min"`; it then fails only when the timeout
 expires.
 
-`pg_rewind` also fails while a source transaction that changes the definition
-of an OrioleDB table or index (`CREATE INDEX`, `REINDEX`, `ALTER TABLE`,
-`TRUNCATE` and the like) is still open: finish it and retry.  Do not run such
-commands on the source until `pg_rewind` has finished, either: an index or
-table they build in the meantime can be missing from the rewound target.
+DDL may run on the source during `pg_rewind`.  Most of it (`ALTER TABLE`,
+`TRUNCATE`, `REINDEX TABLE`, `DROP` and the like) holds a lock that conflicts
+with the one above when it touches a table the target changed.  An index or
+table that the source builds after `pg_rewind` took its rows is built by the
+target when it replays the build, before it reaches the consistency point.
 
 ## Transactions in progress at the failover
 

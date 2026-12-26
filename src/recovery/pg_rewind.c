@@ -875,57 +875,6 @@ get_tup_oxid_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
 	return OTupleFetchMatch;
 }
 
-static TupleFetchCallbackResult
-open_definition_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
-						 bool deleted, void *arg, bool oxidIsFinished)
-{
-	OXid	   *open_oxid = arg;
-
-	if (!oxidIsFinished && !OXidIsValid(*open_oxid) &&
-		tupOxid != get_current_oxid_if_any() &&
-		COMMITSEQNO_IS_INPROGRESS(oxid_get_csn(tupOxid, false)))
-		*open_oxid = tupOxid;
-	return OTupleFetchMatch;
-}
-
-/*
- * A table or index definition the source is changing in a transaction still
- * open.  The tree it builds is neither in the committed definitions sent to
- * the target nor rebuilt by the target's replay before the consistency
- * point, so the rewound index would be empty or stale.
- */
-static void
-check_rewind_source_definitions(void)
-{
-	static const int trees[] = {SYS_TREES_O_TABLES, SYS_TREES_O_INDICES};
-	int			i;
-
-	for (i = 0; i < lengthof(trees); i++)
-	{
-		BTreeDescr *td = get_sys_tree(trees[i]);
-		BTreeIterator *iter;
-		OXid		open_oxid = InvalidOXid;
-
-		iter = o_btree_iterator_create(td, NULL, BTreeKeyNone,
-									   &o_non_deleted_snapshot,
-									   ForwardScanDirection);
-		o_btree_iterator_set_callback(iter, open_definition_callback,
-									  &open_oxid);
-		while (!OXidIsValid(open_oxid) &&
-			   !O_TUPLE_IS_NULL(o_btree_iterator_fetch(iter, NULL, NULL,
-													   BTreeKeyNone, true,
-													   NULL)))
-			CHECK_FOR_INTERRUPTS();
-		btree_iterator_free(iter);
-
-		if (OXidIsValid(open_oxid))
-			ereport(ERROR,
-					(errcode(ERRCODE_OBJECT_IN_USE),
-					 errmsg("OrioleDB rewind source transaction " UINT64_FORMAT " is changing a table or index definition", open_oxid),
-					 errhint("Finish the transaction on the source, then retry pg_rewind.")));
-	}
-}
-
 /*
  * Keep the tree from being dropped or rewritten while it is read.  A source
  * transaction may hold a conflicting lock for as long as it likes, so do not
@@ -933,16 +882,170 @@ check_rewind_source_definitions(void)
  * Fetch the descriptor after taking the lock and accepting invalidations.
  */
 static void
+lock_rewind_source_tree_failed(ORelOids *oids)
+{
+	ereport(ERROR,
+			(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
+			 errmsg("could not lock OrioleDB source tree (%u, %u, %u)",
+					oids->datoid, oids->reloid, oids->relnode),
+			 errhint("Finish transactions holding conflicting locks on the source, then retry pg_rewind.")));
+}
+
+static void
 lock_rewind_source_tree(ORelOids *oids)
 {
 	if (LockTimeout > 0)
 		o_tables_rel_lock(oids, AccessShareLock);
 	else if (!o_tables_rel_try_lock(oids, AccessShareLock, NULL))
-		ereport(ERROR,
-				(errcode(ERRCODE_LOCK_NOT_AVAILABLE),
-				 errmsg("could not lock OrioleDB source tree (%u, %u, %u)",
-						oids->datoid, oids->reloid, oids->relnode),
-				 errhint("Finish transactions holding conflicting locks on the source, then retry pg_rewind.")));
+		lock_rewind_source_tree_failed(oids);
+}
+
+typedef struct
+{
+	ORelOids   *oids;
+	int			n;
+	int			allocated;
+} RewindLockSet;
+
+static bool
+lock_set_has(RewindLockSet *set, ORelOids oids)
+{
+	int			i;
+
+	for (i = 0; i < set->n; i++)
+		if (ORelOidsIsEqual(set->oids[i], oids))
+			return true;
+	return false;
+}
+
+static void
+lock_set_add(RewindLockSet *set, ORelOids oids)
+{
+	if (lock_set_has(set, oids))
+		return;
+	if (set->n == set->allocated)
+	{
+		set->allocated = set->allocated ? set->allocated * 2 : 64;
+		set->oids = set->oids ?
+			repalloc(set->oids, sizeof(ORelOids) * set->allocated) :
+			palloc(sizeof(ORelOids) * set->allocated);
+	}
+	set->oids[set->n++] = oids;
+}
+
+static void
+lacking_tree_lock_callback(OIndexType type, ORelOids treeOids,
+						   ORelOids tableOids, void *arg)
+{
+	if (rewind_target_lacks_tree(treeOids))
+		lock_set_add((RewindLockSet *) arg, treeOids);
+}
+
+/*
+ * Locks the trees the target sent keys of and those it lacks before anything
+ * is exported, so that a DDL holding a conflicting lock is over before the
+ * definitions and the lacking trees are taken.  Wait for one lock at a time,
+ * holding none: the DDL may want another of the trees, as REINDEX TABLE
+ * does.  A DDL that committed meanwhile can leave the target lacking more
+ * trees: lock those too.
+ */
+static void
+lock_rewind_source_trees(void)
+{
+	MemoryContext cxt;
+	MemoryContext oldcxt;
+	RewindLockSet keyed = {0};
+	RewindLockSet locked = {0};
+	off_t		offset = 0;
+
+	cxt = AllocSetContextCreate(CurrentMemoryContext,
+								"orioledb rewind lock keys row",
+								ALLOCSET_DEFAULT_SIZES);
+	while (true)
+	{
+		RewindKeysRow row = {0};
+		Pointer		keys;
+		bool		has_row;
+
+		CHECK_FOR_INTERRUPTS();
+		MemoryContextReset(cxt);
+		oldcxt = MemoryContextSwitchTo(cxt);
+		has_row = read_target_keys_row(&offset, &row, &keys);
+		MemoryContextSwitchTo(oldcxt);
+		if (!has_row)
+			break;
+		if (!IS_SYS_TREE_OIDS(row.oids))
+			lock_set_add(&keyed, row.oids);
+	}
+	MemoryContextDelete(cxt);
+
+	while (true)
+	{
+		RewindLockSet wanted = {0};
+		bool		waited = false;
+		int			i;
+
+		for (i = 0; i < keyed.n; i++)
+			lock_set_add(&wanted, keyed.oids[i]);
+		if (rewind_target_trees != NULL)
+			o_indices_foreach_oids(lacking_tree_lock_callback, &wanted);
+
+		for (i = 0; i < wanted.n && !waited; i++)
+		{
+			ORelOids	oids = wanted.oids[i];
+			int			j;
+
+			CHECK_FOR_INTERRUPTS();
+			if (lock_set_has(&locked, oids))
+				continue;
+			if (o_tables_rel_try_lock(&oids, AccessShareLock, NULL))
+			{
+				lock_set_add(&locked, oids);
+				continue;
+			}
+			if (LockTimeout <= 0)
+			{
+				/*
+				 * A tree the target lacks may be the one an open CREATE INDEX
+				 * or REINDEX builds: the target replays that build.  The
+				 * export locks a tree it sends again.
+				 */
+				if (!lock_set_has(&keyed, oids))
+					continue;
+				lock_rewind_source_tree_failed(&oids);
+			}
+
+			for (j = 0; j < locked.n; j++)
+				o_tables_rel_unlock(&locked.oids[j], AccessShareLock);
+			locked.n = 0;
+			o_tables_rel_lock(&oids, AccessShareLock);
+			o_tables_rel_unlock(&oids, AccessShareLock);
+			waited = true;
+		}
+		if (wanted.oids)
+			pfree(wanted.oids);
+		if (waited)
+			continue;
+		if (LockTimeout <= 0)
+			break;
+
+		/* Nothing was waited for, but a lock may have let a DDL commit */
+		wanted.oids = NULL;
+		wanted.n = wanted.allocated = 0;
+		if (rewind_target_trees != NULL)
+			o_indices_foreach_oids(lacking_tree_lock_callback, &wanted);
+		for (i = 0; i < wanted.n; i++)
+			if (!lock_set_has(&locked, wanted.oids[i]))
+				break;
+		if (wanted.oids)
+			pfree(wanted.oids);
+		if (i == wanted.n)
+			break;
+	}
+	if (keyed.oids)
+		pfree(keyed.oids);
+	if (locked.oids)
+		pfree(locked.oids);
 }
 
 /*
@@ -1659,7 +1762,7 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 
 	PG_TRY();
 	{
-		check_rewind_source_definitions();
+		lock_rewind_source_trees();
 		rewind_defs_start(oldcxt);
 		while (true)
 		{
@@ -1735,6 +1838,45 @@ orioledb_pg_rewind_new_row_versions(PG_FUNCTION_ARGS)
 #define REWIND_ROWS_PER_OXID 1024
 
 bool		rewind_rows_applying = false;
+
+/*
+ * The recovery applied a rewind file and has not reached the consistency
+ * point yet.  The trees the source built after the rows were taken are
+ * missing until the replay builds them, see handle_o_tables_meta_unlock().
+ * A restartpoint removes the rewind file, so the marker file keeps this for
+ * the recovery after a crash.
+ */
+bool		rewind_applied = false;
+
+#define REWIND_BUILDS_MARKER	ORIOLEDB_DATA_DIR "/rewind_builds"
+
+static void
+create_rewind_builds_marker(void)
+{
+	int			fd;
+
+	fd = OpenTransientFile(REWIND_BUILDS_MARKER, O_CREAT | O_WRONLY | PG_BINARY);
+	if (fd < 0 || pg_fsync(fd) != 0)
+		ereport(FATAL, (errcode_for_file_access(),
+						errmsg("could not create file \"%s\": %m",
+							   REWIND_BUILDS_MARKER)));
+	CloseTransientFile(fd);
+	fsync_fname(ORIOLEDB_DATA_DIR, true);
+}
+
+/*
+ * The recovery is consistent, or over: called by the startup process once it
+ * is consistent and by the end-of-recovery checkpoint.
+ */
+void
+rewind_builds_consistent(void)
+{
+	if (unlink(REWIND_BUILDS_MARKER) < 0 && errno != ENOENT)
+		ereport(WARNING, (errcode_for_file_access(),
+						  errmsg("could not remove file \"%s\": %m",
+								 REWIND_BUILDS_MARKER)));
+	rewind_applied = false;
+}
 static OXid rewind_xid_floor = InvalidOXid;
 static int	rewind_rows_in_oxid = 0;
 
@@ -3381,6 +3523,9 @@ replay_rewind(void)
 	OXid		targetNextXid;
 	uint32		i;
 
+	if (access(REWIND_BUILDS_MARKER, F_OK) == 0)
+		rewind_applied = true;
+
 	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
 								   O_RDONLY | PG_BINARY);
 
@@ -3553,5 +3698,7 @@ replay_rewind(void)
 	nrevived_trees = 0;
 	revived_trees_allocated = 0;
 
+	create_rewind_builds_marker();
+	rewind_applied = true;
 	elog(LOG, "orioledb rewind ended");
 }

@@ -4389,6 +4389,8 @@ o_handle_startup_proc_interrupts_hook(void)
 	if (!version_file_written && reachedConsistency)
 	{
 		write_orioledb_version_file();
+		if (rewind_applied)
+			rewind_builds_consistent();
 		version_file_written = true;
 	}
 }
@@ -4880,6 +4882,69 @@ recovery_apply_systree_modify(int sys_tree_num, uint16 type, OTuple tuple,
 	return success;
 }
 
+static bool
+tree_lacks_data(ORelOids *oids)
+{
+	return ORelOidsIsValid(*oids) && !tbl_data_exists(oids);
+}
+
+static bool
+o_table_has_tree(OTable *o_table, ORelOids *oids)
+{
+	int			i;
+
+	if (ORelOidsIsEqual(o_table->oids, *oids) ||
+		ORelOidsIsEqual(o_table->bridge_oids, *oids))
+		return true;
+	for (i = 0; i < o_table->nindices; i++)
+		if (ORelOidsIsEqual(o_table->indices[i].oids, *oids))
+			return true;
+	return false;
+}
+
+static void
+count_new_tree(OTable *old_o_table, ORelOids *oids, int *nnew, int *nlacking)
+{
+	if (!ORelOidsIsValid(*oids) ||
+		(old_o_table && o_table_has_tree(old_o_table, oids)))
+		return;
+	(*nnew)++;
+	if (!tbl_data_exists(oids))
+		(*nlacking)++;
+}
+
+/*
+ * Whether the build of o_table is to be replayed before the consistency
+ * point.  The build normally finds its trees written already, by the node
+ * itself or in the base backup.  A rewound target does not have the trees the
+ * source built after pg_rewind took its rows from it, but has the trees
+ * pg_rewind brought whole from the source.  A TOAST tree is left out: it has
+ * data only once something is TOASTed.
+ *
+ * A rebuild under a new relnode makes all the trees anew: replay it if none
+ * of them has data.  Otherwise the table keeps its trees and the build adds
+ * an index: replay it if a tree lacks data.  The table's older version is
+ * not fetched then: the entries of a version the target also made after the
+ * divergence point are mixed until the replay rewrites them.
+ */
+static bool
+rewind_build_missing(OTable *old_o_table, OTable *o_table)
+{
+	int			nnew = 0;
+	int			nlacking = 0;
+	int			i;
+
+	if (!o_table->has_primary)
+		count_new_tree(old_o_table, &o_table->oids, &nnew, &nlacking);
+	count_new_tree(old_o_table, &o_table->bridge_oids, &nnew, &nlacking);
+	for (i = 0; i < o_table->nindices; i++)
+		count_new_tree(old_o_table, &o_table->indices[i].oids, &nnew,
+					   &nlacking);
+	if (old_o_table)
+		return nnew > 0 && nlacking == nnew;
+	return nlacking > 0;
+}
+
 static void
 handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 {
@@ -4904,7 +4969,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 	if (ORelOidsIsValid(oids))
 		recreate_table_descr_by_oids(oids);
 
-	if (reachedConsistency && ORelOidsIsValid(oids))
+	if ((reachedConsistency || rewind_applied) && ORelOidsIsValid(oids))
 	{
 		OTable	   *new_o_table = NULL;
 		OTable	   *old_o_table = NULL;
@@ -4915,6 +4980,24 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 
 		new_o_table = o_tables_get(oids);
 		Assert(new_o_table);
+
+		if (!reachedConsistency)
+		{
+			ORelOids	oldOids = {oids.datoid, oids.reloid, oldRelnode};
+			OTable	   *rebuilt = OidIsValid(oldRelnode) ?
+				o_tables_get(oldOids) : NULL;
+			bool		build = rewind_build_missing(rebuilt, new_o_table);
+
+			if (rebuilt)
+				pfree(rebuilt);
+			if (!build)
+			{
+				pfree(new_o_table);
+				o_tables_meta_unlock_no_wal();
+				cur_recovery_xid_state->o_tables_meta_locked = false;
+				return;
+			}
+		}
 
 		if (!OidIsValid(oldRelnode))
 		{
