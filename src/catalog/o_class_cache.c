@@ -30,8 +30,11 @@
 #include "catalog/pg_range.h"
 #include "commands/defrem.h"
 #include "miscadmin.h"
+#include "storage/sinval.h"
 #include "tuple/format.h"
 #include "utils/catcache.h"
+#include "utils/inval.h"
+#include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/rel.h"
 #include "utils/syscache.h"
@@ -221,6 +224,37 @@ o_class_cache_refresh(Oid datoid, Oid classoid, Pointer arg)
 	key.common.datoid = datoid;
 	key.keys[0] = ObjectIdGetDatum(classoid);
 	o_sys_cache_refresh_transactional(class_cache, (OSysCacheKey *) &key, arg);
+}
+
+/*
+ * Make every process forget what it cached about the class, including the
+ * descriptor of its composite type in the typcache.
+ *
+ * Recovery does this for each entry it replays or rolls back.  The
+ * invalidations of the transaction's commit record come too late for the
+ * rows it inserted itself, and don't come at all without hot standby.
+ */
+void
+o_class_cache_invalidate(Oid classoid)
+{
+	SharedInvalidationMessage msgs[2];
+
+	msgs[0].cc.id = RELOID;
+	msgs[0].cc.dbId = InvalidOid;
+	msgs[0].cc.hashValue = GetSysCacheHashValue1(RELOID,
+												 ObjectIdGetDatum(classoid));
+	msgs[1].rc.id = SHAREDINVALRELCACHE_ID;
+	msgs[1].rc.dbId = InvalidOid;
+	msgs[1].rc.relId = classoid;
+
+	/* check AddCatcacheInvalidationMessage() for an explanation */
+	VALGRIND_MAKE_MEM_DEFINED(msgs, sizeof(msgs));
+
+	SendSharedInvalidMessages(msgs, lengthof(msgs));
+
+	/* The startup process doesn't receive messages without hot standby. */
+	for (int i = 0; i < lengthof(msgs); i++)
+		LocalExecuteInvalidationMessage(&msgs[i]);
 }
 
 TupleDesc

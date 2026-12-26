@@ -669,6 +669,71 @@ class TypesTest(BaseTest):
 		    node.execute("SELECT COUNT(*) FROM o_test_record_type;")[0][0], 10)
 		node.stop()
 
+	def test_record_index_recovery_altered_type(self):
+		"""
+		Recovery must not order the keys by the definition a composite type
+		had before ALTER TYPE, or got from ALTER TYPE rolled back since.
+		"""
+		node = self.node
+		node.append_conf('autovacuum = off')
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TYPE altered AS (x int, y int);
+			CREATE TYPE rolled_back AS (x int, y int);
+			CREATE TABLE o_test_before (
+				key altered PRIMARY KEY,
+				val rolled_back UNIQUE
+			) USING orioledb;
+			CHECKPOINT;
+		""")
+
+		# Make the recovery cache the original definitions first.
+		node.safe_psql("""
+			INSERT INTO o_test_before
+				SELECT (1, i)::altered, (1, i)::rolled_back
+				FROM generate_series(1, 10) i;
+			DROP TABLE o_test_before;
+		""")
+
+		def alter(typname):
+			return f"""ALTER TYPE {typname}
+				ALTER ATTRIBUTE y TYPE text COLLATE "C";"""
+
+		def fill(table, typname, value):
+			return f"""
+				CREATE TABLE {table} (key {typname} PRIMARY KEY)
+					USING orioledb;
+				INSERT INTO {table}
+					SELECT (1, {value})::{typname}
+					FROM generate_series(1, 1000) i;
+			"""
+
+		text_value = 'md5(i::text)'
+		int_value = 'mod(i * 7919, 1000)'
+		node.safe_psql(
+		    alter('altered') + fill('o_test_same_xact', 'altered', text_value))
+		node.safe_psql(fill('o_test_next_xact', 'altered', text_value))
+		node.safe_psql("BEGIN;" + alter('rolled_back') +
+		               fill('o_test_rolled_back', 'rolled_back', text_value) +
+		               "ROLLBACK;")
+		node.safe_psql(fill('o_test_kept', 'rolled_back', int_value))
+		node.stop(['-m', 'immediate'])
+
+		node.start()
+		for table, typname, value in (('o_test_same_xact', 'altered',
+		                               text_value), ('o_test_next_xact',
+		                                             'altered', text_value),
+		                              ('o_test_kept', 'rolled_back',
+		                               int_value)):
+			self.assertEqual(
+			    node.execute(f"""
+				SELECT count(*) FROM generate_series(1, 1000) i
+				WHERE EXISTS (SELECT 1 FROM {table}
+							  WHERE key = (1, {value})::{typname});
+			""")[0][0], 1000)
+		node.stop()
+
 	def test_record_array_index_recovery(self):
 		class_amount = 0
 		type_amount = 0

@@ -492,6 +492,7 @@ typedef struct OClassArg
 
 O_SYS_CACHE_DECLS(class_cache, OClass, 1);
 extern TupleDesc o_class_cache_search_tupdesc(Oid cc_reloid);
+extern void o_class_cache_invalidate(Oid classoid);
 extern void o_class_cache_refresh(Oid datoid, Oid classoid, Pointer arg);
 extern void o_class_cache_preload_for_column(Oid typoid);
 
