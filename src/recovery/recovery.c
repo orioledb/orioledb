@@ -2352,7 +2352,14 @@ recovery_init(int worker_id)
 	if (worker_id < 0)
 		recovery_xmin = pg_atomic_read_u64(&xid_meta->checkpointRetainXmin);
 
-	if (checkpoint_state->lastCheckpointNumber > 0)
+	/*
+	 * Index build workers never hear that a transaction finished:
+	 * workers_send_oxid_finish() tells the data workers only.  The
+	 * transactions of the xid file would stay in progress in them, and every
+	 * restartpoint would write them out again.
+	 */
+	if (checkpoint_state->lastCheckpointNumber > 0 &&
+		worker_id < recovery_pool_size_guc)
 		read_xids(checkpoint_state->lastCheckpointNumber,
 				  *recovery_single_process,
 				  worker_id);
