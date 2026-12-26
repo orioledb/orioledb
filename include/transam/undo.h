@@ -195,6 +195,13 @@ typedef struct
 	pg_atomic_uint64 checkpointRetainEndLocation;
 
 	/*
+	 * Start of the undo retained for the checkpoints a base backup in
+	 * progress may start from, see checkpoint_backup_pin().
+	 * InvalidUndoLocation when there are none.
+	 */
+	pg_atomic_uint64 backupRetainStartLocation;
+
+	/*
 	 * cleanedLocation - the value of minRetainLocation at the moment of last
 	 * cleanup.
 	 *

@@ -257,6 +257,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/replication_2_test.py \
 						test/t/replication_hot_read_test.py \
 						test/t/replident_full_physical_test.py \
+						test/t/basebackup_checkpoint_test.py \
 						test/t/fuzzy_checkpoint_test.py \
 						test/t/types_test.py \
 						test/t/sys_cache_delete_test.py \

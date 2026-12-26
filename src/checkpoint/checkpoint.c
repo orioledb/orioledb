@@ -126,9 +126,21 @@ typedef struct
 	bool		freeExtents;
 	bool		cleanupMap;
 	bool		punchHoles;
+	bool		freeBufOnMap;
 	uint32		lastMapChkpNum;
+	uint32		freeBufMapChkpNum;
 	uint32		chkpNum;
 } IndexIdItem;
+
+/*
+ * A map file whose removal waits for the end of a base backup.
+ */
+typedef struct
+{
+	SeqBufTag	tag;			/* hash key, zero padded */
+	OIndexType	type;
+	bool		checkFreeBuf;	/* the tree may still be reading it */
+} DeferredMap;
 
 typedef struct
 {
@@ -162,6 +174,9 @@ typedef struct
 CheckpointState *checkpoint_state = NULL;
 static MemoryContext chkp_main_context = NULL;
 static MemoryContext chkp_tree_context = NULL;
+
+/* Map files to remove once no base backup is in progress */
+static HTAB *deferredMaps = NULL;
 
 /*
  * Built with snprintf into a fixed buffer rather than psprintf'd: this name is
@@ -302,6 +317,7 @@ checkpoint_shmem_init(Pointer ptr, bool found)
 			pg_atomic_init_u64(&undo_meta->cleanedGapFileCursor, 0);
 			pg_atomic_init_u64(&undo_meta->checkpointRetainStartLocation, 0);
 			pg_atomic_init_u64(&undo_meta->checkpointRetainEndLocation, 0);
+			pg_atomic_init_u64(&undo_meta->backupRetainStartLocation, InvalidUndoLocation);
 			pg_atomic_init_u64(&undo_meta->cleanedCheckpointStartLocation, 0);
 			pg_atomic_init_u64(&undo_meta->cleanedCheckpointEndLocation, 0);
 		}
@@ -314,6 +330,7 @@ checkpoint_shmem_init(Pointer ptr, bool found)
 		pg_atomic_init_u64(&xid_meta->writeInProgressXmin, FirstNormalTransactionId);
 		pg_atomic_init_u64(&xid_meta->checkpointRetainXmin, FirstNormalTransactionId);
 		pg_atomic_init_u64(&xid_meta->checkpointRetainXmax, FirstNormalTransactionId);
+		pg_atomic_init_u64(&xid_meta->backupRetainXmin, InvalidOXid);
 		pg_atomic_init_u64(&xid_meta->cleanedXmin, FirstNormalTransactionId);
 		pg_atomic_init_u64(&xid_meta->cleanedFileCursor, 0);
 		pg_atomic_init_u64(&xid_meta->cleanedGapFileCursor, 0);
@@ -349,8 +366,15 @@ checkpoint_shmem_init(Pointer ptr, bool found)
 		for (i = 0; i < XID_RECS_QUEUE_SIZE; i++)
 			checkpoint_state->xidRecQueue[i].oxid = InvalidOXid;
 
+		pg_atomic_init_u32(&checkpoint_state->backupPinChkpNum,
+						   CHECKPOINT_NO_BACKUP_PIN);
+
+		start_from_backup_checkpoint();
+
 		if (!get_checkpoint_control_data(&control))
 			return;
+
+		reset_checkpoint_control_copies(&control);
 
 		orioledb_checksums_enabled = control.checksums_enabled;
 
@@ -734,9 +758,21 @@ add_index_id_item(List *list, BTreeDescr *desc)
 	item->chkpNum = checkpoint_state->lastCheckpointNumber;
 	item->freeExtents = OCompressIsValid(desc->compress);
 	item->cleanupMap = false;
+	item->freeBufOnMap = false;
 	item->punchHoles = orioledb_use_sparse_files && !OCompressIsValid(desc->compress);
 	if (remove_old_checkpoint_files)
 	{
+		if (!OCompressIsValid(desc->compress))
+		{
+			SeqBufDescShared *freeBuf = &BTREE_GET_META(desc)->freeBuf;
+
+			/* See defer_map_removal() */
+			SpinLockAcquire(&freeBuf->lock);
+			item->freeBufOnMap = (freeBuf->tag.type == 'm');
+			item->freeBufMapChkpNum = freeBuf->tag.num;
+			SpinLockRelease(&freeBuf->lock);
+		}
+
 		item->lastMapChkpNum = o_get_latest_chkp_num(desc->oids.datoid, desc->oids.relnode,
 													 desc->oids.spcoid,
 													 checkpoint_state->lastCheckpointNumber,
@@ -753,7 +789,8 @@ add_index_id_item(List *list, BTreeDescr *desc)
 		}
 	}
 
-	if (item->cleanupMap || item->freeExtents || item->punchHoles)
+	if (item->cleanupMap || item->freeBufOnMap || item->freeExtents ||
+		item->punchHoles)
 		list = lappend(list, item);
 	else
 		pfree(item);
@@ -819,6 +856,30 @@ unlink_xids_file(uint32 checkpointnum)
 }
 
 /*
+ * Remove the xid files of all the checkpoints but the given one.  A base
+ * backup brings those its source has kept for it, see
+ * checkpoint_hold_for_backup().
+ */
+void
+remove_old_xids_files(uint32 checkpointnum)
+{
+	DIR		   *dir;
+	struct dirent *file;
+
+	dir = AllocateDir(ORIOLEDB_DATA_DIR);
+	while ((file = ReadDir(dir, ORIOLEDB_DATA_DIR)) != NULL)
+	{
+		uint32		file_chkp;
+		char		c;
+
+		if (sscanf(file->d_name, "%u.xid%c", &file_chkp, &c) == 1 &&
+			file_chkp != checkpointnum)
+			unlink_xids_file(file_chkp);
+	}
+	FreeDir(dir);
+}
+
+/*
  * Start this checkpoint's xid file from scratch.
  *
  * open_xids_file() opens without O_TRUNC, because every flush reopens the
@@ -843,6 +904,169 @@ truncate_xids_file(uint32 checkpointnum)
 							   xid_filename)));
 	FileClose(file);
 	pfree(xid_filename);
+}
+
+/*
+ * Tells whether the checkpoint that has just written its control file has to
+ * keep everything it would release otherwise.
+ *
+ * A base backup copies the files of a running cluster one at a time, so the
+ * checkpoints whole in it are the ones that were complete when it started,
+ * and only if nothing they consist of has been released since: the blocks a
+ * later checkpoint freed, map and xid files, undo and the control file
+ * itself.  The first checkpoint to complete during a backup pins the one it
+ * replaces, and the pin stays until a checkpoint completes with no backup in
+ * progress.  See start_from_backup_checkpoint() for the other side.
+ */
+static bool
+checkpoint_hold_for_backup(uint32 chkp_num)
+{
+	if (!have_backup_in_progress())
+	{
+		remove_checkpoint_control_copies(chkp_num);
+
+		/*
+		 * A backup that has started meanwhile may have taken a copy removed
+		 * just now.  Nothing else of those checkpoints is released yet.
+		 */
+		if (!have_backup_in_progress())
+			return false;
+	}
+
+	if (!checkpoint_backup_pinned())
+	{
+		pg_atomic_write_u32(&checkpoint_state->backupPinChkpNum,
+							checkpoint_state->lastCheckpointNumber);
+		/* can_use_checkpoint_extents() reads lastCheckpointNumber first */
+		pg_write_barrier();
+	}
+	return true;
+}
+
+/*
+ * Remember a map file to remove after the base backup.
+ *
+ * A map a tree still reads its free blocks from is left to the tree, see
+ * get_free_disk_offset().  But that one doesn't remove anything during a
+ * backup, so such a map is remembered too, with checkFreeBuf set.
+ */
+static void
+defer_map_removal(IndexIdItem *item, uint32 chkp_num, bool check_free_buf)
+{
+	SeqBufTag	tag;
+	DeferredMap *entry;
+	bool		found;
+
+	if (deferredMaps == NULL)
+	{
+		HASHCTL		ctl;
+
+		memset(&ctl, 0, sizeof(ctl));
+		ctl.keysize = sizeof(SeqBufTag);
+		ctl.entrysize = sizeof(DeferredMap);
+		ctl.hcxt = TopMemoryContext;
+		deferredMaps = hash_create("OrioleDB deferred map files", 256, &ctl,
+								   HASH_ELEM | HASH_BLOBS | HASH_CONTEXT);
+	}
+
+	memset(&tag, 0, sizeof(tag));
+	tag.type = 'm';
+	tag.num = chkp_num;
+	tag.key.oids = item->oids;
+
+	entry = (DeferredMap *) hash_search(deferredMaps, &tag, HASH_ENTER, &found);
+	if (!found)
+	{
+		entry->type = item->type;
+		entry->checkFreeBuf = check_free_buf;
+	}
+	else if (check_free_buf)
+		entry->checkFreeBuf = true;
+}
+
+/*
+ * Tells whether the tree reads its free blocks from the given map file.
+ */
+static bool
+map_is_free_buf(DeferredMap *map)
+{
+	ORelOids	oids = map->tag.key.oids;
+	BTreeDescr *desc;
+	SeqBufDescShared *freeBuf;
+	bool		result;
+
+	if (IS_SYS_TREE_OIDS(oids))
+	{
+		desc = get_sys_tree(oids.reloid);
+	}
+	else
+	{
+		OIndexDescr *descr;
+
+		descr = o_fetch_index_descr(oids, map->type, true, NULL);
+		if (descr == NULL)
+			return false;		/* the tree is gone */
+		desc = &descr->desc;
+	}
+
+	o_btree_load_shmem_pinned(desc);
+	freeBuf = &BTREE_GET_META(desc)->freeBuf;
+	SpinLockAcquire(&freeBuf->lock);
+	result = (freeBuf->tag.type == 'm' && freeBuf->tag.num == map->tag.num);
+	SpinLockRelease(&freeBuf->lock);
+	btree_unpin_meta_page();
+
+	if (!IS_SYS_TREE_OIDS(oids))
+		o_tables_rel_unlock_extended(&oids, AccessShareLock, true);
+
+	return result;
+}
+
+/*
+ * Remove the map files kept for a base backup that is over.
+ */
+static void
+remove_deferred_maps(void)
+{
+	HASH_SEQ_STATUS status;
+	DeferredMap *entry;
+	DeferredMap *maps;
+	long		count;
+	long		i;
+
+	if (deferredMaps == NULL)
+		return;
+
+	/* No scan is left open if something below fails */
+	count = hash_get_num_entries(deferredMaps);
+	maps = (DeferredMap *) palloc(sizeof(DeferredMap) * Max(count, 1));
+	i = 0;
+	hash_seq_init(&status, deferredMaps);
+	while ((entry = (DeferredMap *) hash_seq_search(&status)) != NULL)
+		maps[i++] = *entry;
+	Assert(i == count);
+
+	for (i = 0; i < count; i++)
+	{
+		DeferredMap *map = &maps[i];
+		ORelOids   *oids = &map->tag.key.oids;
+		uint32		latest;
+
+		/* Never the map the next start would load the tree from */
+		latest = o_get_latest_chkp_num(oids->datoid, oids->relnode,
+									   oids->spcoid,
+									   checkpoint_state->lastCheckpointNumber,
+									   NULL);
+		if (map->tag.num < latest &&
+			!(map->checkFreeBuf && map_is_free_buf(map)))
+			seq_buf_remove_file(&map->tag);
+
+		(void) hash_search(deferredMaps, &map->tag, HASH_REMOVE, NULL);
+	}
+	pfree(maps);
+
+	hash_destroy(deferredMaps);
+	deferredMaps = NULL;
 }
 
 /*
@@ -1927,6 +2151,8 @@ o_perform_checkpoint_guts(int flags)
 	OXid		checkpoint_xmin,
 				checkpoint_xmax;
 	int			i;
+	bool		backup_hold;
+	uint32		backup_pin = CHECKPOINT_NO_BACKUP_PIN;
 
 	orioledb_check_shmem();
 
@@ -2243,8 +2469,13 @@ o_perform_checkpoint_guts(int flags)
 	control.s3Mode = orioledb_s3_mode;
 	control.checksums_enabled = orioledb_checksums_enabled;
 	control.controlFileVersion = ORIOLEDB_CHECKPOINT_CONTROL_VERSION;
+	control.pgVersion = PG_VERSION_NUM;
 
+	/* The copy first: whoever reads the control file finds its copy too */
+	write_checkpoint_control_copy(&control);
 	write_checkpoint_control(&control);
+
+	backup_hold = checkpoint_hold_for_backup(control.lastCheckpointNumber);
 
 	/*
 	 * Once we've written a new control file, we know that we will start
@@ -2284,6 +2515,16 @@ o_perform_checkpoint_guts(int flags)
 		UndoMeta   *undo_meta = get_undo_meta_by_type(undoType);
 
 		SpinLockAcquire(&undo_meta->minUndoLocationsMutex);
+		/* Keep the undo of the checkpoints pinned for a backup */
+		if (backup_hold)
+			pg_atomic_write_u64(&undo_meta->backupRetainStartLocation,
+								Min(pg_atomic_read_u64(&undo_meta->backupRetainStartLocation),
+									pg_atomic_read_u64(&undo_meta->checkpointRetainStartLocation)));
+		else
+			pg_atomic_write_u64(&undo_meta->backupRetainStartLocation,
+								InvalidUndoLocation);
+		/* update_min_undo_locations() may read these with no lock */
+		pg_write_barrier();
 		pg_atomic_write_u64(&undo_meta->checkpointRetainStartLocation,
 							checkpoint_start_loc[i]);
 		pg_atomic_write_u64(&undo_meta->checkpointRetainEndLocation,
@@ -2292,6 +2533,12 @@ o_perform_checkpoint_guts(int flags)
 	}
 
 	SpinLockAcquire(&xid_meta->xminMutex);
+	if (backup_hold)
+		pg_atomic_write_u64(&xid_meta->backupRetainXmin,
+							Min(pg_atomic_read_u64(&xid_meta->backupRetainXmin),
+								pg_atomic_read_u64(&xid_meta->checkpointRetainXmin)));
+	else
+		pg_atomic_write_u64(&xid_meta->backupRetainXmin, InvalidOXid);
 	pg_atomic_write_u64(&xid_meta->checkpointRetainXmin, checkpoint_xmin);
 	pg_atomic_write_u64(&xid_meta->checkpointRetainXmax, checkpoint_xmax);
 	SpinLockRelease(&xid_meta->xminMutex);
@@ -2306,6 +2553,14 @@ o_perform_checkpoint_guts(int flags)
 	}
 
 	pg_atomic_write_u64(&my_proc_info->xmin, InvalidOXid);
+
+	/* The backup is over: let the blocks kept for it be reused */
+	if (!backup_hold)
+	{
+		backup_pin = checkpoint_backup_pin();
+		pg_atomic_write_u32(&checkpoint_state->backupPinChkpNum,
+							CHECKPOINT_NO_BACKUP_PIN);
+	}
 
 	if (STOPEVENTS_ENABLED())
 		STOPEVENT(STOPEVENT_CHECKPOINT_BEFORE_POST_PROCESS, NULL);
@@ -2338,7 +2593,14 @@ o_perform_checkpoint_guts(int flags)
 				o_tables_rel_unlock_extended(&item->oids, AccessShareLock, true);
 			}
 
-			if (item->cleanupMap)
+			if (backup_hold)
+			{
+				if (item->cleanupMap)
+					defer_map_removal(item, item->lastMapChkpNum, false);
+				if (item->freeBufOnMap)
+					defer_map_removal(item, item->freeBufMapChkpNum, true);
+			}
+			else if (item->cleanupMap)
 			{
 				SeqBufTag	cleanup_tag;
 
@@ -2379,8 +2641,20 @@ o_perform_checkpoint_guts(int flags)
 	}
 	list_free_deep(chkp_tbl_arg.postProcessList);
 
-	if (remove_old_checkpoint_files)
-		unlink_xids_file(prev_chkp_num);
+	if (!backup_hold)
+	{
+		/* Also what was kept for a backup that is over */
+		remove_deferred_maps();
+
+		if (remove_old_checkpoint_files)
+		{
+			uint32		chkp_num;
+
+			for (chkp_num = Min(backup_pin, prev_chkp_num);
+				 chkp_num <= prev_chkp_num; chkp_num++)
+				unlink_xids_file(chkp_num);
+		}
+	}
 
 	CheckPointProgress = o_checkpoint_completion_ratio;
 
@@ -6167,6 +6441,10 @@ can_use_checkpoint_extents(BTreeDescr *desc, uint32 chkp_num)
 	 * started between our checks for numSeqScans and lastCheckpointNumber.
 	 */
 	pg_read_barrier();
+
+	/* The pinned checkpoint consists of what the later ones have freed */
+	if (chkp_num > checkpoint_backup_pin())
+		return false;
 
 	if (pg_atomic_read_u32(&metaPageBlkno->numSeqScans[(chkp_num - 1) % NUM_SEQ_SCANS_ARRAY_SIZE]) != 0)
 		return false;

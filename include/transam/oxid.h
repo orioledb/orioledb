@@ -33,6 +33,12 @@ typedef struct
 	pg_atomic_uint64 writtenXmin;
 	pg_atomic_uint64 checkpointRetainXmin;
 	pg_atomic_uint64 checkpointRetainXmax;
+
+	/*
+	 * Xmin retained for the checkpoints a base backup in progress may start
+	 * from, see checkpoint_backup_pin().  InvalidOXid when there are none.
+	 */
+	pg_atomic_uint64 backupRetainXmin;
 	pg_atomic_uint64 cleanedXmin;
 
 	/*

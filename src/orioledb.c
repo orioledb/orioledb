@@ -1788,6 +1788,7 @@ o_base_init_startup_hook(void)
 									   true);
 			recovery_cleanup_old_files(checkpoint_state->lastCheckpointNumber,
 									   false);
+			remove_old_xids_files(checkpoint_state->lastCheckpointNumber);
 		}
 	}
 
