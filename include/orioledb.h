@@ -45,6 +45,20 @@
 #endif
 
 /*
+ * PostgreSQL's error longjmp skips the epilogues that clear the ASAN redzones
+ * of the frames it leaves, and an ASAN runtime loaded with the extension does
+ * not intercept it.  Code that catches an error and carries on must clear the
+ * `size` bytes of stack below itself, or a later frame laid over them trips
+ * on a stale redzone.
+ */
+#define ASAN_UNPOISON_STACK_BELOW(size) \
+	do { \
+		char		asan_stack_marker; \
+		ASAN_UNPOISON_MEMORY_REGION((char *) ((uintptr_t) &asan_stack_marker - (size)), \
+									(size)); \
+	} while (0)
+
+/*
  * Currently OrioleDB has the following version-related values:
  *
  * Reference-only value:

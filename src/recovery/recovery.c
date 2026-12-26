@@ -67,6 +67,7 @@
 #include "storage/shm_mq.h"
 #include "storage/standby.h"
 #include "storage/lmgr.h"
+#include "tcop/tcopprot.h"
 #include "utils/memdebug.h"
 #include "utils/memutils.h"
 #include "utils/typcache.h"
@@ -5023,6 +5024,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 						FreeErrorData(edata);
 						for (int i = 0; i < (int) UndoLogsCount; i++)
 							clear_my_snapshot_retain_location((UndoLogType) i);
+						ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
 					}
 					PG_END_TRY();
 
