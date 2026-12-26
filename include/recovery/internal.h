@@ -18,6 +18,8 @@
 
 #include "orioledb.h"
 
+#include "btree/page_contents.h"
+
 #include "postmaster/bgworker.h"
 #include "recovery/wal_reader.h"
 
@@ -63,6 +65,15 @@ extern void recovery_rollback_to_savepoint(SubTransactionId parentSubid, int wor
 extern void recovery_finish(int worker_id);
 extern void update_recovery_undo_loc_flush(bool single, int worker_id);
 extern void recovery_on_proc_exit(int code, Datum arg);
+extern void workers_send_oxid_finish(XLogRecPtr ptr, bool needsFeedback,
+									 bool commit);
+extern void workers_synchronize(XLogRecPtr csn, bool send_synchronize);
+
+extern void replay_rewind(void);
+
+/* wal_reader.c */
+extern void build_fixed_tuples(const WalRecord *rec, OFixedTuple *tuple1,
+							   OFixedTuple *tuple2);
 
 extern Pointer recovery_first_queue;
 extern uint64 recovery_queue_data_size;
@@ -241,6 +252,9 @@ extern OTableDescr *recovery_partial_update_descr(OTableDescr *descr,
 												  OTuple payload);
 extern void apply_modify_record(OTableDescr *descr, OIndexDescr *id,
 								uint16 type, OTuple p);
+extern bool apply_sys_tree_modify_record(int sys_tree_num, RecoveryMsgType type,
+										 OTuple tup, OXid oxid,
+										 CommitSeqNo csn);
 extern bool apply_btree_modify_record(BTreeDescr *tree,
 									  RecoveryMsgType type,
 									  OTuple ptr, OXid oxid, CommitSeqNo csn);

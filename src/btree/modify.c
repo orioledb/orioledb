@@ -417,6 +417,15 @@ retry:
 		}
 		else
 		{
+			/*
+			 * A repeated delete normally leaves the original deleter in
+			 * place.
+			 */
+			if (rewind_rows_applying && action == BTreeOperationDelete)
+			{
+				rewind_keep_deleted_row(desc, curTuple);
+				rewind_freeze_tombstone(desc, blkno, tuphdr);
+			}
 			unlock_release(&context, true);
 			if (callbackInfo->modifyDeletedCallback)
 				callbackInfo->modifyDeletedCallback(desc, curTuple,
@@ -601,7 +610,12 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 
 		if (oxid == context->opOxid)
 		{
+			/*
+			 * A rewind row overwrites whatever it finds: a tuple with its
+			 * oxid comes from another rewind row, see RECOVERY_WRITTEN_BY().
+			 */
 			if (context->action == BTreeOperationLock ||
+				rewind_rows_applying ||
 				(UndoLocationIsValid(context->savepointUndoLocation) &&
 				 (!UndoLocationIsValid(context->conflictTupHdr.undoLocation) ||
 				  context->conflictTupHdr.undoLocation < context->savepointUndoLocation)) ||

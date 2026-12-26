@@ -33,6 +33,8 @@
 #include "utils/rel.h"
 #include "utils/relcache.h"
 
+#include "orioledb_types.h"
+
 #if defined __has_include
 #if __has_include ("sanitizer/asan_interface.h")
 #include "sanitizer/asan_interface.h"
@@ -58,7 +60,7 @@
  *
  * Values to reflect incompatibilities and limitations:
  *
- * - ORIOLEDB_WAL_VERSION - Version of OrioleDB WAL format (see include/recovery/wal.h)
+ * - ORIOLEDB_WAL_VERSION - Version of OrioleDB WAL format (see include/recovery/wal_record.h)
  *
  * ORIOLEDB_WAL_VERSION is used for on-the fly conversion of WAL. As WAL can be transferred between
  * different clusters ORIOLEDB_WAL_VERSION compatibility is not limited to the same
@@ -116,12 +118,6 @@
 #define ORIOLEDB_COMPRESS_VERSION	1	/* Version of page compression (only
 										 * for compressed pages) */
 
-#define ORIOLEDB_DATA_DIR "orioledb_data"
-#define ORIOLEDB_UNDO_DIR "orioledb_undo"
-#define ORIOLEDB_VERSION_FILENAME ORIOLEDB_DATA_DIR "/ORIOLEDB_VERSION"
-#define ORIOLEDB_RMGR_ID (129)
-#define ORIOLEDB_XLOG_CONTAINER (0x00)
-
 /*
  * perform_page_split() removes a key data from first right page downlink.
  * But the data can be useful for debug. The macro controls this behavior.
@@ -153,14 +149,6 @@ typedef uint32 OInMemoryBlkno;
 #define ORootPageIsValid(desc) (OInMemoryBlknoIsValid((desc)->rootInfo.rootPageBlkno))
 #define OMetaPageIsValid(desc) (OInMemoryBlknoIsValid((desc)->rootInfo.metaPageBlkno))
 
-/* Undo log location */
-typedef uint64 UndoLocation;
-#define	InvalidUndoLocation		UINT64CONST(0x2000000000000000)
-#define	MaxUndoLocation			UINT64CONST(0x1FFFFFFFFFFFFFFE)
-#define	UndoLocationValueMask	UINT64CONST(0x1FFFFFFFFFFFFFFF)
-#define UndoLocationIsValid(loc)	(((loc) & InvalidUndoLocation) == 0)
-#define UndoLocationGetValue(loc)	((loc) & UndoLocationValueMask)
-
 /*
  * Sentinel for ODBProcData.pendingSkUndoLoc.  Set by the PK btree_modify
  * when no undo record was produced because the table was created in the
@@ -174,26 +162,8 @@ typedef uint64 UndoLocation;
  */
 #define WaitingSkUndoLoc		UINT64CONST(0x2000000000000001)
 
-/* Identifier for orioledb transaction */
-typedef uint64 OXid;
-#define	InvalidOXid					UINT64CONST(0x7FFFFFFFFFFFFFFF)
-#define OXidIsValid(oxid)			((oxid) != InvalidOXid)
-#define LXID_NORMAL_FROM			(1)
-
 /* Index number */
 typedef uint16 OIndexNumber;
-
-/* Index type */
-typedef enum
-{
-	oIndexInvalid = 0,
-	oIndexToast = 1,
-	oIndexBridge = 2,
-	oIndexPrimary = 3,
-	oIndexUnique = 4,
-	oIndexRegular = 5,
-	oIndexExclusion = 6,
-} OIndexType;
 
 static inline OIndexType
 o_index_rel_get_ix_type(Relation index)
@@ -332,16 +302,6 @@ typedef struct
 	XidVXidMapElement vxids[PROC_XID_ARRAY_SIZE];
 } ODBProcData;
 
-typedef struct
-{
-	Oid			datoid;
-	Oid			reloid;
-	Oid			relnode;
-	Oid			spcoid;			/* tablespace: part of the tree identity,
-								 * since relfilenumber uniqueness is only
-								 * per-tablespace */
-} ORelOids;
-
 typedef uint64 S3TaskLocation;
 
 typedef RelFileLocator RelFileNode;
@@ -360,18 +320,6 @@ typedef RelFileLocator RelFileNode;
 #define IndexStmtGetOldNode(stmt) ((stmt)->oldNumber)
 #define RelationSetNewRelfilenode(relation, persistence) \
 		RelationSetNewRelfilenumber(relation, persistence)
-
-#define ORelOidsIsValid(oids) (OidIsValid((oids).datoid) && OidIsValid((oids).reloid) && OidIsValid((oids).relnode))
-/*
- * Tree identity: (datoid, reloid, relnode).  spcoid (tablespace) is
- * deliberately NOT compared here -- reloid is already unique per relation, so
- * this triple never suffers the cross-tablespace relnode collision.  spcoid
- * matters only for the reloid-omitting keys (sys trees, seq_buf), which
- * compare it explicitly.
- */
-#define ORelOidsIsEqual(l, r) ((l).datoid == (r).datoid && (l).reloid == (r).reloid && (l).relnode == (r).relnode)
-#define ORelOidsSetInvalid(oids) \
-	((oids).datoid = (oids).reloid = (oids).relnode = (oids).spcoid = InvalidOid)
 
 #if PG_VERSION_NUM >= 170000
 
@@ -581,6 +529,8 @@ extern XLogRecPtr debug_recovery_crash_lsn;
 extern int	debug_commit_window_ms;
 extern bool debug_checkpoint_error;
 extern int	debug_undo_numa_nodes;
+extern int	debug_rewind_crash_after_rows;
+extern bool debug_rewind_keys_fail;
 #endif
 
 /* For page eviction/read checkpoint test only */

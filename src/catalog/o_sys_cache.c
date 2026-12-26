@@ -525,9 +525,8 @@ o_sys_cache_search(OSysCache *sys_cache, int nkeys, OSysCacheKey *key)
 }
 
 static TupleFetchCallbackResult
-o_sys_cache_get_by_lsn_callback(OTuple tuple, OXid tupOxid,
-								OSnapshot *oSnapshot, void *arg,
-								bool oxidIsFinished)
+o_sys_cache_get_by_lsn_callback(OTuple tuple, OXid tupOxid, OSnapshot *oSnapshot,
+								bool deleted, void *arg, bool oxidIsFinished)
 {
 	OSysCacheToastChunkKey *tuple_key = (OSysCacheToastChunkKey *) tuple.data;
 	XLogRecPtr *cur_lsn = (XLogRecPtr *) arg;
@@ -560,10 +559,22 @@ o_sys_cache_get_from_toast_tree(OSysCache *sys_cache, OSysCacheKey *key)
 	Pointer		result = NULL;
 	BTreeDescr *td = get_sys_tree(sys_cache->sys_tree_num);
 	OSysCacheToastKeyBound toast_key = {0};
+	OSysCacheKey4 first_key;
+
+	/*
+	 * Start at the first version of the entry.  The versions differ in lsn
+	 * only, so a bound ignoring it lands past some of them when a chunk or
+	 * page boundary falls in between.  After pg_rewind the target's deleted
+	 * version may follow the source's live one.
+	 */
+	Assert(sys_cache->nkeys <= lengthof(first_key.keys));
+	memcpy(&first_key, key,
+		   offsetof(OSysCacheKey, keys) + sizeof(Datum) * sys_cache->nkeys);
+	first_key.common.lsn = InvalidXLogRecPtr;
 
 	toast_key.common.chunknum = 0;
-	toast_key.key = key;
-	toast_key.lsn_cmp = false;
+	toast_key.key = (OSysCacheKey *) &first_key;
+	toast_key.lsn_cmp = true;
 
 	data = generic_toast_get_any_with_callback(&oSysCacheToastAPI,
 											   (Pointer) &toast_key,

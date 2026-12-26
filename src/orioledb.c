@@ -194,6 +194,8 @@ static char *debug_recovery_crash_lsn_string;
 int			debug_commit_window_ms = 0;
 bool		debug_checkpoint_error = false;
 int			debug_undo_numa_nodes = 0;
+int			debug_rewind_crash_after_rows = 0;
+bool		debug_rewind_keys_fail = false;
 #endif
 
 /* For page eviction/read checkpoint test only */
@@ -505,45 +507,52 @@ orioledb_test_wal_parse_relation(PG_FUNCTION_ARGS)
 static void
 orioledb_rm_desc(StringInfo buf, XLogReaderState *record)
 {
+	if ((XLogRecGetInfo(record) & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		rewind_keys_desc(buf, record);
 #ifdef IS_DEV
-	Pointer		startPtr = (Pointer) XLogRecGetData(record);
-	Pointer		endPtr = startPtr + XLogRecGetDataLen(record);
-	WalDescCtx	dctx;
-	WalReaderState r;
-	WalParseResult st;
+	else
+	{
+		Pointer		startPtr = (Pointer) XLogRecGetData(record);
+		Pointer		endPtr = startPtr + XLogRecGetDataLen(record);
+		WalDescCtx	dctx;
+		WalReaderState r;
+		WalParseResult st;
 
-	/*
-	 * Redo error context callbacks can run right after an error was caught.
-	 * When only orioledb.so is built with ASAN, the longjmp of that error
-	 * leaves the redzones of the frames it skipped, and these locals can land
-	 * on them.
-	 */
-	ASAN_UNPOISON_MEMORY_REGION(&dctx, sizeof(dctx));
-	ASAN_UNPOISON_MEMORY_REGION(&r, sizeof(r));
+		/*
+		 * Redo error context callbacks can run right after an error was
+		 * caught.  When only orioledb.so is built with ASAN, the longjmp of
+		 * that error leaves the redzones of the frames it skipped, and these
+		 * locals can land on them.
+		 */
+		ASAN_UNPOISON_MEMORY_REGION(&dctx, sizeof(dctx));
+		ASAN_UNPOISON_MEMORY_REGION(&r, sizeof(r));
 
-	memset(&dctx, 0, sizeof(dctx));
-	dctx.buf = buf;
+		memset(&dctx, 0, sizeof(dctx));
+		dctx.buf = buf;
 
-	memset(&r, 0, sizeof(r));
-	r.start = startPtr;
-	r.end = endPtr;
-	r.ptr = startPtr;
-	/* Consumer */
-	r.ctx = &dctx;
-	r.check_version = wal_desc_check_version;
-	r.on_container = NULL;
-	r.on_record = wal_desc_on_record;
+		memset(&r, 0, sizeof(r));
+		r.start = startPtr;
+		r.end = endPtr;
+		r.ptr = startPtr;
+		/* Consumer */
+		r.ctx = &dctx;
+		r.check_version = wal_desc_check_version;
+		r.on_container = NULL;
+		r.on_record = wal_desc_on_record;
 
-	st = wal_parse_container(&r, false);
+		st = wal_parse_container(&r, false);
 
-	if (st != WALPARSE_OK)
-		appendStringInfo(buf, " [PARSE ERROR %d]", (int) st);
+		if (st != WALPARSE_OK)
+			appendStringInfo(buf, " [PARSE ERROR %d]", (int) st);
+	}
 #endif
 }
 
 static const char *
 orioledb_rm_identify(uint8 info)
 {
+	if ((info & ~XLR_INFO_MASK) == ORIOLEDB_XLOG_REWIND_KEYS)
+		return "OrioleDB rewind keys";
 	return "OrioleDB WAL container";
 }
 
@@ -1575,6 +1584,27 @@ _PG_init(void)
 							 NULL,
 							 NULL,
 							 NULL);
+	DefineCustomIntVariable("orioledb.debug_rewind_crash_after_rows",
+							"Makes the start after pg_rewind fail once it has"
+							" applied this many rows of the rewind file.",
+							"For tests of a crash in the middle of applying the"
+							" rewind file, so that the next start applies it"
+							" again.  Never set this on a real cluster.",
+							&debug_rewind_crash_after_rows,
+							0, 0, INT_MAX,
+							PGC_POSTMASTER,
+							0,
+							NULL, NULL, NULL);
+	DefineCustomBoolVariable("orioledb.debug_rewind_keys_fail",
+							 "Makes a promotion fail to write the rewind keys.",
+							 "For tests of a promotion that cannot save the keys"
+							 " of the rows it rolled back.  Never set this on a"
+							 " real cluster.",
+							 &debug_rewind_keys_fail,
+							 false,
+							 PGC_POSTMASTER,
+							 0,
+							 NULL, NULL, NULL);
 #endif							/* IS_DEV */
 
 	if (orioledb_s3_mode)

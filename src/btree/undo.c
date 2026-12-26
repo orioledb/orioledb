@@ -52,6 +52,21 @@ static void update_leaf_header_in_undo(UndoLogType undoType,
 									   BTreeLeafTuphdr *tuphdr,
 									   UndoLocation location);
 
+static inline void
+freeze_row_version(BTreeLeafTuphdr *hdr)
+{
+	hdr->xactInfo = OXID_GET_XACT_INFO(BootstrapTransactionId, RowLockUpdate, false);
+	hdr->undoLocation = InvalidUndoLocation;
+	hdr->chainHasLocks = false;
+}
+
+/* A lock cannot outlive the undo retained by its transaction. */
+static inline bool
+row_lock_undo_expired(UndoLogType undoType, UndoLocation location)
+{
+	return UndoLocationIsValid(location) && !UNDO_REC_EXISTS(undoType, location);
+}
+
 /*
  * Walking a tuple's undo chain for row-level locks.
  *
@@ -150,7 +165,17 @@ lock_chain_step(UndoLogType undoType, LockChainWalk *walk,
 
 	if (!UndoLocationIsValid(loc) ||
 		!undo_read_if_exists(undoType, loc, sizeof(next), (Pointer) &next))
-		return false;
+	{
+		/* The lock has expired, but a dispatch can still hold the version. */
+		if (!XACT_INFO_IS_LOCK_ONLY(hdr->xactInfo) ||
+			!row_lock_undo_expired(undoType, loc) ||
+			!UndoLocationIsValid(walk->versionDispatch))
+			return false;
+		loc = walk->versionDispatch;
+		walk->versionDispatch = InvalidUndoLocation;
+		if (!undo_read_if_exists(undoType, loc, sizeof(next), (Pointer) &next))
+			return false;
+	}
 	if (raw)
 		*raw = next;
 
@@ -1189,6 +1214,11 @@ modify_undo_callback(UndoLogType undoType, UndoLocation location,
 		tuple.data = (Pointer) item + sizeof(BTreeModifyUndoStackItem);
 		keyType = item->action == BTreeOperationUpdate ? BTreeKeyLeafTuple : BTreeKeyNonLeafKey;
 	}
+
+	/* A promotion rolls this row back: keep old primary for pg_rewind.  */
+	if (rewind_keys_capturing)
+		rewind_keys_capture(desc, item->action, tuple,
+							keyType == BTreeKeyNonLeafKey, oxid);
 
 	if (STOPEVENTS_ENABLED())
 	{
@@ -2643,10 +2673,7 @@ chain_end_answer(BTreeLeafTuphdr *conflictTuphdr,
 	}
 
 	*conflictTuphdr = *finalTuphdr;
-	conflictTuphdr->xactInfo = OXID_GET_XACT_INFO(BootstrapTransactionId,
-												  RowLockUpdate, false);
-	conflictTuphdr->undoLocation = InvalidUndoLocation;
-	conflictTuphdr->chainHasLocks = false;
+	freeze_row_version(conflictTuphdr);
 	*conflictUndoLocation = InvalidUndoLocation;
 }
 
@@ -2693,6 +2720,18 @@ row_lock_conflicts(BTreeLeafTuphdr *pageTuphdr,
 	LockChainLink curLink;
 	LockChainWalk walk = {InvalidUndoLocation};
 
+	/*
+	 * The expired lock carries no row data. With its undo gone, the row
+	 * underneath it is committed for everyone, even if rewind has reused the
+	 * locker's OXid. Drop the header before copying it into new undo.
+	 */
+	if (XACT_INFO_IS_LOCK_ONLY(pageTuphdr->xactInfo) &&
+		row_lock_undo_expired(undoType, pageTuphdr->undoLocation))
+	{
+		page_block_reads(blkno);
+		freeze_row_version(pageTuphdr);
+	}
+
 	curTuphdr = *pageTuphdr;
 	lock_chain_resolve(undoType, &curTuphdr, &curLink);
 	finalTuphdr = curTuphdr;
@@ -2723,7 +2762,8 @@ row_lock_conflicts(BTreeLeafTuphdr *pageTuphdr,
 		bool		prevChainHasLocks = false;
 		bool		delete_record = false;
 
-		if (XACT_INFO_IS_LOCK_ONLY(xactInfo))
+		if (XACT_INFO_IS_LOCK_ONLY(xactInfo) &&
+			!row_lock_undo_expired(undoType, undoLocation))
 		{
 			OXid		oxid = XACT_INFO_GET_OXID(xactInfo);
 
@@ -2778,7 +2818,7 @@ row_lock_conflicts(BTreeLeafTuphdr *pageTuphdr,
 				}
 			}
 		}
-		else if (!xactIsFinished)
+		else if (!XACT_INFO_IS_LOCK_ONLY(xactInfo) && !xactIsFinished)
 		{
 			if (XACT_INFO_GET_OXID(xactInfo) == my_oxid)
 			{
@@ -3117,7 +3157,12 @@ find_non_lock_only_undo_record(UndoLogType undoType, BTreeLeafTuphdr *tuphdr)
 		if (!UndoLocationIsValid(undoLocation))
 			return InvalidUndoLocation;
 		if (!get_prev_leaf_header_from_undo_if_exists(undoType, tuphdr))
+		{
+			/* A reused OXid cannot revive an expired lock. */
+			if (row_lock_undo_expired(undoType, undoLocation))
+				freeze_row_version(tuphdr);
 			return InvalidUndoLocation;
+		}
 		xactInfo = tuphdr->xactInfo;
 	}
 

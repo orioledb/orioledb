@@ -1767,16 +1767,23 @@ advance_global_xmin(OXid newXid)
 #define MAX_OXID_ADVANCE_GAP		(UINT64CONST(1) << 32)
 
 /*
- * Extends xidmap to given value if needed.  New values are filled with
- * COMMITSEQNO_INPROGRESS value.  Used during recovery when procnum from xidmap
- * isn't used (transaction doesn't belong to particular pid).
+ * What settle_oxids() gives an oxid: committed before any snapshot was taken.
+ * COMMITSEQNO_FROZEN would say the same, but in the circular buffer it marks
+ * a free slot.
+ */
+#define SETTLED_OXID_CSN	COMMITSEQNO_FIRST_NORMAL
+
+/*
+ * Extends xidmap to given value if needed.  New values are filled with csn.
+ * Used during recovery when procnum from xidmap isn't used (transaction
+ * doesn't belong to particular pid).
  *
  * This function is intended to be only called by main recovery process.  So,
  * to locks needed to prevent concurrent execution of the this function by
  * another process.
  */
-void
-advance_oxids(OXid new_xid)
+static void
+extend_xidmap(OXid new_xid, CommitSeqNo csn)
 {
 	OXid		xid,
 				xmax,
@@ -1850,7 +1857,7 @@ advance_oxids(OXid new_xid)
 		for (; xid < xmax; xid++)
 		{
 			pg_atomic_write_u64(&xidBuffer[xid % xid_circular_buffer_size].csn,
-								COMMITSEQNO_INPROGRESS);
+								csn);
 			pg_atomic_write_u64(&xidBuffer[xid % xid_circular_buffer_size].commitPtr,
 								InvalidXLogRecPtr);
 
@@ -1862,6 +1869,50 @@ advance_oxids(OXid new_xid)
 		}
 		pg_atomic_write_u64(&xid_meta->nextXid, xmax);
 	}
+}
+
+/*
+ * Extends xidmap to given value with transactions in progress: the ones the
+ * replay has not seen the end of yet.
+ */
+void
+advance_oxids(OXid new_xid)
+{
+	extend_xidmap(new_xid, COMMITSEQNO_INPROGRESS);
+}
+
+/*
+ * Extends xidmap up to xmax, not including it, with finished transactions.
+ *
+ * For the replay after pg_rewind, which starts below the oxids the target
+ * has given out, see replay_rewind().  What is left of them in the target's
+ * trees is committed, while the WAL of the source finishes only the
+ * transactions it names.
+ */
+void
+settle_oxids(OXid xmax)
+{
+	if (xmax > 0)
+		extend_xidmap(xmax - 1, SETTLED_OXID_CSN);
+}
+
+/*
+ * The replayed WAL names a transaction.  If settle_oxids() covered its oxid,
+ * the transaction is in progress from here on.  Returns whether it did.
+ */
+bool
+unsettle_oxid(OXid oxid)
+{
+	CommitSeqNo csn;
+
+	if (oxid < pg_atomic_read_u64(&xid_meta->globalXmin))
+		return false;
+
+	map_oxid(oxid, &csn, NULL, true);
+	if (csn != SETTLED_OXID_CSN)
+		return false;
+	set_oxid_csn(oxid, COMMITSEQNO_INPROGRESS);
+	return true;
 }
 
 
