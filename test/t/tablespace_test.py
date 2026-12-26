@@ -239,6 +239,58 @@ class TablespaceTest(BaseTest):
 		    100)
 		node.stop()
 
+	def test_standby_replays_table_of_dropped_tablespace_again(self):
+		"""
+		A standby that restarts replays its WAL again from the last
+		restartpoint.  A tablespace that WAL has dropped is already gone by
+		then, and the replay of a table in it must take the table's files
+		for removed ones instead of failing to resolve the tablespace.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "allow_in_place_tablespaces = on\n")
+		node.start()
+		node.safe_psql('postgres', "CREATE EXTENSION orioledb;")
+		node.safe_psql(
+		    'postgres', """
+			CREATE TABLE o_keep (id int PRIMARY KEY) USING orioledb;
+			INSERT INTO o_keep SELECT generate_series(1, 100);
+		""")
+
+		with self.getReplica() as replica:
+			replica.start()
+			node.safe_psql('postgres', "CREATE TABLESPACE ots LOCATION '';")
+			node.safe_psql(
+			    'postgres', """
+				CREATE TABLE o_ts (id int PRIMARY KEY, val text)
+					USING orioledb TABLESPACE ots;
+				CREATE INDEX o_ts_val ON o_ts (val);
+			""")
+			node.safe_psql('postgres', "CHECKPOINT;")
+			self.catchup_orioledb(replica)
+			# the restartpoint the standby starts from again
+			replica.safe_psql('postgres', "CHECKPOINT;")
+
+			node.safe_psql(
+			    'postgres', """
+				INSERT INTO o_ts
+					SELECT i, 'v' || i FROM generate_series(1, 1000) i;
+			""")
+			node.safe_psql('postgres', "UPDATE o_ts SET val = val || 'x';")
+			node.safe_psql('postgres', "DROP TABLE o_ts;")
+			node.safe_psql('postgres', "DROP TABLESPACE ots;")
+			node.safe_psql('postgres', "INSERT INTO o_keep VALUES (101);")
+			self.catchup_orioledb(replica)
+
+			replica.stop(['-m', 'immediate'])
+			replica.start()
+			self.catchup_orioledb(replica)
+			self.assertEqual(
+			    replica.execute('postgres',
+			                    "SELECT count(*) FROM o_keep;")[0][0], 101)
+			replica.stop()
+		node.stop()
+
 	def _count_files(self, tbsp_dir):
 		"""Count regular files under tbsp_dir (recursive)."""
 		n = 0
