@@ -297,6 +297,25 @@ elif [ $CHECK_TYPE = "dm_log_writes" ]; then
 		pass_banner dm_log_writes "$pass"
 	make USE_PGXS=1 IS_DEV=1 USE_DM_LOG_WRITES=1 test/t/recovery_test.py test/t/recovery_2_test.py || status=$?
 	done
+elif [ $CHECK_TYPE = "bank_account_crash" ]; then
+    # It is ok for bank_account_test to abort nodes with PANICs,
+    # so collecting cores can false positively trigger the CI
+    ulimit -c 0 -S
+
+    # Run 2 different workloads. The first one with injections
+    # and the second one with rollbackers. Both workloads
+    # include streaming replication in setup.  The postmaster is
+    # never killed: a backend stalled after the death of the
+    # postmaster is not a failure that this check reports.
+    # Each workload has its own RR_INSTANCE: the log file, the test
+    # name and the cluster directories of the first workload are
+    # still there when the second workload starts.
+
+    make USE_PGXS=1 IS_DEV=1 RR_ERROR_INJECTIONS=ALL RR_ASSERT_INJECTIONS=ALL RR_DURATION=300 RR_ASSERT_PERIOD=15 RR_KILL_POSTMASTER=0 RR_INSTANCE=injections TIMEOUT=380 bankcrashcheck || status=$?
+    sleep 5
+    make USE_PGXS=1 IS_DEV=1 RR_ROLLBACKERS=5 RR_KILL_POSTMASTER=0 RR_DURATION=300 RR_INSTANCE=rollbackers TIMEOUT=380 bankcrashcheck || status=$?
+
+    ulimit -c unlimited -S
 else
 	for pass in $(seq 1 "$REPEATS"); do
 		pass_banner "$CHECK_TYPE" "$pass"

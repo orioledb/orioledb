@@ -347,7 +347,9 @@ TESTGRESCHECKS_PART_3 = test/t/logical_streaming_test.py \
 						test/t/logical_xid_clog_test.py \
 						test/t/relnode_wraparound_test.py \
 						test/t/rewind_time_test.py \
-						test/t/checkpoint_version_test.py
+						test/t/checkpoint_version_test.py \
+						test/t/crash/sk_row_verdict_test.py \
+						test/t/crash/unexpected_crash_test.py
 
 # scripts/perf/*_perf.py -- see scripts/perf/README.md.
 PERFCHECKS = $(sort $(wildcard scripts/perf/*_perf.py))
@@ -420,6 +422,16 @@ perfcheck: $(PERFCHECKS)
 
 valgrind_bin:
 	scripts/dev/valgrind_bin.sh $(VALGRIND_BIN) '$(bindir)' $(VALGRIND_CMD)
+
+bankcrashcheck: $(INSTALL_REQUIREMENT)
+	RR_WRITERS='$(RR_WRITERS)' RR_ACCOUNTS='$(RR_ACCOUNTS)' \
+	RR_DURATION='$(RR_DURATION)' RR_ROLLBACKERS='$(RR_ROLLBACKERS)' \
+	RR_ERROR_INJECTIONS='$(RR_ERROR_INJECTIONS)' RR_ASSERT_INJECTIONS='$(RR_ASSERT_INJECTIONS)' \
+	RR_ASSERT_PERIOD='$(RR_ASSERT_PERIOD)' RR_REPLICAS='$(RR_REPLICAS)' \
+	RR_KILL_POSTMASTER='$(RR_KILL_POSTMASTER)' RR_KILL_POSTMASTER_INTERVAL='$(RR_KILL_POSTMASTER_INTERVAL)' \
+	RR_PANIC_FATAL='$(RR_PANIC_FATAL)' RR_SAVE_ALL_LOGS='$(RR_SAVE_ALL_LOGS)' \
+	TIMEOUT='$(TIMEOUT)' VENV_ACTIVATE='$(VENV_ACTIVATE)' RR_INSTANCE='$(RR_INSTANCE)' \
+	test/t/crash/run_hunt.sh
 
 ifdef IS_DEV
 installcheck: regresscheck isolationcheck testgrescheck
