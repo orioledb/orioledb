@@ -254,6 +254,7 @@ class BaseTest(unittest.TestCase):
 	replica = None
 	subscriber = None
 	restoredNode = None
+	extraNodes = None
 	basePort = None
 	_myName = None
 	_dm_ctx = None
@@ -473,6 +474,13 @@ class BaseTest(unittest.TestCase):
 		# 3. Replay the write log to the mark and remount.
 		self._dm_ctx.replay_to_mark(mark_name)
 
+	def trackNode(self, node):
+		"""Stop and clean up an extra node in tearDown, like the replica."""
+		if self.extraNodes is None:
+			self.extraNodes = []
+		self.extraNodes.append(node)
+		return node
+
 	def list2reason(self, exc_list):
 		if exc_list and exc_list[-1][0] is self:
 			return exc_list[-1][1]
@@ -489,6 +497,16 @@ class BaseTest(unittest.TestCase):
 		error = self.list2reason(result.errors)
 		failure = self.list2reason(result.failures)
 		ok = not error and not failure
+		# Extra nodes follow the master or the replica, stop them first
+		for extra in reversed(self.extraNodes or []):
+			if extra.status() == NodeStatus.Running:
+				extra.stop()
+			if ok:
+				extra._custom_base_dir = None
+				extra.cleanup()
+			else:
+				print(f"\nBase directory of {extra.name}: " + extra.base_dir)
+		self.extraNodes = None
 		if self.node.status() == NodeStatus.Running:
 			self.node.stop(
 			)  # just comment it if node should not stops on fails

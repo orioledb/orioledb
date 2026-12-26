@@ -30,7 +30,7 @@ Test targets (see `Makefile`):
 - `regresscheck`: SQL regression tests (`test/sql`, `test/expected`).
 - `isolationcheck`: isolation tests (`test/specs`).
 - `testgrescheck`: Python tests in `test/t/*.py`, split into
-  `testgrescheck_part_1`/`_2`/`_3`.
+  `testgrescheck_part_1`/`_2`/`_3`/`_4`.
 - All suites at once (requires `IS_DEV=1`): `make USE_PGXS=1 IS_DEV=1
   installcheck` for a PGXS build.
 - Run a single regression or isolation test by overriding `REGRESSCHECKS` or
