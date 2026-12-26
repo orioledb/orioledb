@@ -3033,3 +3033,525 @@ rewind_keys_desc(StringInfo buf, XLogReaderState *record)
 					 (flags & REWIND_KEYS_FIRST) ? ", first" : "",
 					 (flags & REWIND_KEYS_LAST) ? ", last" : "");
 }
+
+/* Probe index entries using the old images already present in target WAL. */
+static bool
+rewind_probe_old_rows(File rewind_file, OTableDescr *descr,
+					  RewindScanHintEntry *hint)
+{
+	off_t		offset = hint->old_rows_start;
+	off_t		end = hint->old_rows_end;
+	OTuple		row;
+	bool		known = true;
+
+	if (offset == end)
+		return true;
+
+	row.data = palloc(REWIND_OLD_ROW_MAX_SIZE);
+	while (offset < end)
+	{
+		uint32		len;
+		Bitmapset  *toasted;
+
+		rewind_file_read(rewind_file, &offset, &len, sizeof(len), "old row length");
+		row.formatFlags = rewind_file_read_u8(rewind_file, &offset, "old row flags");
+		if (len == 0 || len > REWIND_OLD_ROW_MAX_SIZE || len > end - offset)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid old row in rewind file %s",
+								   FilePathName(rewind_file))));
+		rewind_file_read(rewind_file, &offset, row.data, len, "old row");
+		if (o_btree_len(&GET_PRIMARY(descr)->desc, row, OTupleLength) != len)
+		{
+			known = false;
+			break;
+		}
+		toasted = rewind_toasted_attrs(GET_PRIMARY(descr), row);
+		known = bms_is_empty(toasted);
+		bms_free(toasted);
+		if (!known)
+			break;
+
+		if (rewind_rows_in_oxid == 0)
+			start_rewind_oxid();
+		apply_rewind_old_row(descr, row, REWIND_OXID);
+		if (++rewind_rows_in_oxid >= REWIND_ROWS_PER_OXID)
+		{
+			finish_rewind_oxid();
+			rewind_rows_in_oxid = 0;
+		}
+	}
+	pfree(row.data);
+	return known;
+}
+
+/*
+ * Reads the trees of the rewind file from offset and applies them, see
+ * replay_rewind() for the two passes and finish_tree() for the format.
+ */
+static void
+replay_rewind_trees(File rewind_file, char *read_buf, off_t offset,
+					off_t end, bool insert_pass, HTAB *scan_hints)
+{
+	/*
+	 * Where the revived trees are, see finish_tree().  They are applied once
+	 * all the system trees are, the system caches included: the definitions
+	 * of their trees may need the source's entries.
+	 */
+	off_t		revived_offset = -1;
+
+	while (offset < end)
+	{
+		OIndexType	ix_type;
+		ORelOids	cur_oids;
+		int			sys_tree_num = -1;
+		uint8		found;
+		bool		is_table;
+		OTableDescr *descr = NULL;
+		OIndexDescr *indexDescr = NULL;
+		RewindRowMode mode = REWIND_ROW_REPLACE;
+		bool		old_rows_known = true;
+		Bitmapset  *indexes_needing_scan = NULL;
+		uint32		nkeys;
+		uint32		i;
+
+		ix_type = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.datoid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.reloid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.relnode = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		cur_oids.spcoid = rewind_file_read_u32(rewind_file, &offset, "tree header");
+		if (revived_offset >= 0 && !IS_SYS_TREE_OIDS(cur_oids))
+		{
+			replay_revived_indices(rewind_file, read_buf, &revived_offset,
+								   true);
+			revived_offset = -1;
+		}
+		found = rewind_file_read_u8(rewind_file, &offset, "tree header");
+		if (!found)
+			continue;
+
+		if (IS_SYS_TREE_OIDS(cur_oids))
+			sys_tree_num = cur_oids.relnode;
+		is_table = sys_tree_num < 0 && ix_type == oIndexInvalid;
+		nkeys = rewind_file_read_u32(rewind_file, &offset, "number of rows");
+
+		sys_tree_num = fill_descrs(cur_oids, ix_type, &descr, &indexDescr);
+		if (sys_tree_num < 0 && indexDescr == NULL)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("tree (%u, %u, %u) of rewind file %s has no "
+								   "definition", cur_oids.datoid,
+								   cur_oids.reloid, cur_oids.relnode,
+								   FilePathName(rewind_file))));
+
+		/*
+		 * Only read the rows of a revived tree.  A table whose primary index
+		 * is revived lost all its trees on the target (dropped or rewritten),
+		 * so they are all revived.  Revived secondary indexes of other tables
+		 * are skipped by apply_tbl_modify_record().
+		 */
+		if (indexDescr && sys_tree_num < 0 &&
+			rewind_tree_revived(indexDescr->oids))
+		{
+#ifdef USE_ASSERT_CHECKING
+			if (descr)
+			{
+				int			ix;
+
+				for (ix = 0; ix < descr->nIndices; ix++)
+					Assert(rewind_tree_revived(descr->indices[ix]->oids));
+			}
+#endif
+			descr = NULL;
+			indexDescr = NULL;
+		}
+
+		if (is_table)
+			mode = insert_pass ? REWIND_ROW_INSERT : REWIND_ROW_DELETE;
+
+		for (i = 0; i < nkeys; i++)
+		{
+			bool		apply = is_table || !insert_pass;
+			uint8		row_flags;
+			bool		row_found;
+			off_t		row_offset;
+			uint8		deleted;
+
+			row_flags = rewind_file_read_u8(rewind_file, &offset, "row header");
+			row_found = (row_flags & REWIND_ROW_FOUND) != 0;
+			row_offset = offset;
+			deleted = rewind_file_read_u8(rewind_file, &row_offset, "row header");
+
+			rewind_old_row_unknown = false;
+			if (!O_TUPLE_IS_NULL(rewind_deleted_row))
+			{
+				pfree(rewind_deleted_row.data);
+				O_TUPLE_SET_NULL(rewind_deleted_row);
+			}
+			(void) replay_rewind_row(rewind_file, read_buf, &offset,
+									 apply ? descr : NULL,
+									 apply ? indexDescr : NULL,
+									 apply ? sys_tree_num : -1,
+									 row_found, mode);
+
+			/* See rewind_freeze_secondary() */
+			if (row_flags & REWIND_ROW_TARGET_DELETED)
+			{
+				if (rewind_old_row_unknown ||
+					((row_flags & REWIND_ROW_TARGET_INSERTED) &&
+					 !(row_flags & REWIND_ROW_TARGET_INSERT_THEN_DELETE)))
+					old_rows_known = false;
+				indexes_needing_scan = bms_join(indexes_needing_scan,
+												rewind_old_indexes_unknown);
+			}
+			else
+				bms_free(rewind_old_indexes_unknown);
+			rewind_old_indexes_unknown = NULL;
+
+			/*
+			 * The TOAST chunks of the row, see append_row_toast().  The first
+			 * pass applies them, right after the target's row is deleted: the
+			 * deletion needs the target's value.
+			 */
+			if (is_table && row_found && !deleted)
+				replay_rewind_list(rewind_file, read_buf, &offset,
+								   (!insert_pass && descr) ? descr->toast : NULL);
+		}
+
+		if (descr && !insert_pass)
+		{
+			RewindScanHintEntry *hint = rewind_get_scan_hint(descr, scan_hints);
+			uint64		changed = PG_UINT64_MAX;
+			int			ix;
+
+			if (hint && (old_rows_known || hint->all_deletes_covered) &&
+				rewind_probe_old_rows(rewind_file, descr, hint))
+			{
+				changed = hint->changed_leaf_attrs;
+				if (hint->all_deletes_covered)
+				{
+					bms_free(indexes_needing_scan);
+					indexes_needing_scan = NULL;
+				}
+			}
+
+			for (ix = PrimaryIndexNumber + 1; ix < descr->nIndices; ix++)
+			{
+				OIndexDescr *index = descr->indices[ix];
+
+				if (!bms_is_member(ix, indexes_needing_scan) &&
+					rewind_index_inputs_unchanged(index, changed))
+					elog(DEBUG1, "orioledb rewind skipped secondary scan of %s",
+						 NameStr(index->name));
+				else
+					rewind_freeze_secondary(index);
+			}
+		}
+
+		bms_free(indexes_needing_scan);
+		if (sys_tree_num == SYS_TREES_O_INDICES)
+		{
+			if (!insert_pass)
+				revived_offset = offset;
+			replay_revived_indices(rewind_file, read_buf, &offset, false);
+		}
+	}
+	if (revived_offset >= 0)
+		replay_revived_indices(rewind_file, read_buf, &revived_offset, true);
+	if (offset != end)
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s ends in the middle of a tree",
+							   FilePathName(rewind_file))));
+	if (rewind_rows_in_oxid > 0)
+	{
+		finish_rewind_oxid();
+		rewind_rows_in_oxid = 0;
+	}
+}
+
+/*
+ * Checks the CRC of the rewind file, which follows everything else.  Returns
+ * where the CRC starts.
+ */
+static off_t
+check_rewind_file_crc(File rewind_file, char *read_buf)
+{
+	off_t		size = FileSize(rewind_file);
+	off_t		offset = 0;
+	pg_crc32c	crc;
+	pg_crc32c	stored;
+
+	if (size < (off_t) sizeof(pg_crc32c))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s is truncated",
+							   FilePathName(rewind_file))));
+	INIT_CRC32C(crc);
+	while (offset < size - (off_t) sizeof(pg_crc32c))
+	{
+		size_t		len = Min(REWIND_READ_BUF_SIZE,
+							  size - (off_t) sizeof(pg_crc32c) - offset);
+
+		rewind_file_read(rewind_file, &offset, read_buf, len, "data");
+		COMP_CRC32C(crc, read_buf, len);
+	}
+	FIN_CRC32C(crc);
+	rewind_file_read(rewind_file, &offset, &stored, sizeof(stored), "CRC");
+	if (!EQ_CRC32C(crc, stored))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s has a wrong CRC",
+							   FilePathName(rewind_file))));
+	return size - sizeof(pg_crc32c);
+}
+
+static HTAB *
+read_rewind_scan_hints(File rewind_file, off_t *offset, off_t end, uint32 version)
+{
+	HASHCTL		ctl = {0};
+	HTAB	   *hints;
+	uint32		count;
+	uint32		i;
+
+	rewind_file_read(rewind_file, offset, &count, sizeof(count), "scan hint count");
+	if (count == 0)
+		return NULL;
+	if (*offset > end || count > (end - *offset) / sizeof(RewindScanHint))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("invalid scan hint count in rewind file %s",
+							   FilePathName(rewind_file))));
+
+	ctl.keysize = sizeof(ORelOids);
+	ctl.entrysize = sizeof(RewindScanHintEntry);
+	hints = hash_create("orioledb rewind scan hints", Min(count, 256), &ctl,
+						HASH_ELEM | HASH_BLOBS);
+	for (i = 0; i < count; i++)
+	{
+		RewindScanHint hint;
+		RewindScanHintEntry *entry;
+		ORelOids	oids = {0};
+		uint64		old_row_bytes = 0;
+		uint8		all_deletes_covered = 0;
+
+		if (*offset > end || sizeof(hint) > end - *offset)
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid scan hint in rewind file %s",
+								   FilePathName(rewind_file))));
+		rewind_file_read(rewind_file, offset, &hint, sizeof(hint), "scan hint");
+		if (version > REWIND_FILE_LEGACY_VERSION)
+		{
+			all_deletes_covered = rewind_file_read_u8(rewind_file, offset, "old row coverage");
+			rewind_file_read(rewind_file, offset, &old_row_bytes, sizeof(old_row_bytes),
+							 "old row bytes");
+		}
+		if (*offset > end || old_row_bytes > end - *offset ||
+			all_deletes_covered > 1 || (all_deletes_covered && old_row_bytes == 0))
+			ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+							errmsg("invalid old row list in rewind file %s",
+								   FilePathName(rewind_file))));
+		oids.datoid = hint.datoid;
+		oids.reloid = hint.reloid;
+		oids.relnode = hint.relnode;
+		oids.spcoid = hint.spcoid;
+		entry = hash_search(hints, &oids, HASH_ENTER, NULL);
+		entry->table_version = hint.table_version;
+		entry->changed_leaf_attrs = hint.changed_leaf_attrs;
+		entry->all_deletes_covered = all_deletes_covered;
+		entry->old_rows_start = *offset;
+		*offset += old_row_bytes;
+		entry->old_rows_end = *offset;
+	}
+	return hints;
+}
+
+/*
+ * Replays rewind file.
+ */
+void
+replay_rewind(void)
+{
+	File		rewind_file;
+	char	   *read_buf;
+	off_t		offset = 0;
+	off_t		end;
+	uint32		magic;
+	uint32		version;
+	XLogRecPtr	chkptrec;
+	OXid		lastXid;
+	uint32		checkpointNumber;
+	XLogRecPtr	chkptredo;
+	uint32		nwiped;
+	HTAB	   *scan_hints;
+	OXid		targetNextXid;
+	uint32		i;
+
+	rewind_file = PathNameOpenFile(ORIOLEDB_DATA_DIR "/rewind",
+								   O_RDONLY | PG_BINARY);
+
+	if (rewind_file < 0)
+		return;
+
+	read_buf = palloc(REWIND_READ_BUF_SIZE);
+	end = check_rewind_file_crc(rewind_file, read_buf);
+
+	rewind_file_read(rewind_file, &offset, &magic, sizeof(magic), "magic");
+	rewind_file_read(rewind_file, &offset, &version, sizeof(version),
+					 "version");
+	if (magic != REWIND_FILE_MAGIC ||
+		(version != REWIND_FILE_VERSION && version != REWIND_FILE_LEGACY_VERSION))
+		ereport(FATAL, (errcode(ERRCODE_DATA_CORRUPTED),
+						errmsg("rewind file %s has magic %08X version %u, expected "
+							   "magic %08X version %u",
+							   FilePathName(rewind_file), magic, version,
+							   REWIND_FILE_MAGIC, REWIND_FILE_VERSION)));
+	rewind_file_read(rewind_file, &offset, &chkptrec, sizeof(chkptrec),
+					 "chkptrec");
+	rewind_file_read(rewind_file, &offset, &lastXid, sizeof(lastXid),
+					 "lastXid");
+	rewind_file_read(rewind_file, &offset, &checkpointNumber,
+					 sizeof(checkpointNumber), "checkpoint number");
+	rewind_file_read(rewind_file, &offset, &chkptredo, sizeof(chkptredo),
+					 "redo pointer");
+
+	/*
+	 * The file belongs to the recovery pg_rewind prepared: from the redo
+	 * pointer of the last common checkpoint, on the target's OrioleDB
+	 * checkpoint of that number.  A later checkpoint already holds the
+	 * applied rows; it removes the file only after it wrote the control file,
+	 * so a crash in between leaves the file behind, and applying it again
+	 * would overwrite rows whose undo that checkpoint released.  A recovery
+	 * from another redo pointer is the target's own, after an interrupted
+	 * pg_rewind, and must not get the source's rows.
+	 */
+	if (checkpointNumber != checkpoint_state->lastCheckpointNumber ||
+		chkptredo != GetRedoRecPtr())
+	{
+		FileClose(rewind_file);
+		pfree(read_buf);
+		if (unlink(ORIOLEDB_DATA_DIR "/rewind") < 0 && errno != ENOENT)
+			ereport(FATAL, (errcode_for_file_access(),
+							errmsg("could not remove rewind file: %m")));
+		elog(LOG, "orioledb rewind file for checkpoint %u and redo %X/%X "
+			 "does not match recovery from checkpoint %u and redo %X/%X, "
+			 "removed",
+			 checkpointNumber, LSN_FORMAT_ARGS(chkptredo),
+			 checkpoint_state->lastCheckpointNumber,
+			 LSN_FORMAT_ARGS(GetRedoRecPtr()));
+		return;
+	}
+
+	elog(LOG, "orioledb rewind started");
+
+	/*
+	 * Remove the trees the target created after the divergence point, see
+	 * mark_target_created() of the plugin.  The source's WAL creates its own
+	 * trees anew, even under the same oids.  Doing it again after a crash is
+	 * harmless.
+	 */
+	rewind_file_read(rewind_file, &offset, &nwiped, sizeof(nwiped),
+					 "number of removed trees");
+	for (i = 0; i < nwiped; i++)
+	{
+		OIndexKey	key;
+
+		rewind_file_read(rewind_file, &offset, &key.oids, sizeof(key.oids),
+						 "removed tree");
+		cleanup_btree(key, true, true);
+	}
+
+	scan_hints = read_rewind_scan_hints(rewind_file, &offset, end, version);
+	rewind_rows_applying = true;
+
+	/*
+	 * Two passes.  The first one deletes the target's table rows, which
+	 * removes their secondary index entries computed from the target's
+	 * values, and applies all the other trees, TOAST included.  The second
+	 * one inserts the source's table rows, whose secondary index entries may
+	 * need their TOASTed values: those are the source's ones by then.
+	 */
+	rewind_xid_floor = lastXid;
+	replay_rewind_trees(rewind_file, read_buf, offset, end, false, scan_hints);
+	if (scan_hints)
+		hash_destroy(scan_hints);
+	rewind_xid_floor = InvalidOXid;
+	replay_rewind_trees(rewind_file, read_buf, offset, end, true, NULL);
+	rewind_rows_applying = false;
+	FileClose(rewind_file);
+	pfree(read_buf);
+
+	/*
+	 * What checkpoint_shmem_init() took from the target's control file and
+	 * depends on the checkpoint: the replay pointers below and the xid
+	 * horizons further down.  Everything else stays the target's: the
+	 * checkpoint number, undo, and startupCommitSeqNo (the target's last CSN,
+	 * not below any CSN the replay assigns; the rewound rows are FROZEN). The
+	 * target's xids file is empty: pg_rewind needs a clean shutdown, and its
+	 * checkpoint aborts the transactions in progress.
+	 */
+	checkpoint_state->controlToastConsistentPtr = chkptrec;
+	checkpoint_state->controlReplayStartPtr = chkptrec;
+	checkpoint_state->controlSysTreesStartPtr = chkptrec;
+	Assert(OXidIsValid(lastXid));
+
+	/*
+	 * Seed the xid horizons from divXid (lastXid), a lower bound on the OXids
+	 * in the source's WAL (see pg_rewind_orioledb.c).
+	 *
+	 * These replace the horizons checkpoint_shmem_init() took from the
+	 * target's own control file; the rows applied above already used them, so
+	 * they are written, not initialised.  checkpointRetainXmin ==
+	 * checkpointRetainXmax == divXid leaves no target xidmap slots trusted:
+	 * every oxid < divXid is settled below the floor (handled via the
+	 * o_buffers write path, which never trips the FROZEN assert).  The rewind
+	 * file stays until the first checkpoint, so a restart before it seeds
+	 * these again.
+	 */
+	targetNextXid = pg_atomic_read_u64(&xid_meta->nextXid);
+	pg_atomic_write_u64(&xid_meta->nextXid, lastXid);
+	pg_atomic_write_u64(&xid_meta->runXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->globalXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->lastXidWhenUpdatedGlobalXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->writtenXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->writeInProgressXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->checkpointRetainXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->checkpointRetainXmax, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmin, lastXid);
+	pg_atomic_write_u64(&xid_meta->cleanedCheckpointXmax, lastXid);
+
+	/*
+	 * The oxids from divXid up to the target's nextXid are still on the
+	 * tuples of its trees.  The target shut down cleanly and the rows above
+	 * replaced what the source does not have, so those tuples are committed
+	 * ones. A transaction in this range that finished before the common
+	 * checkpoint can be absent from the source WAL. Replay would take its
+	 * tuples for unfinished ones and look for their undo, which is gone.
+	 * Settle these OXids. Replay puts the ones the WAL names back in
+	 * progress, see unsettle_oxid().
+	 */
+	settle_oxids(targetNextXid);
+
+	/*
+	 * The undo metadata is left alone.  It was loaded from the target's
+	 * control file and has since been advanced by the rows applied above.
+	 * Other processes (e.g. the orioledb bgwriter) already reserve undo space
+	 * at this point, so resetting these counters would corrupt their
+	 * reservations and let new undo records overwrite existing ones.
+	 */
+
+	/*
+	 * Mark the checkpoint state as finished and reset the stack so that
+	 * everything is ready for the next real checkpoint.
+	 */
+	checkpoint_state->curKeyType = CurKeyFinished;
+	checkpoint_state->completed = true;
+	checkpoint_state->treeType = oIndexInvalid;
+	checkpoint_state->datoid = InvalidOid;
+	checkpoint_state->reloid = InvalidOid;
+	checkpoint_state->relnode = InvalidOid;
+	checkpoint_state->tablespace = InvalidOid;
+
+	if (revived_trees)
+		pfree(revived_trees);
+	revived_trees = NULL;
+	nrevived_trees = 0;
+	revived_trees_allocated = 0;
+
+	elog(LOG, "orioledb rewind ended");
+}
