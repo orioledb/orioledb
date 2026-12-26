@@ -1587,6 +1587,14 @@ update_min_undo_locations(UndoLogType undoType,
 		newCheckpointStartLocation = pg_atomic_read_u64(&meta->checkpointRetainStartLocation);
 		newCheckpointEndLocation = pg_atomic_read_u64(&meta->checkpointRetainEndLocation);
 
+		/*
+		 * The checkpoints a base backup may start from keep their undo as
+		 * well.  The checkpointer sets this before it moves the range above.
+		 */
+		pg_read_barrier();
+		newCheckpointStartLocation = Min(newCheckpointStartLocation,
+										 pg_atomic_read_u64(&meta->backupRetainStartLocation));
+
 		if (oldCleanedLocation != minRetainLocation ||
 			oldCheckpointStartLocation != newCheckpointStartLocation ||
 			oldCheckpointEndLocation != newCheckpointEndLocation)
