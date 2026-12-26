@@ -116,29 +116,29 @@ o_tuple_next_field_offset(OTupleReaderState *state, OTupleAttrCompact * att)
 	return off;
 }
 
+/*
+ * Value of an attribute that the tuple is too short to have.
+ */
+Datum
+o_tuple_get_missing_attr(TupleDesc tupleDesc, int attnum, bool *isnull)
+{
+	if (OTupleDescAttrFast(tupleDesc, attnum - 1)->atthasmissing)
+		return getmissingattr(tupleDesc, attnum, isnull);
+
+	*isnull = true;
+	return (Datum) 0;
+}
+
 Datum
 o_tuple_read_next_field(OTupleReaderState *state, bool *isnull)
 {
 	OTupleAttrCompact *att = OTupleDescAttrFast(state->desc, state->attnum);
-	Datum		result;
 	uint32		off;
 
 	if (state->attnum >= state->natts)
 	{
-		if (att->atthasmissing)
-		{
-			result = getmissingattr(state->desc,
-									state->attnum + 1,
-									isnull);
-			state->attnum++;
-			return result;
-		}
-		else
-		{
-			*isnull = true;
-			state->attnum++;
-			return (Datum) 0;
-		}
+		state->attnum++;
+		return o_tuple_get_missing_attr(state->desc, state->attnum, isnull);
 	}
 
 	if (state->hasnulls && att_isnull(state->attnum, state->bp))
