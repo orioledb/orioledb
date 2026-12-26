@@ -1035,6 +1035,9 @@ static void update_run_xmin(void);
 static void free_run_xmin(void);
 static bool need_flush_undo_pos(int worker_id);
 static void flush_current_undo_stack(void);
+static void write_undo_stacks_to_xids_queue(OXid oxid,
+											UndoStackLocations *stacks,
+											UndoLocation *retainLocs);
 static void apply_deferred_checkpoint_undo(void);
 static void o_handle_startup_proc_interrupts_hook(void);
 static void abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_pool);
@@ -3029,6 +3032,23 @@ flush_current_undo_stack(void)
 	}
 }
 
+static void
+write_undo_stacks_to_xids_queue(OXid oxid, UndoStackLocations *stacks,
+								UndoLocation *retainLocs)
+{
+	XidFileRec	rec;
+	int			i;
+
+	rec.oxid = oxid;
+	for (i = 0; i < (int) UndoLogsCount; i++)
+	{
+		rec.kind = (XidRecKind) i;
+		rec.undoLocation = stacks[i];
+		rec.retainLocation = retainLocs[i];
+		write_to_xids_queue(&rec);
+	}
+}
+
 /*
  * Finishes the current recovery transaction for the current recovery process.
  */
@@ -3089,10 +3109,33 @@ recovery_finish_current_oxid(CommitSeqNo csn, XLogRecPtr ptr,
 	}
 	else
 	{
+		UndoStackLocations stacks[(int) UndoLogsCount];
+		UndoLocation retainLocs[(int) UndoLogsCount];
+
+		for (i = 0; i < (int) UndoLogsCount; i++)
+		{
+			get_cur_undo_locations(&stacks[i], (UndoLogType) i);
+			retainLocs[i] = curRetainUndoLocations[i];
+		}
 		if (flush_undo_pos)
-			flush_current_undo_stack();
+			write_undo_stacks_to_xids_queue(oxid, stacks, retainLocs);
 		for (i = 0; i < (int) UndoLogsCount; i++)
 			apply_undo_stack((UndoLogType) i, oxid, NULL, true);
+
+		/*
+		 * A restartpoint that starts while the undo is applied writes pages
+		 * the undo hasn't reached yet.  When the undo outlasts its
+		 * finish_write_xids(), nothing else lists this transaction: our
+		 * answer to its request comes after the undo, when the transaction is
+		 * no longer in progress.  So check again, after the page changes, and
+		 * record the stacks as they were before the undo.
+		 */
+		if (!flush_undo_pos)
+		{
+			pg_memory_barrier();
+			if (need_flush_undo_pos(worker_id))
+				write_undo_stacks_to_xids_queue(oxid, stacks, retainLocs);
+		}
 		walk_checkpoint_stacks(cur_recovery_xid_state, csn,
 							   InvalidSubTransactionId, flush_undo_pos);
 		if (worker_id < 0)
