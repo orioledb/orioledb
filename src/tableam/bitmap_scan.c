@@ -2199,11 +2199,37 @@ bridge_iterate(BridgeIterator *iter)
 #endif
 }
 
+/*
+ * Use the same key encoding as o_index_getbitmap() for both exact and
+ * lossy pages. The densified uint64 representation carries a single
+ * primary key column. For composite keys, the fixed-width encoding
+ * preserves all columns so that keys sharing their first column remain
+ * distinct.
+ */
+static inline void
+bridge_insert_key(OKeyBitmap *bitmap, OKeyBitmapMode mode,
+				  OIndexDescr *bridge, OTuple tup)
+{
+	if (mode == O_KEYBITMAP_FIXED)
+	{
+		uint8		key[OKBM_FIXED_BYTES];
+
+		o_pk_encode_leaf(tup, bridge, key);
+		o_keybitmap_insert_key(bitmap, key);
+	}
+	else
+	{
+		Assert(mode == O_KEYBITMAP_UINT64);
+		o_keybitmap_insert(bitmap, secondary_tuple_get_pk_data(tup, bridge));
+	}
+}
+
 static void
 bridge_next_page(OBitmapScan *scan, OBitmapHeapPlanState *bitmap_state)
 {
 	OIndexDescr *bridge = scan->arg.tbl_desc->bridge;
 	BridgeIterator *iter;
+	OKeyBitmapMode mode;
 
 	Assert(scan->bridge_iter.tbmiterator != NULL ||
 		   scan->bridge_iter.shared_iterator != NULL);
@@ -2219,8 +2245,8 @@ bridge_next_page(OBitmapScan *scan, OBitmapHeapPlanState *bitmap_state)
 
 	if (scan->arg.bitmap)
 		o_keybitmap_free(scan->arg.bitmap);
-	if (o_keybitmap_pk_mode(GET_PRIMARY(scan->arg.tbl_desc),
-							NULL) == O_KEYBITMAP_FIXED)
+	mode = o_keybitmap_pk_mode(GET_PRIMARY(scan->arg.tbl_desc), NULL);
+	if (mode == O_KEYBITMAP_FIXED)
 		scan->arg.bitmap = o_keybitmap_create_fixed();
 	else
 		scan->arg.bitmap = o_keybitmap_create();
@@ -2251,7 +2277,6 @@ bridge_next_page(OBitmapScan *scan, OBitmapHeapPlanState *bitmap_state)
 			ItemPointerData iptr;
 			OBTreeKeyBound bridge_bound;
 			OTuple		bridge_tup;
-			uint64		data;
 			CommitSeqNo tupleCsn;
 
 			ItemPointerSet(&iptr, blockno, offnum);
@@ -2277,27 +2302,7 @@ bridge_next_page(OBitmapScan *scan, OBitmapHeapPlanState *bitmap_state)
 
 			if (!O_TUPLE_IS_NULL(bridge_tup))
 			{
-				/*
-				 * Same choice of key encoding as o_index_getbitmap() makes.
-				 * The densified uint64 only carries a single pk column, so a
-				 * composite key has to go in as a fixed-width encoded key --
-				 * otherwise rows sharing a first column collapse onto one
-				 * bitmap entry.
-				 */
-				if (o_keybitmap_pk_mode(GET_PRIMARY(scan->arg.tbl_desc),
-										NULL) == O_KEYBITMAP_FIXED)
-				{
-					uint8		key[OKBM_FIXED_BYTES];
-
-					o_pk_encode_leaf(bridge_tup, bridge, key);
-					o_keybitmap_insert_key(scan->arg.bitmap, key);
-				}
-				else
-				{
-					data = secondary_tuple_get_pk_data(bridge_tup, bridge);
-					o_keybitmap_insert(scan->arg.bitmap, data);
-				}
-
+				bridge_insert_key(scan->arg.bitmap, mode, bridge, bridge_tup);
 				pfree(bridge_tup.data);
 			}
 		}
@@ -2353,13 +2358,11 @@ bridge_next_page(OBitmapScan *scan, OBitmapHeapPlanState *bitmap_state)
 													 (Pointer) &end_bound,
 													 BTreeKeyBound, true,
 													 NULL);
-			uint64		data;
 
 			if (O_TUPLE_IS_NULL(tup))
 				break;
 
-			data = secondary_tuple_get_pk_data(tup, bridge);
-			o_keybitmap_insert(scan->arg.bitmap, data);
+			bridge_insert_key(scan->arg.bitmap, mode, bridge, tup);
 			iter->page_ntuples++;
 
 			pfree(tup.data);
