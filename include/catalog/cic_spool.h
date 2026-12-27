@@ -12,9 +12,9 @@
  * builder can do a k-way merge across all per-backend files and replay them
  * into the new index in the order they were appended.
  *
- * Spool files are NOT crash-recoverable.  If CIC does not finish the
- * whole directory is dropped at startup along with the half-built index
- * record.  See spec section 2 (architectural principles).
+ * Spool files are NOT crash-recoverable.  If CIC does not finish, the
+ * directory is dropped by the abort of the builder or at the end of
+ * recovery, and the index stays in the BUILDING state.
  *
  * Copyright (c) 2021-2026, Oriole DB Inc.
  * Copyright (c) 2025-2026, Supabase Inc.

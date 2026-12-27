@@ -14,8 +14,8 @@
  *	   sequence numbers.
  *
  * Spool data is NOT WAL-logged and NOT crash-recoverable: if CIC does
- * not finish, the half-built index plus the entire CIC directory are
- * discarded at startup.
+ * not finish, the CIC directory is discarded and the index stays in the
+ * BUILDING state.
  *
  * Copyright (c) 2021-2026, Oriole DB Inc.
  * Copyright (c) 2025-2026, Supabase Inc.
