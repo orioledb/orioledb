@@ -166,6 +166,45 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self.assertEqual(self._heap_count(), 97)
 		self._assert_index_matches_heap('t_val_idx')
 
+	def test_delete_of_oversized_row(self):
+		"""
+		A value too long for the index fails the build that meets it, but
+		the row can be deleted before the build takes its snapshot.  Such a
+		DELETE has nothing to remove from the index.
+		"""
+		node = self.node
+		node.safe_psql("""
+			INSERT INTO t
+			SELECT 1000, string_agg(md5(g::text), '')
+			FROM generate_series(1, 4000) g;
+		""")
+		ctrl = node.connect(autocommit=True)
+		# The build holds its lock on the table here: the DELETE goes on
+		# once the index is there to capture for, and the build waits for
+		# the DELETE before it takes the snapshot.
+		self._arm(ctrl, 'cic_after_ambuild')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		writer = node.connect(autocommit=True)
+		wpid = writer.execute("SELECT pg_backend_pid();")[0][0]
+		wthread = ThreadQueryExecutor(writer, "DELETE FROM t WHERE id = 1000;")
+		wait_stopevent(node, pid)
+		wthread.start()
+		try:
+			while node.execute("SELECT wait_event_type FROM pg_stat_activity "
+			                   f"WHERE pid = {wpid}")[0][0] != 'Lock':
+				time.sleep(0.1)
+		finally:
+			self._release(ctrl, 'cic_after_ambuild')
+			wthread.join()
+			thread.join()
+			writer.close()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx')
+
 	def test_writer_fails_before_capture(self):
 		"""
 		A writer changes the table first and its indexes one by one
