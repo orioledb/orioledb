@@ -99,10 +99,12 @@ class CheckpointErrorTest(BaseTest):
 		"""
 		node = self.node
 		# The smallest lock table the server accepts, so that a single session
-		# can fill it below.
+		# can fill it below.  No autovacuum: a worker that is running when
+		# the table fills up gives its entries back as it exits.
 		node.append_conf(
 		    'postgresql.conf', "max_connections = 10\n"
-		    "max_locks_per_transaction = 10\n")
+		    "max_locks_per_transaction = 10\n"
+		    "autovacuum = off\n")
 		node.start()
 		self.create_table(node)
 		node.safe_psql('postgres', "CHECKPOINT;")
