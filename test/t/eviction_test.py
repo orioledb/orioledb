@@ -2,7 +2,10 @@
 # coding: utf-8
 
 import re
+import time
 import unittest
+
+from threading import Thread
 
 from .base_test import BaseTest
 from .base_test import ThreadQueryExecutor
@@ -147,6 +150,121 @@ class EvictionTest(BaseTest):
 		con1.commit()
 
 		con1.close()
+		node.stop()
+
+	def _press_until(self, node, done, timeout):
+		"""Churn a table bigger than the pool until done() says so."""
+		con = node.connect()
+		try:
+			deadline = time.time() + timeout
+			while time.time() < deadline:
+				if done():
+					return True
+				con.execute(
+				    "UPDATE o_churn SET v = v || 'x' WHERE id <= 18000;")
+				con.commit()
+			return done()
+		finally:
+			con.close()
+
+	def _victim_and_churn(self, node):
+		node.safe_psql(
+		    'postgres', "CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		    "CREATE TABLE o_victim (id int NOT NULL, v text NOT NULL,\n"
+		    "	PRIMARY KEY (id)) USING orioledb;\n"
+		    "INSERT INTO o_victim SELECT g, repeat('v', 100)\n"
+		    "	FROM generate_series(1, 20) g;\n"
+		    "CREATE TABLE o_churn (id int NOT NULL, v text NOT NULL,\n"
+		    "	PRIMARY KEY (id)) USING orioledb;\n"
+		    "INSERT INTO o_churn SELECT g, repeat('c', 400)\n"
+		    "	FROM generate_series(1, 20000) g;\n"
+		    "CHECKPOINT;")
+
+	def _victim_resident(self, con):
+		return con.execute(
+		    "SELECT count(*) FROM orioledb_table_pages('o_victim'::regclass);"
+		)[0][0] > 0
+
+	# How long to keep the pool under pressure waiting for an eviction to
+	# reach a stop event.  A valgrind cell is twenty times slower; an attempt
+	# that never parks is skipped, since it tested nothing.
+	PARK_TIMEOUT = 300
+
+	def _waiters(self, con, event):
+		rows = con.execute("SELECT waiter_pids FROM pg_stopevents()"
+		                   " WHERE stopevent = '%s';" % event)
+		return rows[0][0] if rows and rows[0][0] else None
+
+	def _wait_parked(self, con, event, failed):
+		deadline = time.time() + self.PARK_TIMEOUT
+		while time.time() < deadline and not failed:
+			if self._waiters(con, event):
+				return True
+			time.sleep(0.05)
+		return False
+
+	def test_eviction_reload_under_checkpoint(self):
+		"""
+		A tree reloaded under the checkpoint that wrote its map file leaves
+		alone the blocks that checkpoint has freed.
+
+		The checkpoint moves the pages it writes, and lists the blocks they
+		leave in the tree's new *.map file.  The previous checkpoint's image
+		lives there until this one completes; then the blocks are free, and
+		their holes are punched.  Evicting an unmodified tree used to leave
+		nothing but that map file to reload from, also while its checkpoint
+		was still at work on other trees.
+		"""
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
+		    "orioledb.enable_stopevents = true\n"
+		    "checkpoint_timeout = 1h\n"
+		    "autovacuum = off\n")
+		node.start()
+		self._victim_and_churn(node)
+		# The victim is modified, so that the checkpoint moves its page and
+		# writes a map file; the churn table, so that the checkpoint does not
+		# pass it by.
+		node.safe_psql("UPDATE o_victim SET v = repeat('u', 100);\n"
+		               "UPDATE o_churn SET v = v || 'x' WHERE id = 1;")
+
+		ctrl = node.connect()
+		# The checkpointer holds a tree until it starts walking the next one.
+		ctrl.execute("SELECT pg_stopevent_set('checkpoint_step',"
+		             " '$.treeName == \"o_churn_pkey\"');")
+		chkp = Thread(target=lambda: node.safe_psql('CHECKPOINT;'))
+		chkp.start()
+		try:
+			self.assertTrue(self._wait_parked(ctrl, 'checkpoint_step', []),
+			                "checkpointer never reached o_churn")
+
+			# Not modified since its map file was written.
+			self.assertTrue(
+			    self._press_until(node,
+			                      lambda: not self._victim_resident(node),
+			                      120), "o_victim stayed loaded")
+			node.safe_psql("UPDATE o_victim SET v = repeat('w', 100);")
+			# This eviction moves the page to a free block.
+			self.assertTrue(
+			    self._press_until(node,
+			                      lambda: not self._victim_resident(node),
+			                      120), "o_victim stayed loaded")
+		finally:
+			ctrl.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+			chkp.join(timeout=self.PARK_TIMEOUT)
+			ctrl.close()
+
+		# The checkpointer loads the tree to punch the holes, and a page in
+		# memory hides what happened to its block.
+		node.stop()
+		node.start()
+		self.assertEqual(
+		    node.execute("SELECT count(*), min(v), max(v) FROM o_victim"
+		                 " WHERE id > 0;")[0], (20, 'w' * 100, 'w' * 100))
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_victim'::regclass);")[0]
+		    [0])
 		node.stop()
 
 	def test_eviction_tree(self):
