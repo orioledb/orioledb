@@ -164,6 +164,40 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self.assertEqual(self._heap_count(), 97)
 		self._assert_index_matches_heap('t_val_idx')
 
+	def test_spool_order_across_undo_chunks(self):
+		"""
+		The spool is replayed in the order of the appends.  Undo
+		locations do not follow it when the transactions write their
+		undo to chunks of different NUMA nodes.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("orioledb.debug_undo_numa_nodes = 3\n")
+		node.start()
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			# Two backends, so that their entries meet in the merge.
+			w1 = node.connect(autocommit=True)
+			w2 = node.connect(autocommit=True)
+			for i in range(1000, 1040):
+				w1.execute(f"INSERT INTO t VALUES ({i}, 'w{i}')")
+				w2.execute(f"DELETE FROM t WHERE id = {i}")
+			w1.close()
+			w2.close()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx')
+
 	def test_oindex_in_building_state_at_after_ambuild(self):
 		"""
 		At cic_after_ambuild the OIndex must be present in

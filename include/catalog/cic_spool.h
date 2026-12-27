@@ -8,9 +8,9 @@
  *
  *	   orioledb_data/cic_<datoid>_<reloid>_<builderOxid>/spool_<backendid>.bin
  *
- * Entries record the originating undo position so the CIC builder can do
- * a k-way merge across all per-backend files and replay them in a single
- * globally-ordered stream into the new index.
+ * Every entry takes a number from a counter all backends share, so the CIC
+ * builder can do a k-way merge across all per-backend files and replay them
+ * into the new index in the order they were appended.
  *
  * Spool files are NOT crash-recoverable.  If CIC does not finish the
  * whole directory is dropped at startup along with the half-built index
@@ -53,10 +53,8 @@ typedef enum
  */
 typedef struct
 {
-	UndoLocation undoPosition;	/* position in UndoLogRegular that produced
-								 * this entry */
-	uint32		fileSeq;		/* per-file monotonic counter, ties on equal
-								 * undoPosition */
+	uint64		seq;			/* number of this append among those of all
+								 * backends */
 	uint8		opType;			/* CICOpType */
 	uint8		keyFormatFlags;
 	uint8		tupleFormatFlags;
@@ -79,6 +77,9 @@ typedef struct
 								 * == 0) */
 } CICSpoolEntry;
 
+extern Size cic_spool_shmem_needs(void);
+extern void cic_spool_shmem_init(Pointer ptr, bool found);
+
 /*
  * Build the per-CIC spool directory path under ORIOLEDB_DATA_DIR.  The
  * caller-owned buffer is filled in and `*size` returned by the helper.
@@ -92,29 +93,12 @@ extern void cic_spool_build_dirpath(char *buf, Size buflen,
 extern void cic_spool_ensure_dir(ORelOids tableOids, OXid builderOxid);
 
 /*
- * Append one entry on behalf of MyBackendId.  Opens (and caches) the
- * per-backend file on first call; subsequent calls write to the same
- * fd.  Caller must already hold an OXid-level guarantee that the CIC
- * directory exists (cic_spool_ensure_dir is called once by the CIC
- * driver in ambuild, before the new OIndex is inserted).
+ * Spool a change of an index that is being built concurrently, and make the
+ * abort of the (sub)transaction spool the reverse of it.
  */
-extern void cic_spool_append(ORelOids tableOids, OXid builderOxid,
-							 UndoLocation undoPos, CICOpType opType,
-							 OTuple key, uint16 keyLen,
-							 OTuple tuple, uint16 tupleLen);
-
-/*
- * Push an UndoLogRegular item that, when applied (transaction or
- * subxact abort), will emit a compensating REVERSE_* entry to the
- * spool.  Forward-op bytes are duplicated into the undo item so the
- * abort callback can re-emit them verbatim with the op flipped.
- * Subxact correctness comes for free: orioledb's apply_undo_stack
- * already segments per subxact.
- */
-extern void cic_spool_track_for_abort(ORelOids tableOids, OXid builderOxid,
-									  UndoLocation undoPos, CICOpType opType,
-									  OTuple key, uint16 keyLen,
-									  OTuple tuple, uint16 tupleLen);
+extern void cic_spool_capture(ORelOids tableOids, OXid builderOxid,
+							  CICOpType opType,
+							  OTuple tuple, uint16 tupleLen);
 
 /*
  * Public undo callback (registered in undoItemTypeDescrs).  Declared
@@ -136,7 +120,7 @@ extern void cic_spool_close_local(void);
 
 /*
  * Open a k-way merge reader over every spool file in the CIC directory.
- * cic_spool_read_next yields entries in (undoPosition, fileSeq) order.
+ * cic_spool_read_next yields entries in the order they were appended.
  * Returns NULL when there are no spool files (nothing to replay).
  */
 typedef struct CICSpoolReader CICSpoolReader;
@@ -161,7 +145,7 @@ extern void cic_spool_drop_dir(ORelOids tableOids, OXid builderOxid);
 extern void cic_spool_cleanup_orphans(void);
 
 /*
- * Drain the spool into a (still-being-built) index in undoPosition order
+ * Drain the spool into a (still-being-built) index in append order
  * using a permissive modify callback (collisions become no-ops).  Both
  * forward and REVERSE_* entries are applied in their natural order: a
  * REVERSE_INSERT cancels its INSERT, etc.  Returns the number of spool

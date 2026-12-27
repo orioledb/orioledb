@@ -10,8 +10,8 @@
  *	 - Backend-local file caching: each backend lazily opens its
  *	   spool_<backendid>.bin on first append, holds the FD until
  *	   cic_spool_close_local() or backend exit, then flushes + closes.
- *	 - K-way merge reader using a simple binary heap of stream readers,
- *	   ordered by (undoPosition, fileSeq).
+ *	 - K-way merge reader over the stream readers, ordered by the entries'
+ *	   sequence numbers.
  *
  * Spool data is NOT WAL-logged and NOT crash-recoverable: if CIC does
  * not finish, the half-built index plus the entire CIC directory are
@@ -53,11 +53,21 @@ typedef struct
 	ORelOids	tableOids;		/* identifies which CIC this fd belongs to */
 	OXid		builderOxid;	/* completes the CIC identity */
 	File		file;			/* PG VFD; -1 when not yet opened */
-	uint32		seqCounter;		/* monotonic, embedded into each entry */
 	off_t		offset;			/* current end of file */
 } CICSpoolWriter;
 
 static CICSpoolWriter local_writer = {.valid = false,.file = -1};
+
+/*
+ * Numbers the spool entries of all backends.
+ *
+ * The replay needs the changes of one index entry in the order they happened.
+ * The row lock of the primary tuple serializes them, and a backend appends
+ * while it holds that lock, so the order of the appends is that order.  Undo
+ * locations do not give it: with per-node undo chunks a later record can get
+ * a lower location.
+ */
+static pg_atomic_uint64 *cic_spool_seq = NULL;
 
 /* ---------------------------------------------------------------------------
  * Reader state.
@@ -83,6 +93,21 @@ struct CICSpoolReader
 	int			nStreams;
 	CICSpoolStream *streams;
 };
+
+Size
+cic_spool_shmem_needs(void)
+{
+	return CACHELINEALIGN(sizeof(pg_atomic_uint64));
+}
+
+void
+cic_spool_shmem_init(Pointer ptr, bool found)
+{
+	cic_spool_seq = (pg_atomic_uint64 *) ptr;
+
+	if (!found)
+		pg_atomic_init_u64(cic_spool_seq, 0);
+}
 
 /* ---------------------------------------------------------------------------
  * Path helpers.
@@ -169,70 +194,54 @@ ensure_writer_open(ORelOids tableOids, OXid builderOxid)
 	local_writer.tableOids = tableOids;
 	local_writer.builderOxid = builderOxid;
 	local_writer.offset = st.st_size;
-	local_writer.seqCounter = 0;
 }
 
-void
+/*
+ * Append one entry to this backend's spool file of the CIC.
+ */
+static void
 cic_spool_append(ORelOids tableOids, OXid builderOxid,
-				 UndoLocation undoPos, CICOpType opType,
+				 CICOpType opType,
 				 OTuple key, uint16 keyLen,
 				 OTuple tuple, uint16 tupleLen)
 {
-	CICSpoolEntryHdr hdr;
+	CICSpoolEntryHdr *hdr;
+	char	   *rec;
+	int			recLen = sizeof(CICSpoolEntryHdr) + keyLen + tupleLen;
 	int			written;
-	Size		recLen;
 
 	ensure_writer_open(tableOids, builderOxid);
 
-	/*
-	 * Zero the struct first so any compiler-inserted padding bytes are
-	 * deterministic when we write the whole sizeof(hdr) block to disk. pwrite
-	 * over uninitialised padding makes valgrind complain and would also be a
-	 * hazard if the spool file were ever shipped across hosts.
-	 */
-	memset(&hdr, 0, sizeof(hdr));
-	hdr.undoPosition = undoPos;
-	hdr.fileSeq = local_writer.seqCounter++;
-	hdr.opType = (uint8) opType;
-	hdr.keyFormatFlags = O_TUPLE_IS_NULL(key) ? 0 : key.formatFlags;
-	hdr.tupleFormatFlags = O_TUPLE_IS_NULL(tuple) ? 0 : tuple.formatFlags;
-	hdr.pad0 = 0;
-	hdr.keyLength = keyLen;
-	hdr.tupleLength = tupleLen;
+	/* Zeroed, so that the padding of the header is defined on disk. */
+	rec = palloc0(recLen);
+	hdr = (CICSpoolEntryHdr *) rec;
+	hdr->seq = pg_atomic_fetch_add_u64(cic_spool_seq, 1);
+	hdr->opType = (uint8) opType;
+	hdr->keyFormatFlags = O_TUPLE_IS_NULL(key) ? 0 : key.formatFlags;
+	hdr->tupleFormatFlags = O_TUPLE_IS_NULL(tuple) ? 0 : tuple.formatFlags;
+	hdr->keyLength = keyLen;
+	hdr->tupleLength = tupleLen;
+	if (keyLen > 0)
+		memcpy(rec + sizeof(CICSpoolEntryHdr), key.data, keyLen);
+	if (tupleLen > 0)
+		memcpy(rec + sizeof(CICSpoolEntryHdr) + keyLen, tuple.data, tupleLen);
 
-	recLen = sizeof(hdr) + keyLen + tupleLen;
-
-	written = FileWrite(local_writer.file, (char *) &hdr, sizeof(hdr),
+	written = FileWrite(local_writer.file, rec, recLen,
 						local_writer.offset, WAIT_EVENT_DATA_FILE_WRITE);
-	if (written != sizeof(hdr))
+	pfree(rec);
+	if (written != recLen)
+	{
+		int			save_errno = errno;
+
+		/* The reader takes the file size for the end of the last entry. */
+		(void) FileTruncate(local_writer.file, local_writer.offset,
+							WAIT_EVENT_DATA_FILE_TRUNCATE);
+		errno = save_errno;
 		ereport(ERROR,
 				(errcode_for_file_access(),
-				 errmsg("short CIC spool write (header): %m")));
-	local_writer.offset += sizeof(hdr);
-
-	if (keyLen > 0)
-	{
-		written = FileWrite(local_writer.file, key.data, keyLen,
-							local_writer.offset, WAIT_EVENT_DATA_FILE_WRITE);
-		if (written != keyLen)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("short CIC spool write (key): %m")));
-		local_writer.offset += keyLen;
+				 errmsg("could not write CIC spool entry: %m")));
 	}
-
-	if (tupleLen > 0)
-	{
-		written = FileWrite(local_writer.file, tuple.data, tupleLen,
-							local_writer.offset, WAIT_EVENT_DATA_FILE_WRITE);
-		if (written != tupleLen)
-			ereport(ERROR,
-					(errcode_for_file_access(),
-					 errmsg("short CIC spool write (tuple): %m")));
-		local_writer.offset += tupleLen;
-	}
-
-	(void) recLen;				/* currently unused; retained for symmetry */
+	local_writer.offset += recLen;
 }
 
 void
@@ -250,7 +259,6 @@ cic_spool_close_local(void)
 	local_writer.valid = false;
 	local_writer.file = -1;
 	local_writer.offset = 0;
-	local_writer.seqCounter = 0;
 	ORelOidsSetInvalid(local_writer.tableOids);
 	local_writer.builderOxid = InvalidOXid;
 }
@@ -436,15 +444,8 @@ cic_spool_read_next(CICSpoolReader *reader, CICSpoolEntry *out)
 		{
 			CICSpoolStream *best = &reader->streams[bestIdx];
 
-			if (s->peek.hdr.undoPosition < best->peek.hdr.undoPosition)
+			if (s->peek.hdr.seq < best->peek.hdr.seq)
 				bestIdx = i;
-			else if (s->peek.hdr.undoPosition == best->peek.hdr.undoPosition)
-			{
-				if (s->peek.hdr.fileSeq < best->peek.hdr.fileSeq)
-					bestIdx = i;
-				else if (s->peek.hdr.fileSeq == best->peek.hdr.fileSeq && i < bestIdx)
-					bestIdx = i;
-			}
 		}
 	}
 
@@ -481,13 +482,13 @@ cic_spool_close_reader(CICSpoolReader *reader)
  * Abort-side REVERSE-op emission via the orioledb undo stack.
  * ---------------------------------------------------------------------------
  *
- * Each user DML that captures a forward op also pushes a small undo
+ * Each user DML that captures a forward op first pushes a small undo
  * item carrying the same payload.  On txn / subxact abort,
  * apply_undo_stack walks the chain and fires cic_capture_undo_callback,
- * which writes a REVERSE_* entry into the spool.  Forward and reverse
- * entries share the same undoPosition, so a merge-sort by
- * (undoPosition, fileSeq) pairs them adjacent and they cancel via the
- * permissive replay callback.
+ * which writes a REVERSE_* entry into the spool.  The abort walks the stack
+ * from the top, so the reverse entries land in the spool in the reverse
+ * order of their forward ones, and the replay of both leaves the index
+ * entry as it was before the transaction.
  *
  * If the spool dir is no longer there (e.g. CIC already finished and
  * cleaned up before this stale undo callback runs, or crash-time
@@ -498,7 +499,7 @@ typedef struct
 	UndoStackItem header;
 	ORelOids	tableOids;
 	OXid		builderOxid;
-	UndoLocation undoPosition;
+	uint64		unused;			/* keeps the layout of items already in undo */
 	uint8		opType;
 	uint8		keyFormatFlags;
 	uint8		tupleFormatFlags;
@@ -508,9 +509,12 @@ typedef struct
 	/* keyLength bytes, then tupleLength bytes, follow */
 } CICCaptureUndoStackItem;
 
-void
+/*
+ * Push an undo item whose abort callback spools the reverse of the entry.
+ */
+static void
 cic_spool_track_for_abort(ORelOids tableOids, OXid builderOxid,
-						  UndoLocation undoPos, CICOpType opType,
+						  CICOpType opType,
 						  OTuple key, uint16 keyLen,
 						  OTuple tuple, uint16 tupleLen)
 {
@@ -530,7 +534,7 @@ cic_spool_track_for_abort(ORelOids tableOids, OXid builderOxid,
 
 	item->tableOids = tableOids;
 	item->builderOxid = builderOxid;
-	item->undoPosition = undoPos;
+	item->unused = 0;
 	item->opType = (uint8) opType;
 	item->keyFormatFlags = O_TUPLE_IS_NULL(key) ? 0 : key.formatFlags;
 	item->tupleFormatFlags = O_TUPLE_IS_NULL(tuple) ? 0 : tuple.formatFlags;
@@ -546,6 +550,23 @@ cic_spool_track_for_abort(ORelOids tableOids, OXid builderOxid,
 
 	add_new_undo_stack_item(UndoLogRegular, location);
 	release_undo_size(UndoLogRegular);
+}
+
+/*
+ * The undo item goes first: if the append then fails, the abort writes a
+ * reverse entry with no forward one, which the replay tolerates, while a
+ * forward entry nothing reverses would stay in the index.
+ */
+void
+cic_spool_capture(ORelOids tableOids, OXid builderOxid, CICOpType opType,
+				  OTuple tuple, uint16 tupleLen)
+{
+	OTuple		nullKey = {NULL, 0};
+
+	cic_spool_track_for_abort(tableOids, builderOxid, opType,
+							  nullKey, 0, tuple, tupleLen);
+	cic_spool_append(tableOids, builderOxid, opType,
+					 nullKey, 0, tuple, tupleLen);
 }
 
 static bool
@@ -630,7 +651,7 @@ cic_capture_undo_callback(UndoLogType undoType,
 	}
 
 	cic_spool_append(item->tableOids, item->builderOxid,
-					 item->undoPosition, reverseOp,
+					 reverseOp,
 					 key, item->keyLength,
 					 tup, item->tupleLength);
 }

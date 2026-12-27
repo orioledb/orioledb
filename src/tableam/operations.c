@@ -2239,7 +2239,6 @@ o_update_secondary_index(OIndexDescr *id,
 			OTuple		tuples[2];
 			bool		valid[2] = {old_valid, new_valid};
 			CICOpType	ops[2] = {CIC_OP_DELETE, CIC_OP_INSERT};
-			OTuple		nullKey = {NULL, 0};
 			int			i;
 
 			/* The AM supplied full leaf tuples in both index slots. */
@@ -2247,7 +2246,6 @@ o_update_secondary_index(OIndexDescr *id,
 			tuples[1] = new_ix_tup;
 			for (i = 0; i < 2; i++)
 			{
-				UndoStackLocations locs;
 				uint16		tupLen;
 
 				if (!valid[i])
@@ -2257,13 +2255,8 @@ o_update_secondary_index(OIndexDescr *id,
 					o_btree_check_size_of_tuple(o_tuple_size(tuples[i], &id->leafSpec),
 												id->name.data, true);
 				tupLen = (uint16) o_tuple_size(tuples[i], &id->leafSpec);
-				get_cur_undo_locations(&locs, UndoLogRegular);
-				cic_spool_append(id->tableOids, id->builderOxid,
-								 locs.location, ops[i], nullKey, 0,
-								 tuples[i], tupLen);
-				cic_spool_track_for_abort(id->tableOids, id->builderOxid,
-										  locs.location, ops[i], nullKey, 0,
-										  tuples[i], tupLen);
+				cic_spool_capture(id->tableOids, id->builderOxid,
+								  ops[i], tuples[i], tupLen);
 			}
 			return res;
 		}
@@ -2519,20 +2512,13 @@ o_tbl_index_delete(OIndexDescr *id, OIndexNumber ix_num, TupleTableSlot *slot,
 		if (fresh_state != OINDEX_STATE_VALID)
 		{
 			OTuple		sec_tup;
-			UndoStackLocations locs;
-			OTuple		nullKey = {NULL, 0};
 			uint16		tupLen;
 
 			/* The AM supplied a full leaf tuple in the index slot. */
 			sec_tup = ((OTableSlot *) slot)->tuple;
 			tupLen = (uint16) o_tuple_size(sec_tup, &id->leafSpec);
-			get_cur_undo_locations(&locs, UndoLogRegular);
-			cic_spool_append(id->tableOids, id->builderOxid,
-							 locs.location, CIC_OP_DELETE,
-							 nullKey, 0, sec_tup, tupLen);
-			cic_spool_track_for_abort(id->tableOids, id->builderOxid,
-									  locs.location, CIC_OP_DELETE,
-									  nullKey, 0, sec_tup, tupLen);
+			cic_spool_capture(id->tableOids, id->builderOxid,
+							  CIC_OP_DELETE, sec_tup, tupLen);
 
 			memset(&result, 0, sizeof(result));
 			result.success = true;
@@ -2688,17 +2674,10 @@ o_tbl_index_insert(OTableDescr *descr,
 
 		if (fresh_state != OINDEX_STATE_VALID)
 		{
-			UndoStackLocations locs;
-			OTuple		nullKey = {NULL, 0};
 			uint16		tupLen = (uint16) o_tuple_size(tup, &id->leafSpec);
 
-			get_cur_undo_locations(&locs, UndoLogRegular);
-			cic_spool_append(id->tableOids, id->builderOxid,
-							 locs.location, CIC_OP_INSERT,
-							 nullKey, 0, tup, tupLen);
-			cic_spool_track_for_abort(id->tableOids, id->builderOxid,
-									  locs.location, CIC_OP_INSERT,
-									  nullKey, 0, tup, tupLen);
+			cic_spool_capture(id->tableOids, id->builderOxid,
+							  CIC_OP_INSERT, tup, tupLen);
 			((OTableSlot *) slot)->version = o_tuple_get_version(tup);
 			return OBTreeModifyResultInserted;
 		}
