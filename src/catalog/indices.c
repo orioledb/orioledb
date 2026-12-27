@@ -994,6 +994,10 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 				  cic_stopevent_params(idx_oids, idx->name.data));
 	build_secondary_index(InvalidOid, o_table, descr, ix_num, false, &result_local);
 
+	if (STOPEVENTS_ENABLED())
+		STOPEVENT(STOPEVENT_CIC_BEFORE_DRAIN,
+				  cic_stopevent_params(idx_oids, idx->name.data));
+
 	/*
 	 * Phase-3 catchup / final-drain barrier.  Promote our lock to
 	 * AccessExclusive so every DML writer waits.  Without an actual block

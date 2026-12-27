@@ -10,7 +10,7 @@ from .base_test import BaseTest, ThreadQueryExecutor, wait_stopevent
 class ConcurrentIndexStopEventsTest(BaseTest):
 	"""
 	Deterministic CIC concurrency tests driven by stop events placed at
-	three phase boundaries:
+	four phase boundaries:
 
 	  - cic_after_ambuild: fires from orioledb_ambuild right after the
 	    OIndex has been installed in BUILDING_PHASE_2.  PG holds
@@ -21,6 +21,10 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	  - cic_before_build: pauses validation after PG has committed
 	    indisready, while the tree still has a shared-root placeholder.
 	    UPDATE capture can run without racing the bulk build.
+	  - cic_before_drain: pauses validation after the bulk build, before
+	    the table is locked for the drain.  The build's scan has seen
+	    everything committed so far; whatever a writer does now reaches
+	    the index only through the spool.
 	  - cic_before_flip: fires from o_define_index_concurrent_finish
 	    after drain + covering pass + unique walk, just before the
 	    OIndex.state flip to VALID.  AccessExclusive is held; DML is
@@ -82,6 +86,25 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	def _heap_count(self):
 		return self.node.execute("SELECT count(*) FROM t;")[0][0]
 
+	def _assert_index_matches_heap(self, index, table='t', columns='val'):
+		"""
+		The index must hold exactly the table's values.  An index-only
+		scan reads them without fetching the rows, which would hide
+		stale entries.
+		"""
+		query = f"SELECT {columns} FROM {table} ORDER BY {columns}"
+		with self.node.connect() as c:
+			c.execute("SET enable_indexscan = off")
+			c.execute("SET enable_indexonlyscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			heap = c.execute(query)
+		with self.node.connect() as c:
+			c.execute("SET enable_seqscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			plan = str(c.execute("EXPLAIN (COSTS off) " + query))
+			self.assertIn(f"index only scan of: {index}", plan)
+			self.assertEqual(c.execute(query), heap)
+
 	# -------------------------- tests --------------------------
 
 	def test_update_during_concurrent_reindex(self):
@@ -115,6 +138,31 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self.assertEqual(
 		    node.execute("SELECT orioledb_tbl_check('t'::regclass)"),
 		    [(True, )])
+
+	def test_delete_after_build_scan(self):
+		"""
+		The build's scan has seen the rows a later DELETE removes, so the
+		drain has to find their index entries from the captured tuples.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("DELETE FROM t WHERE id <= 3")
+			with node.connect() as w:
+				w.execute("DELETE FROM t WHERE id IN (4, 5)")
+				w.rollback()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 97)
+		self._assert_index_matches_heap('t_val_idx')
 
 	def test_oindex_in_building_state_at_after_ambuild(self):
 		"""

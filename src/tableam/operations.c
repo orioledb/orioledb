@@ -2523,7 +2523,8 @@ o_tbl_index_delete(OIndexDescr *id, OIndexNumber ix_num, TupleTableSlot *slot,
 			OTuple		nullKey = {NULL, 0};
 			uint16		tupLen;
 
-			sec_tup = tts_orioledb_make_secondary_tuple(slot, id, false);
+			/* The AM supplied a full leaf tuple in the index slot. */
+			sec_tup = ((OTableSlot *) slot)->tuple;
 			tupLen = (uint16) o_tuple_size(sec_tup, &id->leafSpec);
 			get_cur_undo_locations(&locs, UndoLogRegular);
 			cic_spool_append(id->tableOids, id->builderOxid,
