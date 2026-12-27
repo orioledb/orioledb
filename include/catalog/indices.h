@@ -112,6 +112,8 @@ typedef struct oIdxShared
 
 	/* What a build of a single index reads the table by */
 	OSnapshot	snapshot;
+	/* Does it fail on a row the index cannot take? */
+	bool		strict;
 
 	double		reltuples;
 

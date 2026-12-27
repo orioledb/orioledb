@@ -232,6 +232,7 @@ removeabbrev_orioledb_index(Tuplesortstate *state, SortTuple *stups,
 
 Tuplesortstate *
 tuplesort_begin_orioledb_index(OIndexDescr *idx,
+							   bool enforceUnique,
 							   int workMem,
 							   bool randomAccess,
 							   SortCoordinate coordinate)
@@ -248,7 +249,7 @@ tuplesort_begin_orioledb_index(OIndexDescr *idx,
 	arg = (OIndexBuildSortArg *) palloc0(sizeof(OIndexBuildSortArg));
 	arg->id = idx;
 	arg->tupDesc = idx->leafTupdesc;
-	arg->enforceUnique = idx->unique;
+	arg->enforceUnique = enforceUnique;
 	arg->nUniqueKeys = idx->nUniqueFields;
 
 	base->sortKeys = (SortSupport) palloc0(sort_fields *

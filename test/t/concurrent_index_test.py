@@ -851,6 +851,83 @@ class ConcurrentIndexTest(BaseTest):
 		                           after_build=True,
 		                           single_process=True)
 
+	def _check_replica_row_gone_before_snapshot(self, val, unique=''):
+		"""
+		The table has a row the index cannot take, which is deleted after
+		the start of the build and before the master takes the snapshot to
+		build from.  The replica builds from the table as of the start.
+		"""
+		master = self.node
+		master.append_conf('orioledb.enable_stopevents = true\n')
+		master.start()
+		try:
+			with self.getReplica().start() as replica:
+				master.safe_psql(f"""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_cic_repl (
+						id int NOT NULL,
+						val text NOT NULL,
+						PRIMARY KEY (id)
+					) USING orioledb;
+					INSERT INTO o_cic_repl
+					SELECT g, 'v' || g FROM generate_series(1, 2000) g;
+					INSERT INTO o_cic_repl SELECT 3000, {val};
+				""")
+
+				ctrl = master.connect(autocommit=True)
+				conn = master.connect(autocommit=True)
+				pid = conn.execute("SELECT pg_backend_pid();")[0][0]
+				thread = ThreadQueryExecutor(
+				    conn, f"CREATE {unique} INDEX CONCURRENTLY "
+				    "o_cic_repl_val_idx ON o_cic_repl (val);")
+				# The build holds its lock on the table here, and waits
+				# for the DELETE before it takes the snapshot.
+				event = 'cic_after_ambuild'
+				ctrl.execute(f"SELECT pg_stopevent_set('{event}', 'true')")
+				thread.start()
+				self._wait_cic_parked(master, pid, event)
+				writer = master.connect(autocommit=True)
+				wpid = writer.execute("SELECT pg_backend_pid();")[0][0]
+				wthread = ThreadQueryExecutor(
+				    writer, "DELETE FROM o_cic_repl WHERE id = 3000;")
+				wthread.start()
+				while master.execute(
+				    "SELECT wait_event_type FROM pg_stat_activity "
+				    f"WHERE pid = {wpid}")[0][0] != 'Lock':
+					time.sleep(0.1)
+				ctrl.execute(f"SELECT pg_stopevent_reset('{event}')")
+				wthread.join()
+				thread.join()
+				writer.close()
+				conn.close()
+				ctrl.close()
+
+				self._assert_index_matches_table(master, 'o_cic_repl_val_idx',
+				                                 'o_cic_repl', 'val, id')
+				self.catchup_orioledb(replica)
+				self._assert_index_matches_table(replica, 'o_cic_repl_val_idx',
+				                                 'o_cic_repl', 'val, id')
+		finally:
+			try:
+				master.stop()
+			except Exception:
+				pass
+
+	def test_cic_streaming_replica_duplicate_gone_before_snapshot(self):
+		"""
+		The replica must not fail on a duplicate the master's build does
+		not see.
+		"""
+		self._check_replica_row_gone_before_snapshot("'v1'", unique='UNIQUE')
+
+	def test_cic_streaming_replica_oversized_gone_before_snapshot(self):
+		"""
+		The same with a value too long for the index.
+		"""
+		self._check_replica_row_gone_before_snapshot(
+		    "(SELECT string_agg(md5(g::text), '') "
+		    "FROM generate_series(1, 100) g)")
+
 	def test_cic_streaming_replica_participant_fails(self):
 		"""
 		Same failing expression as above, but with the ordering forced so a

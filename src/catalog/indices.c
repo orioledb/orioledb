@@ -139,6 +139,7 @@ typedef struct oIdxBuildState
 	OIndexNumber ix_num;
 	bool		isrebuild;
 	OSnapshot	snapshot;
+	bool		strict;
 } oIdxBuildState;
 
 static void _o_index_end_parallel(oIdxLeader *btleader);
@@ -147,7 +148,7 @@ static Size _o_index_parallel_estimate_shared(Size o_table_size, int nindices);
 static void build_secondary_index_worker_sort(oIdxSpool *btspool, void *btshared,
 											  Sharedsort **sharedsort, int worker_sortmem,
 											  bool progress);
-static void build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx, ParallelOScanDesc poscan, OSnapshot *snapshot, Tuplesortstate **sortstates, bool progress, double *heap_tuples, double *index_tuples[]);
+static void build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx, ParallelOScanDesc poscan, OSnapshot *snapshot, bool strict, Tuplesortstate **sortstates, bool progress, double *heap_tuples, double *index_tuples[]);
 static void rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 										Sharedsort **sharedsort, int worker_sortmem,
 										bool progress);
@@ -1314,6 +1315,7 @@ _o_index_begin_parallel(oIdxBuildState *buildstate, bool isconcurrent, int reque
 	for (i = 0; i < (int) UndoLogsCount; i++)
 		btshared->retainUndoLocations[i] = get_my_snapshot_retain_location((UndoLogType) i);
 	btshared->snapshot = buildstate->snapshot;
+	btshared->strict = buildstate->strict;
 	btshared->reltuples = 0.0;
 	memset(o_index_shared_indtuples(btshared), 0,
 		   sizeof(double) * btspool->descr->nIndices);
@@ -1855,10 +1857,13 @@ build_secondary_index_worker_sort(oIdxSpool *btspool, void *bt_shared, Sharedsor
 
 	/* Begin "partial" tuplesort */
 	btspool->sortstates = palloc0(sizeof(Pointer));
-	btspool->sortstates[0] = tuplesort_begin_orioledb_index(idx, worker_sortmem, false, coordinate);
+	btspool->sortstates[0] = tuplesort_begin_orioledb_index(idx,
+															idx->unique && btshared->strict,
+															worker_sortmem, false, coordinate);
 
 	build_secondary_index_worker_heap_scan(btspool->descr, idx, poscan,
 										   &btshared->snapshot,
+										   btshared->strict,
 										   btspool->sortstates, progress,
 										   &heaptuples, &indtuples);
 
@@ -1920,7 +1925,7 @@ scan_getnextslot_allattrs(BTreeSeqScan *scan, OTableDescr *descr,
 static void
 build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx,
 									   ParallelOScanDesc poscan,
-									   OSnapshot *snapshot,
+									   OSnapshot *snapshot, bool strict,
 									   Tuplesortstate **sortstates,
 									   bool progress, double *heap_tuples,
 									   double *index_tuples[])
@@ -1941,14 +1946,17 @@ build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx,
 
 		if (o_is_index_predicate_satisfied(idx, primarySlot, idx->econtext))
 		{
+			Size		size;
+
 			secondaryTup = tts_orioledb_make_secondary_tuple(primarySlot,
 															 idx, true);
-			(*index_tuples[0])++;
-
-			o_btree_check_size_of_tuple(o_tuple_size(secondaryTup,
-													 &idx->leafSpec),
-										idx->name.data, true);
-			tuplesort_putotuple(sortstates[0], secondaryTup);
+			size = o_tuple_size(secondaryTup, &idx->leafSpec);
+			if (strict || size <= O_BTREE_MAX_TUPLE_SIZE)
+			{
+				(*index_tuples[0])++;
+				o_btree_check_size_of_tuple(size, idx->name.data, true);
+				tuplesort_putotuple(sortstates[0], secondaryTup);
+			}
 			pfree(secondaryTup.data);
 		}
 
@@ -2109,6 +2117,26 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 	buildstate.snapshot = snapshot ? *snapshot : o_in_progress_snapshot;
 
 	/*
+	 * Recovery builds an index created concurrently from the table as of
+	 * phase 2, and the primary from the reference snapshot, taken later.  A
+	 * duplicate or a row too long for the index can be gone in between, so
+	 * neither fails the build here.  If it is still there, the primary fails
+	 * and the index never becomes valid.
+	 */
+	buildstate.strict = true;
+	if (is_recovery_in_progress())
+	{
+		OIndex	   *oIndex = o_indices_get(o_table->indices[ix_num].oids,
+										   o_table->indices[ix_num].type);
+
+		if (oIndex)
+		{
+			buildstate.strict = (oIndex->state == OINDEX_STATE_VALID);
+			free_o_index(oIndex);
+		}
+	}
+
+	/*
 	 * Set snapshot retain undo locations to prevent undo cleanup during the
 	 * heap scan.  Without this, recovery could advance minProcRetainLocation
 	 * past undo records that the scan still needs for reading historical page
@@ -2169,7 +2197,9 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 
 	/* Begin serial/leader tuplesort */
 	sortstates = (Tuplesortstate **) palloc0(sizeof(Pointer));
-	sortstates[0] = tuplesort_begin_orioledb_index(idx, maintenance_work_mem, false, coordinate);
+	sortstates[0] = tuplesort_begin_orioledb_index(idx,
+												   idx->unique && buildstate.strict,
+												   maintenance_work_mem, false, coordinate);
 
 	/* Fill spool using either serial or parallel heap scan */
 	if (!buildstate.btleader)
@@ -2177,6 +2207,7 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 		/* Serial build */
 		build_secondary_index_worker_heap_scan(descr, idx, NULL,
 											   &buildstate.snapshot,
+											   buildstate.strict,
 											   sortstates, false,
 											   &heap_tuples, &index_tuples);
 	}
@@ -2314,7 +2345,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	sortstate_sortmem = worker_sortmem / nallindices;
 	for (i = PrimaryIndexNumber; i < nIndices; i++)
 	{
-		btspool->sortstates[i] = tuplesort_begin_orioledb_index(btspool->descr->indices[i], sortstate_sortmem, false, &(coordinate[i]));
+		btspool->sortstates[i] = tuplesort_begin_orioledb_index(btspool->descr->indices[i], btspool->descr->indices[i]->unique, sortstate_sortmem, false, &(coordinate[i]));
 	}
 	if (btspool->descr->toast)
 	{
@@ -2326,7 +2357,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	{
 		int			bridge_idx = nIndices + (btspool->descr->toast ? 1 : 0);
 
-		btspool->sortstates[bridge_idx] = tuplesort_begin_orioledb_index(btspool->descr->bridge, sortstate_sortmem, false, &(coordinate[bridge_idx]));
+		btspool->sortstates[bridge_idx] = tuplesort_begin_orioledb_index(btspool->descr->bridge, btspool->descr->bridge->unique, sortstate_sortmem, false, &(coordinate[bridge_idx]));
 	}
 
 	rebuild_indices_worker_heap_scan(btspool->old_descr, btspool->descr,
@@ -2587,7 +2618,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 
 	for (i = PrimaryIndexNumber; i < descr->nIndices; i++)
 	{
-		sortstates[i] = tuplesort_begin_orioledb_index(descr->indices[i], leader_sortmem, false, coordinate[i]);
+		sortstates[i] = tuplesort_begin_orioledb_index(descr->indices[i], descr->indices[i]->unique, leader_sortmem, false, coordinate[i]);
 	}
 
 	if (descr->toast)
@@ -2603,7 +2634,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 		int			bridge_idx = descr->nIndices + (descr->toast ? 1 : 0);
 
 		btree_open_smgr(&descr->bridge->desc);
-		sortstates[bridge_idx] = tuplesort_begin_orioledb_index(descr->bridge, leader_sortmem, false, coordinate[bridge_idx]);
+		sortstates[bridge_idx] = tuplesort_begin_orioledb_index(descr->bridge, descr->bridge->unique, leader_sortmem, false, coordinate[bridge_idx]);
 	}
 
 	/* Fill spool using either serial or parallel heap scan */

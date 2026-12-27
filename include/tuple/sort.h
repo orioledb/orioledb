@@ -17,6 +17,7 @@
 #include "tableam/descr.h"
 
 extern Tuplesortstate *tuplesort_begin_orioledb_index(OIndexDescr *idx,
+													  bool enforceUnique,
 													  int workMem,
 													  bool randomAccess,
 													  SortCoordinate coordinate);
