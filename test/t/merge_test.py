@@ -945,21 +945,28 @@ class MergeTest(BaseTest):
 		what its siblings had room for.
 		"""
 		node = self.node
+		# A merge reserves its page-level undo without waiting, and rollback
+		# gives up on merges once that is refused.  The ring has to hold all
+		# the page-level undo of the transaction for none to be refused.
+		node.stop()
+		node.append_conf('postgresql.conf', "orioledb.undo_buffers = 128MB\n")
+		node.start()
 		con = node.connect()
 		con.execute("INSERT INTO o_merge"
 		            " (SELECT id FROM generate_series(1, 20000) id);")
 		con.commit()
 		con.execute("INSERT INTO o_merge"
 		            " (SELECT id FROM generate_series(20001, 120000) id);")
-		before = con.execute(
-		    "SELECT attempts, merged FROM orioledb_merge_stats();")[0]
+		stats = ("SELECT attempts, merged, no_undo + skipped_undo"
+		         " FROM orioledb_merge_stats();")
+		before = con.execute(stats)[0]
 		con.rollback()
-		after = con.execute(
-		    "SELECT attempts, merged FROM orioledb_merge_stats();")[0]
+		after = con.execute(stats)[0]
 		con.close()
 
 		attempts = after[0] - before[0]
 		merged = after[1] - before[1]
+		self.assertEqual(after[2] - before[2], 0)
 		self.assertGreater(merged, 100)
 		self.assertLessEqual(attempts, 3 * merged)
 		self.assertEqual(
