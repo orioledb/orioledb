@@ -761,11 +761,17 @@ orioledb_aminsert(Relation rel, Datum *values, bool *isnull,
 		}
 		tupleid = PointerGetDatum(&bridgeData->bridgeCtid);
 
-		if (!indexUnchanged)
+		/*
+		 * A new bridge ctid needs an entry here even if this index's own
+		 * columns are unchanged: another bridged index's column has changed.
+		 * The recheck of a deferrable constraint inserts nothing, and comes
+		 * with the row as it has been read back.
+		 */
+		if (bridgeData->bridgeChanged || checkUnique == UNIQUE_CHECK_EXISTING)
 			result = btinsert(rel, values, isnull, tupleid, heapRel,
 							  checkUnique, indexUnchanged, indexInfo);
 		else
-			result = true;		/* FIXME: Wrong assumption? */
+			result = true;
 
 		return result;
 	}
