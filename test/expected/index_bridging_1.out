@@ -5155,6 +5155,52 @@ SELECT count(*), sum(a * 1000 + b) FROM o_bridge_pk2
 (1 row)
 
 DROP TABLE o_bridge_pk2;
+-- BRIN returns lossy pages. Both primary keys require fixed-width bitmaps.
+CREATE TABLE o_bridge_brin_pk2 (a int, b int, v int, PRIMARY KEY (a, b)) USING orioledb;
+INSERT INTO o_bridge_brin_pk2 VALUES (1, 1, 1);
+CREATE INDEX ON o_bridge_brin_pk2 USING brin (v);
+NOTICE:  index bridging is enabled for orioledb table 'o_bridge_brin_pk2'
+DETAIL:  index access method 'brin' is supported only via index bridging for OrioleDB table
+CREATE TABLE o_bridge_brin_uuid (id uuid PRIMARY KEY, v int) USING orioledb;
+INSERT INTO o_bridge_brin_uuid VALUES ('00000000-0000-0000-0000-000000000001', 1);
+CREATE INDEX ON o_bridge_brin_uuid USING brin (v);
+NOTICE:  index bridging is enabled for orioledb table 'o_bridge_brin_uuid'
+DETAIL:  index access method 'brin' is supported only via index bridging for OrioleDB table
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_brin_pk2 WHERE v = 1;
+                     QUERY PLAN                     
+----------------------------------------------------
+ Custom Scan (o_scan) on o_bridge_brin_pk2
+   Bitmap heap scan
+   Recheck Cond: (v = 1)
+   ->  Bitmap Index Scan on o_bridge_brin_pk2_v_idx
+         Index Cond: (v = 1)
+(5 rows)
+
+SELECT * FROM o_bridge_brin_pk2 WHERE v = 1;
+ a | b | v 
+---+---+---
+ 1 | 1 | 1
+(1 row)
+
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_brin_uuid WHERE v = 1;
+                     QUERY PLAN                      
+-----------------------------------------------------
+ Custom Scan (o_scan) on o_bridge_brin_uuid
+   Bitmap heap scan
+   Recheck Cond: (v = 1)
+   ->  Bitmap Index Scan on o_bridge_brin_uuid_v_idx
+         Index Cond: (v = 1)
+(5 rows)
+
+SELECT * FROM o_bridge_brin_uuid WHERE v = 1;
+                  id                  | v 
+--------------------------------------+---
+ 00000000-0000-0000-0000-000000000001 | 1
+(1 row)
+
+RESET enable_seqscan;
+DROP TABLE o_bridge_brin_pk2, o_bridge_brin_uuid;
 -- a bitmap qual pairing a bridged index with a native secondary one: the key
 -- bitmap of the native arm turns into bridge pointers for the bridged arm's
 -- TIDBitmap, with a composite primary key too
