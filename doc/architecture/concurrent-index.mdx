@@ -22,7 +22,11 @@ Two paths coexist:
   machinery with no orioledb-specific BUILDING state or spool: the access
   method builds the index in phase 2, and `orioledb_index_validate_scan`
   adds the rows of the reference snapshot the index has no entry for,
-  merging the bridge index with the ctids the index holds.  UNIQUE CIC is
+  merging the bridge index with the ctids the index holds.  Phase 2 ends
+  with a `ShareLock` on the table, held until its commit.  `WaitForLockers()`
+  alone is not enough: a transaction with no heap xid gets its CSN after
+  `ProcArrayEndTransaction()` has cleared its `lxid`, so it counts as
+  finished while the reference snapshot does not see it yet.  UNIQUE CIC is
   downgraded to a plain build (or rejected in strict mode).
 
 The rest of this page describes the native btree path.

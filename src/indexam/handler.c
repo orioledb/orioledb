@@ -284,6 +284,28 @@ orioledb_amreuse(Relation index)
 }
 
 
+/*
+ * Ends phase 2 of a concurrent build of a bridged index.
+ *
+ * The reference snapshot of phase 3 has to see every writer that does not
+ * maintain the index yet.  WaitForLockers() does not give us that: a
+ * transaction with no heap xid gets its CSN after ProcArrayEndTransaction()
+ * has cleared its lxid, and in between GetLockConflicts() takes it for
+ * finished.  So wait for such writers to release their locks, and keep new
+ * ones out until the commit that sets indisready.
+ */
+static void
+bridged_concurrent_build_done(Relation heap)
+{
+	LOCKTAG		heaplocktag;
+
+	SET_LOCKTAG_RELATION(heaplocktag, MyDatabaseId, RelationGetRelid(heap));
+
+	/* Let the running writers go first: new ones queue behind our request. */
+	WaitForLockers(heaplocktag, ShareLock, false);
+	LockRelationOid(RelationGetRelid(heap), ShareLock);
+}
+
 static IndexBuildResult *
 orioledb_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 {
@@ -324,8 +346,11 @@ orioledb_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 
 			return result;
 		}
-		else
-			return btbuild(heap, index, indexInfo);
+
+		result = btbuild(heap, index, indexInfo);
+		if (indexInfo->ii_Concurrent)
+			bridged_concurrent_build_done(heap);
+		return result;
 	}
 
 	relname = makeString(index->rd_rel->relname.data);
@@ -2519,7 +2544,10 @@ bridged_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 
 		Assert(amroutine != NULL);
 
-		return amroutine->ambuild(heap, index, indexInfo);
+		result = amroutine->ambuild(heap, index, indexInfo);
+		if (indexInfo->ii_Concurrent)
+			bridged_concurrent_build_done(heap);
+		return result;
 	}
 }
 

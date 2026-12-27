@@ -152,3 +152,32 @@ class BridgedConcurrentIndexTest(BaseTest):
 			node.safe_psql("INSERT INTO o_test VALUES (1001, 'late')")
 		self.assertIn("duplicate key", str(e.exception))
 		node.stop()
+
+	def test_cic_writer_inside_commit(self):
+		"""
+		A transaction with no heap xid gets its CSN after
+		ProcArrayEndTransaction() has cleared its lxid.  In between
+		WaitForLockers() takes it for finished, while the reference snapshot
+		of phase 3 does not see it yet.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql(SETUP)
+		ctrl = node.connect(autocommit=True)
+		ctrl.execute("SELECT pg_advisory_lock(1)")
+		con, _, build = self.start_builder(
+		    node, f"CREATE INDEX CONCURRENTLY o_test_val ON {BTREE}")
+		writer_con = node.connect(autocommit=True)
+		writer_con.execute("SET orioledb.debug_commit_window_ms = 4000")
+		writer = ThreadQueryExecutor(
+		    writer_con, "INSERT INTO o_test VALUES (0, 'behind')")
+		writer.start()
+		# The writer is between the two by now
+		time.sleep(1)
+		ctrl.execute("SELECT pg_advisory_unlock(1)")
+		build.join()
+		writer.join()
+		for c in (con, writer_con, ctrl):
+			c.close()
+		self.assertEqual(self.index_ids(node, "o_pause(val) = 'behind'"), [0])
+		node.stop()
