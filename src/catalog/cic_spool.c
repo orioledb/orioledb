@@ -8,8 +8,8 @@
  *
  *	 - Path construction and directory creation/destruction.
  *	 - Backend-local file caching: each backend lazily opens its
- *	   spool_<backendid>.bin on first append, holds the FD until
- *	   cic_spool_close_local() or backend exit, then flushes + closes.
+ *	   spool_<backendid>.bin on first append and holds the FD until the
+ *	   transaction ends.
  *	 - K-way merge reader over the stream readers, ordered by the entries'
  *	   sequence numbers.
  *
@@ -52,11 +52,23 @@ typedef struct
 	bool		valid;			/* fields below are populated */
 	ORelOids	tableOids;		/* identifies which CIC this fd belongs to */
 	OXid		builderOxid;	/* completes the CIC identity */
-	File		file;			/* PG VFD; -1 when not yet opened */
+	File		file;			/* PG VFD; -1 if the CIC has no spool */
 	off_t		offset;			/* current end of file */
 } CICSpoolWriter;
 
 static CICSpoolWriter local_writer = {.valid = false,.file = -1};
+
+/*
+ * The spools this backend has created as a CIC builder and has not dropped
+ * yet.  An abort of the builder drops them: the CIC does not go on.
+ */
+typedef struct
+{
+	ORelOids	tableOids;
+	OXid		builderOxid;
+} CICSpoolDir;
+
+static List *my_spool_dirs = NIL;
 
 /*
  * Numbers the spool entries of all backends.
@@ -145,6 +157,15 @@ void
 cic_spool_ensure_dir(ORelOids tableOids, OXid builderOxid)
 {
 	char		dirpath[MAXPGPATH];
+	MemoryContext oldcxt;
+	CICSpoolDir *spoolDir;
+
+	oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+	spoolDir = palloc(sizeof(CICSpoolDir));
+	spoolDir->tableOids = tableOids;
+	spoolDir->builderOxid = builderOxid;
+	my_spool_dirs = lappend(my_spool_dirs, spoolDir);
+	MemoryContextSwitchTo(oldcxt);
 
 	cic_spool_build_dirpath(dirpath, sizeof(dirpath), tableOids, builderOxid);
 	o_verify_dir_exists_or_create(dirpath, NULL, NULL);
@@ -155,45 +176,58 @@ cic_spool_ensure_dir(ORelOids tableOids, OXid builderOxid)
  * ---------------------------------------------------------------------------
  */
 
-static void
+/*
+ * Open this backend's spool file of the CIC.  Returns false if the CIC has
+ * no spool directory: it has failed or was cut by a restart, so nothing
+ * will ever replay the changes of its index.
+ */
+static bool
 ensure_writer_open(ORelOids tableOids, OXid builderOxid)
 {
 	char		filepath[MAXPGPATH];
-	struct stat st;
+	File		file;
+	off_t		size = 0;
 
 	if (local_writer.valid &&
 		local_writer.builderOxid == builderOxid &&
-		ORelOidsIsEqual(local_writer.tableOids, tableOids) &&
-		local_writer.file >= 0)
-		return;
+		ORelOidsIsEqual(local_writer.tableOids, tableOids))
+		return local_writer.file >= 0;
 
-	/*
-	 * Different CIC than the one we previously wrote to (or first call).
-	 * Close any stale fd and reset.
-	 */
 	cic_spool_close_local();
 
 	build_filepath(filepath, sizeof(filepath),
 				   tableOids, builderOxid, MyBackendId);
 
-	local_writer.file = PathNameOpenFile(filepath,
-										 O_RDWR | O_CREAT | PG_BINARY);
-	if (local_writer.file < 0)
+	file = PathNameOpenFile(filepath, O_RDWR | O_CREAT | PG_BINARY);
+	if (file < 0 && errno != ENOENT)
 		ereport(ERROR,
 				(errcode_for_file_access(),
 				 errmsg("could not open CIC spool file \"%s\": %m",
 						filepath)));
 
-	if (fstat(FileGetRawDesc(local_writer.file), &st) != 0)
-		ereport(ERROR,
-				(errcode_for_file_access(),
-				 errmsg("could not stat CIC spool file \"%s\": %m",
-						filepath)));
+	if (file >= 0)
+	{
+		size = FileSize(file);
+		if (size < 0)
+		{
+			int			save_errno = errno;
+
+			FileClose(file);
+			errno = save_errno;
+			ereport(ERROR,
+					(errcode_for_file_access(),
+					 errmsg("could not determine size of CIC spool file \"%s\": %m",
+							filepath)));
+		}
+	}
 
 	local_writer.valid = true;
 	local_writer.tableOids = tableOids;
 	local_writer.builderOxid = builderOxid;
-	local_writer.offset = st.st_size;
+	local_writer.file = file;
+	local_writer.offset = size;
+
+	return file >= 0;
 }
 
 /*
@@ -210,7 +244,8 @@ cic_spool_append(ORelOids tableOids, OXid builderOxid,
 	int			recLen = sizeof(CICSpoolEntryHdr) + keyLen + tupleLen;
 	int			written;
 
-	ensure_writer_open(tableOids, builderOxid);
+	if (!ensure_writer_open(tableOids, builderOxid))
+		return;
 
 	/* Zeroed, so that the padding of the header is defined on disk. */
 	rec = palloc0(recLen);
@@ -251,10 +286,7 @@ cic_spool_close_local(void)
 		return;
 
 	if (local_writer.file >= 0)
-	{
-		FileSync(local_writer.file, WAIT_EVENT_DATA_FILE_SYNC);
 		FileClose(local_writer.file);
-	}
 
 	local_writer.valid = false;
 	local_writer.file = -1;
@@ -364,9 +396,8 @@ cic_spool_open_reader(ORelOids tableOids, OXid builderOxid)
 
 	cic_spool_build_dirpath(dirpath, sizeof(dirpath), tableOids, builderOxid);
 
+	/* The builder has created the directory, so a missing one is an error. */
 	dir = AllocateDir(dirpath);
-	if (dir == NULL)
-		return NULL;
 
 	streams = palloc(sizeof(CICSpoolStream) * cap);
 
@@ -490,9 +521,7 @@ cic_spool_close_reader(CICSpoolReader *reader)
  * order of their forward ones, and the replay of both leaves the index
  * entry as it was before the transaction.
  *
- * If the spool dir is no longer there (e.g. CIC already finished and
- * cleaned up before this stale undo callback runs, or crash-time
- * cleanup at startup pre-empted us), we silently skip.
+ * Nothing is written if the CIC has no spool directory any more.
  */
 typedef struct
 {
@@ -563,22 +592,13 @@ cic_spool_capture(ORelOids tableOids, OXid builderOxid, CICOpType opType,
 {
 	OTuple		nullKey = {NULL, 0};
 
+	if (!ensure_writer_open(tableOids, builderOxid))
+		return;
+
 	cic_spool_track_for_abort(tableOids, builderOxid, opType,
 							  nullKey, 0, tuple, tupleLen);
 	cic_spool_append(tableOids, builderOxid, opType,
 					 nullKey, 0, tuple, tupleLen);
-}
-
-static bool
-cic_dir_exists(ORelOids tableOids, OXid builderOxid)
-{
-	char		dirpath[MAXPGPATH];
-	struct stat st;
-
-	cic_spool_build_dirpath(dirpath, sizeof(dirpath), tableOids, builderOxid);
-	if (stat(dirpath, &st) != 0)
-		return false;
-	return S_ISDIR(st.st_mode);
 }
 
 void
@@ -609,15 +629,6 @@ cic_capture_undo_callback(UndoLogType undoType,
 		item->header.itemSize - sizeof(CICCaptureUndoStackItem))
 		elog(PANIC, "invalid CIC undo item at location " UINT64_FORMAT,
 			 (uint64) location);
-
-	if (!cic_dir_exists(item->tableOids, item->builderOxid))
-	{
-		/*
-		 * CIC dir is gone (cleaned at startup after a crash mid-CIC, or CIC
-		 * already finished and we are a late stragglerundo). Nothing to do.
-		 */
-		return;
-	}
 
 	payload = (char *) item + sizeof(CICCaptureUndoStackItem);
 
@@ -776,20 +787,21 @@ cic_spool_replay_into(OIndexDescr *idx, OXid replayOxid, CommitSeqNo replayCsn)
  * Cleanup.
  * ---------------------------------------------------------------------------
  */
-void
-cic_spool_drop_dir(ORelOids tableOids, OXid builderOxid)
+/*
+ * Remove a spool directory no writer can find any more.  Reports failures
+ * as warnings: this also runs while a transaction aborts.
+ */
+static void
+cic_remove_dir(const char *dirpath)
 {
-	char		dirpath[MAXPGPATH];
 	DIR		   *dir;
 	struct dirent *de;
 
-	cic_spool_build_dirpath(dirpath, sizeof(dirpath), tableOids, builderOxid);
-
 	dir = AllocateDir(dirpath);
 	if (dir == NULL)
-		return;					/* nothing to do */
+		return;
 
-	while ((de = ReadDir(dir, dirpath)) != NULL)
+	while ((de = ReadDirExtended(dir, dirpath, WARNING)) != NULL)
 	{
 		char		filepath[MAXPGPATH];
 
@@ -812,42 +824,61 @@ cic_spool_drop_dir(ORelOids tableOids, OXid builderOxid)
 						dirpath)));
 }
 
-/*
- * Drop one orphan cic_<datoid>_<reloid>_<oxid> directory by path.  Used
- * at recovery cleanup when we don't have parsed oids in hand; the path
- * is the only thing we need to issue unlink/rmdir against.
- */
-static void
-cic_drop_orphan_dir_by_path(const char *dirpath)
+void
+cic_spool_drop_dir(ORelOids tableOids, OXid builderOxid)
 {
-	DIR		   *dir;
-	struct dirent *de;
+	char		dirpath[MAXPGPATH];
+	char		droppath[MAXPGPATH];
+	ListCell   *lc;
 
-	dir = AllocateDir(dirpath);
-	if (dir == NULL)
-		return;
-
-	while ((de = ReadDir(dir, dirpath)) != NULL)
+	foreach(lc, my_spool_dirs)
 	{
-		char		filepath[MAXPGPATH];
+		CICSpoolDir *spoolDir = (CICSpoolDir *) lfirst(lc);
 
-		if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0)
-			continue;
+		if (spoolDir->builderOxid == builderOxid &&
+			ORelOidsIsEqual(spoolDir->tableOids, tableOids))
+		{
+			my_spool_dirs = foreach_delete_current(my_spool_dirs, lc);
+			pfree(spoolDir);
+		}
+	}
 
-		snprintf(filepath, sizeof(filepath), "%s/%s", dirpath, de->d_name);
-		if (unlink(filepath) != 0)
+	cic_spool_build_dirpath(dirpath, sizeof(dirpath), tableOids, builderOxid);
+	snprintf(droppath, sizeof(droppath), "%s.drop", dirpath);
+
+	/*
+	 * Writers may be creating their files right now, and only an empty
+	 * directory can be removed.  Under another name no writer finds it.
+	 */
+	if (rename(dirpath, droppath) != 0)
+	{
+		if (errno != ENOENT)
 			ereport(WARNING,
 					(errcode_for_file_access(),
-					 errmsg("could not unlink orphan CIC spool file \"%s\": %m",
-							filepath)));
+					 errmsg("could not rename CIC spool directory \"%s\": %m",
+							dirpath)));
+		return;
 	}
-	FreeDir(dir);
 
-	if (rmdir(dirpath) != 0)
-		ereport(WARNING,
-				(errcode_for_file_access(),
-				 errmsg("could not remove orphan CIC spool directory \"%s\": %m",
-						dirpath)));
+	cic_remove_dir(droppath);
+}
+
+/*
+ * Close the spool file a transaction has written to, so that a backend does
+ * not keep the file of a finished CIC.  The abort of a CIC builder also
+ * drops the spools it has created.
+ */
+void
+cic_spool_at_xact_end(bool isCommit)
+{
+	cic_spool_close_local();
+
+	while (!isCommit && my_spool_dirs != NIL)
+	{
+		CICSpoolDir *spoolDir = (CICSpoolDir *) linitial(my_spool_dirs);
+
+		cic_spool_drop_dir(spoolDir->tableOids, spoolDir->builderOxid);
+	}
 }
 
 void
@@ -868,7 +899,7 @@ cic_spool_cleanup_orphans(void)
 			continue;
 
 		snprintf(path, sizeof(path), "%s/%s", ORIOLEDB_DATA_DIR, de->d_name);
-		cic_drop_orphan_dir_by_path(path);
+		cic_remove_dir(path);
 	}
 
 	FreeDir(root);

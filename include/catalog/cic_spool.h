@@ -88,13 +88,15 @@ extern void cic_spool_build_dirpath(char *buf, Size buflen,
 									ORelOids tableOids, OXid builderOxid);
 
 /*
- * Ensure the CIC spool directory exists.  Idempotent.
+ * Create the spool directory of the CIC this backend is starting.  It lives
+ * until cic_spool_drop_dir() or the abort of a transaction of this backend.
  */
 extern void cic_spool_ensure_dir(ORelOids tableOids, OXid builderOxid);
 
 /*
  * Spool a change of an index that is being built concurrently, and make the
- * abort of the (sub)transaction spool the reverse of it.
+ * abort of the (sub)transaction spool the reverse of it.  Does nothing if
+ * the CIC has no spool directory any more.
  */
 extern void cic_spool_capture(ORelOids tableOids, OXid builderOxid,
 							  CICOpType opType,
@@ -113,10 +115,11 @@ extern void cic_capture_undo_callback(UndoLogType undoType,
 									  bool changeCountsValid);
 
 /*
- * Close this backend's cached fd, if any.  Called at end of CIC
- * (phase 5) and on backend exit.
+ * Close this backend's cached fd, if any.
  */
 extern void cic_spool_close_local(void);
+
+extern void cic_spool_at_xact_end(bool isCommit);
 
 /*
  * Open a k-way merge reader over every spool file in the CIC directory.
@@ -130,8 +133,8 @@ extern bool cic_spool_read_next(CICSpoolReader *reader, CICSpoolEntry *out);
 extern void cic_spool_close_reader(CICSpoolReader *reader);
 
 /*
- * Drop the entire CIC directory and all files inside.  Called on phase 5
- * (success), CIC abort, and startup cleanup for orphan dirs.
+ * Drop the entire CIC directory and all files inside.  From then on the
+ * writers do not spool the changes of the index.
  */
 extern void cic_spool_drop_dir(ORelOids tableOids, OXid builderOxid);
 

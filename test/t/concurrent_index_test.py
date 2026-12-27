@@ -102,6 +102,47 @@ class ConcurrentIndexTest(BaseTest):
 			except Exception:
 				pass
 
+	def test_cic_failed_build_drops_spool_dir(self):
+		"""
+		A failed build leaves an invalid index behind.  Its spool goes
+		away with the build: nothing would ever replay what the writers
+		put there.
+		"""
+		node = self.node
+		node.start()
+		try:
+			node.safe_psql("""
+				CREATE EXTENSION orioledb;
+				CREATE TABLE o_cic_failed (
+					id int NOT NULL,
+					val text NOT NULL,
+					PRIMARY KEY (id)
+				) USING orioledb;
+				INSERT INTO o_cic_failed VALUES (1, 'a'), (2, 'a');
+			""")
+			_, _, err = node.psql(
+			    "CREATE UNIQUE INDEX CONCURRENTLY o_cic_failed_val_uidx "
+			    "ON o_cic_failed (val);")
+			self.assertIn(b"could not create unique index", err)
+
+			data_dir = os.path.join(node.data_dir, "orioledb_data")
+			self.assertEqual(glob.glob(os.path.join(data_dir, "cic_*")), [])
+
+			node.safe_psql("""
+				INSERT INTO o_cic_failed VALUES (3, 'b');
+				UPDATE o_cic_failed SET val = 'c' WHERE id = 1;
+				DELETE FROM o_cic_failed WHERE id = 2;
+			""")
+			self.assertEqual(glob.glob(os.path.join(data_dir, "cic_*")), [])
+			self.assertEqual(
+			    node.execute("SELECT * FROM o_cic_failed ORDER BY id"),
+			    [(1, 'c'), (3, 'b')])
+		finally:
+			try:
+				node.stop()
+			except Exception:
+				pass
+
 	def test_cic_unique_native(self):
 		"""
 		UNIQUE CIC on a native orioledb btree: the build phase

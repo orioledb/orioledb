@@ -198,6 +198,36 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self.assertEqual(self._heap_count(), 100)
 		self._assert_index_matches_heap('t_val_idx')
 
+	def test_writes_after_crash_during_build(self):
+		"""
+		A crash ends the build and removes its spool, while the index
+		stays in the building state.  The writers must do without the
+		spool then.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		wait_stopevent(node, pid)
+		node.stop(['-m', 'immediate'])
+		with self.assertRaises(Exception):
+			thread.join()
+		conn.close()
+		ctrl.close()
+		node.start()
+
+		node.safe_psql("""
+			INSERT INTO t VALUES (1000, 'new');
+			UPDATE t SET val = 'updated' WHERE id = 1;
+			DELETE FROM t WHERE id = 2;
+		""")
+		self.assertEqual(self._heap_count(), 100)
+
+		node.safe_psql("DROP INDEX t_val_idx;")
+		node.safe_psql("CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		self._assert_index_matches_heap('t_val_idx')
+
 	def test_oindex_in_building_state_at_after_ambuild(self):
 		"""
 		At cic_after_ambuild the OIndex must be present in
