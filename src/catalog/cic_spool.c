@@ -32,6 +32,7 @@
 
 #include "btree/modify.h"
 #include "miscadmin.h"
+#include "recovery/wal.h"
 #include "storage/fd.h"
 #include "tableam/descr.h"
 #include "tableam/tree.h"
@@ -756,6 +757,10 @@ cic_spool_replay_into(OIndexDescr *idx, OXid replayOxid, CommitSeqNo replayCsn)
 				break;
 		}
 
+		/*
+		 * Every entry is logged, also one that changes nothing here: the tree
+		 * the record is replayed over comes from another scan of the table.
+		 */
 		if (isInsert)
 		{
 			(void) o_btree_modify(&idx->desc, BTreeOperationInsert,
@@ -763,6 +768,9 @@ cic_spool_replay_into(OIndexDescr *idx, OXid replayOxid, CommitSeqNo replayCsn)
 								  (Pointer) &bound, BTreeKeyBound,
 								  replayOxid, replayCsn, RowLockUpdate,
 								  NULL, &insertCb);
+			if (idx->desc.storageType == BTreeStoragePersistence)
+				o_wal_insert(&idx->desc, leafTup, REPLICA_IDENTITY_DEFAULT,
+							 O_TABLE_INVALID_VERSION);
 		}
 		else if (isDelete)
 		{
@@ -774,6 +782,9 @@ cic_spool_replay_into(OIndexDescr *idx, OXid replayOxid, CommitSeqNo replayCsn)
 								  (Pointer) &bound, BTreeKeyBound,
 								  replayOxid, replayCsn, RowLockUpdate,
 								  NULL, &deleteCb);
+			if (idx->desc.storageType == BTreeStoragePersistence)
+				o_wal_delete(&idx->desc, leafTup, REPLICA_IDENTITY_DEFAULT,
+							 O_TABLE_INVALID_VERSION);
 		}
 
 		applied++;

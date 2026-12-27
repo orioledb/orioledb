@@ -939,6 +939,38 @@ apply_modify_record(OTableDescr *descr, OIndexDescr *id, uint16 type,
 		return;
 	}
 
+	/* A record of the drain of a concurrent index build */
+	if (O_INDEX_TYPE_IS_SECONDARY(id->desc.type))
+	{
+		/*
+		 * The checkpoint image of a secondary index has everything logged
+		 * before this point, the same as for the changes of the table.
+		 */
+		if (!toast_consistent)
+			return;
+
+		/* A standby that has failed to build the index has no tree. */
+		if (!ORootPageIsValid(&id->desc) || !OMetaPageIsValid(&id->desc))
+		{
+			SharedRootInfoKey key;
+			SharedRootInfo *shared;
+
+			memset(&key, 0, sizeof(key));
+			key.datoid = id->desc.oids.datoid;
+			key.relnode = id->desc.oids.relnode;
+			key.tablespace = id->desc.oids.spcoid;
+			shared = o_find_shared_root_info(&key);
+			if (shared != NULL)
+			{
+				bool		placeholder = shared->placeholder;
+
+				pfree(shared);
+				if (placeholder)
+					return;
+			}
+		}
+	}
+
 	oxid = get_current_oxid();
 
 	if (id->bridging && id->desc.type == oIndexPrimary &&
@@ -1118,12 +1150,8 @@ apply_tbl_insert(OTableDescr *descr, OTuple tuple,
 		id = descr->indices[i];
 
 		/*
-		 * CIC: skip BUILDING secondaries.  On the primary they were either
-		 * spooled (drained later via standard btree WAL) or not touched at
-		 * all (depending on cache-state at the time of insert).  The replica
-		 * has no spool and the tree is still a placeholder; the eventual
-		 * phase-3 build/drain on the primary reaches us through normal btree
-		 * WAL.
+		 * CIC: skip BUILDING secondaries.  On the primary the change went to
+		 * the spool, and the drain logs it as a record of the index tree.
 		 */
 		if (!isPrimary && id->state != OINDEX_STATE_VALID)
 			continue;

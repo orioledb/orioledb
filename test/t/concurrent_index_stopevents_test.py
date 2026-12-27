@@ -4,7 +4,8 @@
 import re
 import threading
 
-from .base_test import BaseTest, ThreadQueryExecutor, wait_stopevent
+from .base_test import BaseTest, ThreadQueryExecutor
+from .base_test import wait_stopevent, wait_checkpointer_stopevent
 
 
 class ConcurrentIndexStopEventsTest(BaseTest):
@@ -227,6 +228,117 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		node.safe_psql("DROP INDEX t_val_idx;")
 		node.safe_psql("CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
 		self._assert_index_matches_heap('t_val_idx')
+
+	def test_crash_after_build(self):
+		"""
+		The built tree gets to the disk without the WAL, and the changes
+		the drain makes to it are logged.  Crash recovery needs both.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("""
+				INSERT INTO t VALUES (1000, 'new');
+				UPDATE t SET val = 'updated' || id WHERE id <= 3;
+				DELETE FROM t WHERE id IN (4, 5);
+			""")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+		node.safe_psql("""
+			INSERT INTO t VALUES (1001, 'newer');
+			UPDATE t SET val = 'again' || id WHERE id IN (6, 7);
+			DELETE FROM t WHERE id = 8;
+		""")
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		self.assertEqual(self._heap_count(), 99)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+
+	def test_crash_after_checkpoint_past_drain(self):
+		"""
+		A checkpoint that starts before the drain and gets to the index
+		after later changes of the drained rows has their final state in
+		its image of the index.  Replaying the records of the drain over
+		it would bring the old one back.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		wait_stopevent(node, pid)
+		ctrl.execute("INSERT INTO t VALUES (1000, 'new')")
+		ctrl.execute("DELETE FROM t WHERE id = 1")
+
+		# Recovery starts from here; the secondary indexes come later.
+		ctrl.execute("SELECT pg_stopevent_set('checkpoint_index_start', "
+		             "'$.treeName == \"t_pkey\"')")
+		chkp_con = node.connect(autocommit=True)
+		chkp_thread = ThreadQueryExecutor(chkp_con, "CHECKPOINT;")
+		chkp_thread.start()
+		wait_checkpointer_stopevent(node)
+
+		self._release(ctrl, 'cic_before_drain')
+		thread.join()
+		conn.close()
+		ctrl.execute("DELETE FROM t WHERE id = 1000")
+		ctrl.execute("INSERT INTO t VALUES (1, 'v1')")
+
+		self._release(ctrl, 'checkpoint_index_start')
+		chkp_thread.join()
+		chkp_con.close()
+		ctrl.close()
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+
+	def test_logical_decoding_of_drain(self):
+		"""
+		The drain logs its changes of the index.  They are not changes of
+		the table, so logical decoding has to pass them by.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("wal_level = logical\n")
+		node.start()
+		node.safe_psql("SELECT pg_create_logical_replication_slot("
+		               "'cic_slot', 'test_decoding', false, true);")
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("INSERT INTO t VALUES (1000, 'new')")
+			ctrl.execute("DELETE FROM t WHERE id = 1")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+		node.safe_psql("UPDATE t SET val = 'updated' WHERE id = 2;")
+
+		changes = node.execute("SELECT data FROM pg_logical_slot_get_changes("
+		                       "'cic_slot', NULL, NULL);")
+		self.assertEqual(
+		    [row[0] for row in changes if row[0].startswith('table ')], [
+		        "table public.t: INSERT: id[integer]:1000 val[text]:'new'",
+		        "table public.t: DELETE: id[integer]:1",
+		        "table public.t: UPDATE: old-key: id[integer]:2 "
+		        "new-tuple: id[integer]:2 val[text]:'updated'"
+		    ])
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
 
 	def test_oindex_in_building_state_at_after_ambuild(self):
 		"""

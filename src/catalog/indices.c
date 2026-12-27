@@ -994,6 +994,17 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 				  cic_stopevent_params(idx_oids, idx->name.data));
 	build_secondary_index(InvalidOid, o_table, descr, ix_num, false, &result_local);
 
+	/*
+	 * After a crash the drain's records are replayed over the tree built
+	 * above, so it has to be on disk before the first of them is logged.
+	 */
+	if (idx->desc.storageType == BTreeStoragePersistence)
+	{
+		OIndexKey	key = {.oids = idx->desc.oids};
+
+		fsync_btree_files(key);
+	}
+
 	if (STOPEVENTS_ENABLED())
 		STOPEVENT(STOPEVENT_CIC_BEFORE_DRAIN,
 				  cic_stopevent_params(idx_oids, idx->name.data));

@@ -5589,7 +5589,10 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				}
 				else
 				{
-					Assert(ix_type == oIndexToast || ix_type == oIndexBridge);
+					/*
+					 * A TOAST or bridge tree, or a secondary index: the drain
+					 * of a concurrent build logs its changes of the index.
+					 */
 					ctx->descr = NULL;
 					ctx->indexDescr = o_fetch_index_descr(rec->oids, ix_type,
 														  false, NULL);
@@ -5778,22 +5781,35 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 
 		case WAL_REC_CIC_WRITERS_DIRECT:
 		case WAL_REC_CIC_DRAIN_BARRIER:
+			/* Reserved for a catchup mode, never written. */
+			break;
+
 		case WAL_REC_CIC_INDEX_VALID:
 			{
-				/*
-				 * Phase-transition record for CREATE INDEX CONCURRENTLY. Real
-				 * handling (catchup-mode switch, drain barrier, state flip)
-				 * is wired in by task #49.  For now we just log so the
-				 * records are observable in standby logs.
-				 */
+				XLogRecPtr	xlogPtr = ctx->xlogRecPtr + rec->offset;
+
 				elog(DEBUG1,
-					 "OrioleDB CIC phase record %d for index (%u,%u,%u) table (%u,%u,%u) version=%u",
-					 rec->type,
+					 "OrioleDB CIC index (%u,%u,%u) of table (%u,%u,%u) becomes valid",
 					 rec->oids.datoid, rec->oids.reloid, rec->oids.relnode,
 					 rec->u.cic_phase.tableOids.datoid,
 					 rec->u.cic_phase.tableOids.reloid,
-					 rec->u.cic_phase.tableOids.relnode,
-					 rec->u.cic_phase.indexVersion);
+					 rec->u.cic_phase.tableOids.relnode);
+
+				/*
+				 * The primary invalidates the descriptor of the index right
+				 * after the flip.  Do the same: a worker that keeps the
+				 * BUILDING one skips the index in every later change of the
+				 * table.
+				 */
+				if (!ctx->single)
+					workers_synchronize(xlogPtr, true);
+
+				o_invalidate_oids(rec->oids);
+				AcceptInvalidationMessages();
+
+				if (!ctx->single)
+					clean_workers_oids();
+
 				break;
 			}
 
@@ -6348,7 +6364,6 @@ worker_send_modify(int worker_id, BTreeDescr *desc,
 		}
 		else
 		{
-			Assert(desc->type == oIndexToast || desc->type == oIndexBridge);
 			oids = desc->oids;
 			type = desc->type;
 		}
@@ -6360,7 +6375,11 @@ worker_send_modify(int worker_id, BTreeDescr *desc,
 		Assert(desc->type == oIndexPrimary);
 	}
 
-	delay_rels_queued_for_idxbuild(oids);
+	/* The builds are queued under the oids of the table. */
+	if (O_INDEX_TYPE_IS_SECONDARY(type))
+		delay_rels_queued_for_idxbuild(((OIndexDescr *) desc->arg)->tableOids);
+	else
+		delay_rels_queued_for_idxbuild(oids);
 
 	max_msg_size = MAXALIGN(sizeof(RecoveryMsgHeader) + sizeof(OXid)
 							+ sizeof(ORelOids) + 1
@@ -6786,6 +6805,21 @@ spread_idx_modify(BTreeDescr *desc, RecoveryMsgType recType, OTuple rec)
 	int			key_len,
 				tup_len;
 	bool		key_pfree PG_USED_FOR_ASSERTS_ONLY;
+
+	/*
+	 * A secondary index gets records of its own from the drain of a
+	 * concurrent build only.  One worker applies all of them, which keeps
+	 * their order without hashing the values of the index key here.
+	 */
+	if (O_INDEX_TYPE_IS_SECONDARY(desc->type))
+	{
+		hash = tag_hash(&desc->oids, offsetof(ORelOids, spcoid));
+		worker_send_modify(GET_WORKER_ID(hash), desc, recType, rec,
+						   o_btree_len(desc, rec,
+									   recType == RecoveryMsgTypeDelete ?
+									   OKeyLength : OTupleLength));
+		return;
+	}
 
 	switch (recType)
 	{

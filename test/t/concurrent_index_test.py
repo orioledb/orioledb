@@ -619,10 +619,8 @@ class ConcurrentIndexTest(BaseTest):
 	def test_cic_streaming_replica(self):
 		"""
 		CIC on master must produce a queryable index on a streaming
-		standby.  All the data-changing work goes through standard WAL
-		(o_tables_update, o_indices update, build_secondary_index's
-		bulk-load, drain's per-row modifies), so the standby converges
-		without any phase-record-specific redo logic.
+		standby, which builds its own copy of the index when it replays
+		the start of the build.
 		"""
 		master = self.node
 		master.start()
@@ -662,6 +660,147 @@ class ConcurrentIndexTest(BaseTest):
 				master.stop()
 			except Exception:
 				pass
+
+	def _wait_cic_parked(self, node, pid, event):
+		while not node.execute(
+		    "SELECT EXISTS(SELECT 1 FROM pg_stopevents() "
+		    f"WHERE stopevent = '{event}' AND waiter_pids @> ARRAY[{pid}]);"
+		)[0][0]:
+			time.sleep(0.1)
+
+	def _assert_index_matches_table(self, node, index, table, columns):
+		"""
+		The index must hold exactly the table's values.  An index-only
+		scan reads them without fetching the rows, which would hide
+		stale entries.
+		"""
+		query = f"SELECT {columns} FROM {table} ORDER BY {columns}"
+		with node.connect() as c:
+			c.execute("SET enable_indexscan = off")
+			c.execute("SET enable_indexonlyscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			rows = c.execute(query)
+		with node.connect() as c:
+			c.execute("SET enable_seqscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			plan = str(c.execute("EXPLAIN (COSTS off) " + query))
+			self.assertIn(f"index only scan of: {index}", plan)
+			self.assertEqual(c.execute(query), rows)
+
+	def _check_replica_writes(self,
+	                          during_build,
+	                          after_build,
+	                          single_process=False):
+		master = self.node
+		master.append_conf('orioledb.enable_stopevents = true\n')
+		master.start()
+		try:
+			replica = self.getReplica()
+			if single_process:
+				# More recovery workers than max_worker_processes has slots
+				# for: recovery falls back to single-process mode.
+				replica.append_conf("orioledb.recovery_pool_size = 12\n")
+			with replica.start():
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_cic_repl (
+						id int NOT NULL,
+						val text NOT NULL,
+						pad int NOT NULL,
+						PRIMARY KEY (id)
+					) USING orioledb;
+					INSERT INTO o_cic_repl
+					SELECT g, 'v' || g, 0 FROM generate_series(1, 2000) g;
+				""")
+
+				ctrl = master.connect(autocommit=True)
+				conn = master.connect(autocommit=True)
+				pid = conn.execute("SELECT pg_backend_pid();")[0][0]
+				thread = ThreadQueryExecutor(
+				    conn, "CREATE INDEX CONCURRENTLY o_cic_repl_val_idx "
+				    "ON o_cic_repl (val);")
+				# Before the scan of the build, and after it.
+				events = ['cic_before_build', 'cic_before_drain']
+				for event in events:
+					ctrl.execute(f"SELECT pg_stopevent_set('{event}', 'true')")
+				thread.start()
+				for n, event in enumerate(events):
+					self._wait_cic_parked(master, pid, event)
+					if during_build:
+						ctrl.execute(f"""
+							INSERT INTO o_cic_repl
+							SELECT g, 'w' || g, 0
+							FROM generate_series({3001 + n * 100},
+												 {3100 + n * 100}) g;
+							UPDATE o_cic_repl SET val = 'u' || id
+							WHERE mod(id, 10) = {n};
+							DELETE FROM o_cic_repl WHERE mod(id, 10) = {n + 2};
+						""")
+						with master.connect() as w:
+							w.execute("UPDATE o_cic_repl SET val = 'r' || id "
+							          f"WHERE mod(id, 10) = {n + 4}")
+							w.rollback()
+					else:
+						# Every recovery worker gets rows of the table, none
+						# of them changes the index.
+						ctrl.execute("UPDATE o_cic_repl SET pad = pad + 1")
+					ctrl.execute(f"SELECT pg_stopevent_reset('{event}')")
+				thread.join()
+				conn.close()
+
+				if after_build:
+					ctrl.execute("""
+						UPDATE o_cic_repl SET val = 'a' || id
+						WHERE mod(id, 2) = 0;
+						DELETE FROM o_cic_repl WHERE mod(id, 7) = 0;
+						INSERT INTO o_cic_repl
+						SELECT g, 'b' || g, 0
+						FROM generate_series(4001, 4100) g;
+					""")
+				ctrl.close()
+
+				self._assert_index_matches_table(master, 'o_cic_repl_val_idx',
+				                                 'o_cic_repl', 'val, id')
+				self.catchup_orioledb(replica)
+				count_sql = "SELECT count(*) FROM o_cic_repl;"
+				self.assertEqual(replica.execute(count_sql),
+				                 master.execute(count_sql))
+				self._assert_index_matches_table(replica, 'o_cic_repl_val_idx',
+				                                 'o_cic_repl', 'val, id')
+				if single_process:
+					with open(replica.pg_log_file) as f:
+						self.assertIn("unable to start recovery workers",
+						              f.read())
+		finally:
+			try:
+				master.stop()
+			except Exception:
+				pass
+
+	def test_cic_streaming_replica_writes_during_build(self):
+		"""
+		The replica builds the index when the build starts on the master.
+		What the writers change after that, it gets from the WAL records
+		of the drain.
+		"""
+		self._check_replica_writes(during_build=True, after_build=False)
+
+	def test_cic_streaming_replica_writes_after_build(self):
+		"""
+		Once the index is valid, the replica maintains it with the changes
+		of the table.  That includes the recovery workers which applied
+		changes of this table while the index was being built.
+		"""
+		self._check_replica_writes(during_build=False, after_build=True)
+
+	def test_cic_streaming_replica_writes_single_process(self):
+		"""
+		The same with a replica whose startup process replays everything
+		itself.
+		"""
+		self._check_replica_writes(during_build=True,
+		                           after_build=True,
+		                           single_process=True)
 
 	def test_cic_streaming_replica_participant_fails(self):
 		"""
