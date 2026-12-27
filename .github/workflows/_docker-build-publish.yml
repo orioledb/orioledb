@@ -66,7 +66,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
 
     steps:
-      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+      - id: checkout
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
       - uses: docker/setup-buildx-action@d7f5e7f509e45cec5c76c4d5afdd7de93d0b3df5 # v4.1.0
 
@@ -100,6 +101,7 @@ jobs:
           file: ${{ matrix.distr == 'ubuntu' && format('{0}/Dockerfile.ubuntu', runner.temp) || format('{0}/Dockerfile', runner.temp) }}
           platforms: linux/${{ matrix.cpu }}
           build-args: |
+            ORIOLEDB_COMMIT_HASH=${{ steps.checkout.outputs.commit }}
             PG_MAJOR=${{ matrix.postgres }}
             ALPINE_VERSION=${{ matrix.distr == 'alpine' && format('{0}@{1}', matrix.distr_version, matrix.distr_digest) || '' }}
             UBUNTU_VERSION=${{ matrix.distr == 'ubuntu' && format('{0}@{1}', matrix.distr_version, matrix.distr_digest) || '' }}

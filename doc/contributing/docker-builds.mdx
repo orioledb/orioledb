@@ -243,6 +243,10 @@ Please check the Dockerfiles for the full list of build args!
   - example: `--build-arg UBUNTU_VERSION="24.04" -f docker/Dockerfile.ubuntu `
 
 Other important build args:
+- `--build-arg ORIOLEDB_COMMIT_HASH="$(git rev-parse HEAD)"`
+  - Set the revision returned by `orioledb_commit_hash()`. The Docker build context
+    excludes `.git`, so local builds return forty zeros if you omit this argument.
+    The release and nightly workflows supply the checked-out revision automatically.
 - `--build-arg PG_MAJOR="18"`
   - Choose the main version of PostgreSQL. Default is `18`.
   - You can choose from `16`, `17`, `18`.
