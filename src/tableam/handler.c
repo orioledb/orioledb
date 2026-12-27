@@ -1433,7 +1433,7 @@ orioledb_index_validate_scan(Relation heapRelation,
 	 * Native UNIQUE indexes are checked during build and by the post-drain
 	 * unique-fields walk before their state is flipped to VALID.
 	 */
-	o_define_index_concurrent_finish(heapRelation, indexRelation);
+	o_define_index_concurrent_finish(heapRelation, indexRelation, snapshot);
 }
 
 

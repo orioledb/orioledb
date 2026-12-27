@@ -3,6 +3,7 @@
 
 import re
 import threading
+import time
 
 from .base_test import BaseTest, ThreadQueryExecutor
 from .base_test import wait_stopevent, wait_checkpointer_stopevent
@@ -164,6 +165,67 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 
 		self.assertEqual(self._heap_count(), 97)
 		self._assert_index_matches_heap('t_val_idx')
+
+	def test_writer_fails_before_capture(self):
+		"""
+		A writer changes the table first and its indexes one by one
+		afterwards.  If it fails in an older index, it has spooled
+		nothing for the index being built, and nothing undoes what the
+		build's scan has read of its change.
+		"""
+		node = self.node
+		node.safe_psql("""
+			CREATE TABLE u (
+				id int NOT NULL PRIMARY KEY,
+				uniq int NOT NULL,
+				val int NOT NULL
+			) USING orioledb;
+			CREATE UNIQUE INDEX u_uniq_idx ON u (uniq);
+			INSERT INTO u SELECT g, g, g FROM generate_series(1, 100) g;
+		""")
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_build')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY u_val_idx ON u (val);")
+		holder = node.connect()
+		writers = []
+		try:
+			wait_stopevent(node, pid)
+			# Both writers wait for this row in u_uniq_idx
+			holder.execute("INSERT INTO u VALUES (1000, 1000, 1000)")
+			for sql in ("INSERT INTO u VALUES (1001, 1000, 1001)",
+			            "UPDATE u SET uniq = 1000, val = 1002 WHERE id = 2"):
+				wconn = node.connect(autocommit=True)
+				wpid = wconn.execute("SELECT pg_backend_pid();")[0][0]
+				wthread = ThreadQueryExecutor(wconn, sql)
+				wthread.start()
+				while not ctrl.execute(f"""
+					SELECT count(*) FROM pg_stat_activity
+					WHERE pid = {wpid} AND wait_event_type = 'Lock'
+				""")[0][0]:
+					time.sleep(0.05)
+				writers.append((wconn, wthread))
+			self._arm(ctrl, 'cic_before_drain')
+			self._release(ctrl, 'cic_before_build')
+			wait_stopevent(node, pid)
+			holder.commit()
+			for wconn, wthread in writers:
+				with self.assertRaises(Exception) as e:
+					wthread.join()
+				self.assertIn('duplicate key value', str(e.exception))
+				wconn.close()
+		finally:
+			self._release(ctrl, 'cic_before_build')
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			holder.close()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(node.execute("SELECT count(*) FROM u")[0][0], 101)
+		self._assert_index_matches_heap('u_val_idx',
+		                                table='u',
+		                                columns='val, id')
 
 	def test_spool_order_across_undo_chunks(self):
 		"""

@@ -568,7 +568,8 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 						{
 							build_secondary_index(msg->old_oids.relnode,
 												  o_table, o_descr,
-												  msg->ix_num, true, NULL);
+												  msg->ix_num, true, NULL,
+												  NULL);
 						}
 						PG_CATCH();
 						{
@@ -624,7 +625,7 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 					{
 						build_secondary_index(msg->old_oids.relnode,
 											  o_table, o_descr,
-											  msg->ix_num, true, NULL);
+											  msg->ix_num, true, NULL, NULL);
 					}
 				}
 

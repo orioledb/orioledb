@@ -5004,7 +5004,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 											  old_o_table->oids.relnode :
 											  InvalidOid,
 											  new_o_table, &tmp_descr, ix_num,
-											  false, NULL);
+											  false, NULL, NULL);
 					}
 					PG_CATCH();
 					{
@@ -5040,7 +5040,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 										  old_o_table->oids.relnode :
 										  InvalidOid,
 										  new_o_table, &tmp_descr, ix_num,
-										  false, NULL);
+										  false, NULL, NULL);
 			}
 			o_free_tmp_table_descr(&tmp_descr);
 		}
@@ -5166,7 +5166,7 @@ handle_o_tables_meta_unlock(ORelOids oids, Oid oldRelnode)
 										  old_o_table->oids.relnode :
 										  InvalidOid,
 										  new_o_table, &tmp_descr, ix_num,
-										  false, NULL);
+										  false, NULL, NULL);
 			}
 			o_free_tmp_table_descr(&tmp_descr);
 		}
