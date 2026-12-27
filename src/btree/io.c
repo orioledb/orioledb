@@ -1870,6 +1870,54 @@ read_image_is_current(BTreeDescr *desc, Pointer img, uint32 chkpNum)
 	return lastChkpNum <= chkpNum;
 }
 
+/*
+ * Find and lock the parent of a page under load again: it was unlocked for
+ * the read, and might have changed due to concurrent operations.  hikey is
+ * the hikey of the page under load, NULL for the rightmost one, and level is
+ * its level.
+ *
+ * That descent is a scratch use of the caller's context: it needs its own
+ * flags, and nothing it does to them may be visible to the caller afterwards
+ * -- find_page() maintains parentImg for a KEEP_PARENT caller, clears the
+ * LOKEY_* results a KEEP_LOKEY caller is about to read, and leaves
+ * refind_page() handing back a parent slot that belongs to neither descent.
+ *
+ * So save the whole flags word and put it back, rather than listing the flags
+ * to preserve one by one: that list is what went wrong here, and a flag added
+ * later would silently join the ones already missing from it.
+ */
+static void
+load_page_refind_parent(OBTreeFindPageContext *context, OTuple *hikey,
+						int level, OInMemoryBlkno parent_blkno,
+						uint32 parent_change_count)
+{
+	uint16		saved_flags = context->flags;
+	CommitSeqNo csn = context->csn;
+	OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
+
+	if (!BTREE_PAGE_FIND_IS(context, MODIFY))
+	{
+		Assert(BTREE_PAGE_FIND_IS(context, FETCH) ||
+			   BTREE_PAGE_FIND_IS(context, IMAGE));
+		BTREE_PAGE_FIND_UNSET(context, FETCH);
+		BTREE_PAGE_FIND_SET(context, MODIFY);
+	}
+	BTREE_PAGE_FIND_UNSET(context, IMAGE);
+	BTREE_PAGE_FIND_UNSET(context, KEEP_LOKEY);
+	BTREE_PAGE_FIND_UNSET(context, KEEP_PARENT);
+	BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
+	context->csn = COMMITSEQNO_INPROGRESS;
+
+	result = refind_page(context, hikey,
+						 hikey ? BTreeKeyPageHiKey : BTreeKeyRightmost,
+						 level + 1, parent_blkno, parent_change_count);
+	Assert(result == OFindPageResultSuccess);
+
+	/* restore context state */
+	context->csn = csn;
+	context->flags = saved_flags;
+}
+
 static void
 load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 				   uint64 readDownlink, uint32 readChkpNum)
@@ -1879,7 +1927,6 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 	OInMemoryBlkno parent_blkno;
 	Page		parent_page;
 	BTreePageItemLocator *parent_loc;
-	CommitSeqNo csn;
 	uint64		downlink;
 	int			context_index,
 				ionum;
@@ -1890,7 +1937,6 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 	int			target_level;
 	Page		page;
 	char		pg_attribute_aligned(sizeof(uint32)) buf[ORIOLEDB_BLCKSZ];
-	uint16		saved_flags;
 	OReadPageResult read_result;
 	uint32		chkpNum = 0;
 
@@ -1955,9 +2001,6 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 		/* the cleanup below must not change what %m reports */
 		int			save_errno = errno;
 
-		int_hdr->downlink = downlink;
-		PAGE_INC_N_ONDISK(parent_page);
-		unlock_io(ionum);
 		if (orioledb_s3_mode)
 			chkpNum = S3_GET_CHKP_NUM(page_desc->fileExtent.off);
 
@@ -1969,6 +2012,26 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 		 * good.
 		 */
 		ppool_free_page(desc->ppool, blkno, true);
+
+		/*
+		 * Put the on-disk downlink back.  The parent was unlocked for the
+		 * read, so that takes finding the downlink again and locking the
+		 * page, the same as installing a loaded page does.
+		 */
+		load_page_refind_parent(context,
+								O_TUPLE_IS_NULL(target_hikey.tuple) ? NULL : &target_hikey.tuple,
+								target_level, parent_blkno,
+								parent_change_count);
+		parent_blkno = context->items[context->index].blkno;
+		parent_loc = &context->items[context->index].locator;
+		page_block_reads(parent_blkno);
+		parent_page = O_GET_IN_MEMORY_PAGE(parent_blkno);
+		int_hdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(parent_page, parent_loc);
+		Assert(int_hdr->downlink == MAKE_IO_DOWNLINK(ionum));
+		int_hdr->downlink = downlink;
+		PAGE_INC_N_ONDISK(parent_page);
+		unlock_page(parent_blkno);
+		unlock_io(ionum);
 
 		if (read_result == OReadPageResultChecksumFailed)
 			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
@@ -2041,34 +2104,6 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 		STOPEVENT(STOPEVENT_LOAD_PAGE_REFIND, params);
 	}
 
-	/*
-	 * Re-find the parent page (it might have changed due to concurrent
-	 * operations).  That descent is a scratch use of the caller's context: it
-	 * needs its own flags, and nothing it does to them may be visible to the
-	 * caller afterwards -- find_page() maintains parentImg for a KEEP_PARENT
-	 * caller, clears the LOKEY_* results a KEEP_LOKEY caller is about to
-	 * read, and leaves refind_page() handing back a parent slot that belongs
-	 * to neither descent.
-	 *
-	 * So save the whole flags word and put it back, rather than listing the
-	 * flags to preserve one by one: that list is what went wrong here, and a
-	 * flag added later would silently join the ones already missing from it.
-	 */
-	saved_flags = context->flags;
-	csn = context->csn;
-
-	if (!BTREE_PAGE_FIND_IS(context, MODIFY))
-	{
-		Assert(BTREE_PAGE_FIND_IS(context, FETCH) ||
-			   BTREE_PAGE_FIND_IS(context, IMAGE));
-		BTREE_PAGE_FIND_UNSET(context, FETCH);
-		BTREE_PAGE_FIND_SET(context, MODIFY);
-	}
-	BTREE_PAGE_FIND_UNSET(context, IMAGE);
-	BTREE_PAGE_FIND_UNSET(context, KEEP_LOKEY);
-	BTREE_PAGE_FIND_UNSET(context, KEEP_PARENT);
-	BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
-	context->csn = COMMITSEQNO_INPROGRESS;
 	if (PAGE_GET_LEVEL(page) != target_level)
 		ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 						errmsg("error reading downlink %X/%X in relfile (%u, %u)",
@@ -2079,23 +2114,18 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 
 	if (O_PAGE_IS(page, RIGHTMOST))
 	{
-		OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
-
 		if (!O_TUPLE_IS_NULL(target_hikey.tuple))
 			ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
 							errmsg("error reading downlink %X/%X in relfile (%u, %u)",
 								   (uint32) (downlink >> 32), (uint32) (downlink),
 								   desc->oids.datoid, desc->oids.relnode),
 							errdetail("Hikeys don't match.")));
-		result = refind_page(context, NULL, BTreeKeyRightmost,
-							 PAGE_GET_LEVEL(page) + 1,
-							 parent_blkno, parent_change_count);
-		Assert(result == OFindPageResultSuccess);
+		load_page_refind_parent(context, NULL, PAGE_GET_LEVEL(page),
+								parent_blkno, parent_change_count);
 	}
 	else
 	{
 		OTuple		hikey;
-		OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
 
 		BTREE_PAGE_GET_HIKEY(hikey, page);
 
@@ -2106,15 +2136,9 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 								   (uint32) (downlink >> 32), (uint32) (downlink),
 								   desc->oids.datoid, desc->oids.relnode),
 							errdetail("Hikeys don't match.")));
-		result = refind_page(context, &hikey, BTreeKeyPageHiKey,
-							 PAGE_GET_LEVEL(page) + 1, parent_blkno,
-							 parent_change_count);
-		Assert(result == OFindPageResultSuccess);
+		load_page_refind_parent(context, &hikey, PAGE_GET_LEVEL(page),
+								parent_blkno, parent_change_count);
 	}
-
-	/* restore context state */
-	context->csn = csn;
-	context->flags = saved_flags;
 
 	context_index = context->index;
 	parent_blkno = context->items[context_index].blkno;
