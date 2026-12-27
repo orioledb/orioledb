@@ -18,6 +18,7 @@
 #include "orioledb.h"
 
 #include "btree/btree.h"
+#include "tableam/handler.h"
 #include "tableam/key_range.h"
 #include "tableam/tree.h"
 
@@ -114,6 +115,14 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 {
 	int			i;
 	bool		exact = true;
+	bool		was_saving;
+
+	/*
+	 * A cross-type key takes catalog lookups, which process invalidations,
+	 * while "fields" and the caller's own pointers lead into the descriptors
+	 * those would rebuild.
+	 */
+	was_saving = o_start_saving_inval_messages();
 
 	res->empty = false;
 	res->low.nkeys = resultNKeys;
@@ -433,12 +442,14 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 								   &equals) >= 0)
 		{
 			res->empty = true;
+			o_stop_saving_inval_messages(was_saving);
 			return false;
 		}
 
 		if (!equals)
 			exact = false;
 	}
+	o_stop_saving_inval_messages(was_saving);
 	return exact;
 }
 

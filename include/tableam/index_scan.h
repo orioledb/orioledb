@@ -165,6 +165,7 @@ extern TupleTableSlot *o_exec_project(ProjectionInfo *projInfo,
 									  TupleTableSlot *innerTuple);
 
 extern int	o_adjust_num_prefix_exact_keys(BTScanOpaque so, int numPrefixExactKeys);
+extern void o_preprocess_keys(IndexScanDesc scan);
 
 /* explain analyze */
 extern void eanalyze_counters_init(OEACallsCounters *eacc, OTableDescr *descr);
