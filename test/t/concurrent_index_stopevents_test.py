@@ -28,7 +28,7 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	    everything committed so far; whatever a writer does now reaches
 	    the index only through the spool.
 	  - cic_before_flip: fires from o_define_index_concurrent_finish
-	    after drain + covering pass + unique check, just before the
+	    after the drain and the uniqueness check, just before the
 	    OIndex.state flip to VALID.  AccessExclusive is held; DML is
 	    blocked, but tests can inspect the final pre-VALID tree state.
 
@@ -652,8 +652,8 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	def test_tree_settled_at_before_flip(self):
 		"""
 		At cic_before_flip the BUILDING secondary has already been
-		populated by build_secondary_index plus drain + covering
-		scan.  The state flip to VALID hasn't happened yet -- so the
+		populated by build_secondary_index plus the drain.  The state
+		flip to VALID hasn't happened yet -- so the
 		index_relnode is visible in orioledb_index_oids() and
 		queryable, but the OIndex state row in the sys-tree still
 		reports BUILDING.  This pins the "tree is complete before

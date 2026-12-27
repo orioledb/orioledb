@@ -927,21 +927,20 @@ o_define_index(Relation heap, Relation index, Oid indoid, bool reindex,
 
 /*
  * Phase 3 of CIC.  Called from orioledb_index_validate_scan after PG has
- * (a) committed the OIndex-in-BUILDING insert, (b) set pg_index.indisready
- * = true, (c) executed WaitForLockers(ShareLock) so old DML writers settled.
+ * committed the index in the BUILDING state, set pg_index.indisready and
+ * waited out the transactions that could change the table without spooling
+ * the changes for the index.
  *
- * What we do here:
- *
- *	 1. Reload OTableDescr (fresh, with the BUILDING secondary in place).
- *	 2. Build the index from the snapshot PG pushed before the validate
- *	    pass.  Captures concurrent writes via the spool (their capture
- *	    hook fires because state == BUILDING).
- *	 3. Brief ShareLock window: WaitForLockers + drain spool + flip
- *	    OIndex.state to VALID + emit WAL_REC_CIC_INDEX_VALID + drop spool
- *	    dir + drop shared-root placeholder.  ShareLock is released as
- *	    part of the surrounding transaction commit; concurrent writers
- *	    that hit the table after release see state == VALID and write
- *	    directly to the new tree.
+ *	 1. Build the index from the reference snapshot.  Every transaction the
+ *		snapshot does not see spools its changes.
+ *	 2. Lock the writers out and replay the spool in the order of the appends.
+ *		The changes of an index entry are spooled under the lock of its row, so
+ *		the last one replayed leaves the entry as the table has it, and an
+ *		entry with no spooled change is as the snapshot saw it.  The table
+ *		needs no second pass.
+ *	 3. Check the unique keys the replay has inserted, flip the state to
+ *		VALID, emit WAL_REC_CIC_INDEX_VALID and drop the spool.  The lock
+ *		goes with the commit; writers that come after it write to the tree.
  */
 void
 o_define_index_concurrent_finish(Relation heap, Relation index,
@@ -1026,7 +1025,7 @@ o_define_index_concurrent_finish(Relation heap, Relation index,
 	 * here, writers whose cached OTableDescr is mid-refresh after our SI
 	 * invalidation can race past the flip and produce spool entries that get
 	 * dropped along with the dir.  The lock is held for the brief duration of
-	 * drain + covering scan + flip + dir drop, then released at txn commit.
+	 * drain + flip + dir drop, then released at txn commit.
 	 */
 	LockRelationOid(heap->rd_id, AccessExclusiveLock);
 
@@ -1039,78 +1038,6 @@ o_define_index_concurrent_finish(Relation heap, Relation index,
 	}
 
 	/*
-	 * Covering pass: writers whose cached OTableDescr did not yet have the
-	 * BUILDING secondary (e.g. those whose RowExclusive happened between PG's
-	 * phase-2 ambuild commit and the cross-backend invalidation reaching
-	 * their backend) wrote only to the primary and bypassed the capture hook.
-	 * Their rows are in the primary tree but may have been missed by
-	 * build_secondary_index's sequential scan due to physical ordering. Under
-	 * ShareLock the primary is stable; re-scan it and INSERT each row through
-	 * a permissive callback so anything missed lands in the new tree. Rows
-	 * that the build already inserted no-op via the callback.
-	 */
-	{
-		void	   *sscan;
-		TupleTableSlot *primarySlot;
-		BTreeModifyCallbackInfo permInsertCb = {
-			.waitCallback = NULL,
-			.modifyCallback = NULL,
-			.modifyDeletedCallback = NULL,
-			.needsUndoForSelfCreated = false,
-			.arg = NULL,
-		};
-		OXid		cov_oxid;
-		OSnapshot	cov_snap;
-
-		fill_current_oxid_osnapshot(&cov_oxid, &cov_snap);
-
-		sscan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc,
-									&o_in_progress_snapshot, NULL);
-		primarySlot = MakeSingleTupleTableSlot(descr->tupdesc, &TTSOpsOrioleDB);
-
-		while (true)
-		{
-			OTuple		tup;
-			CommitSeqNo tupleCsn;
-			BTreeLocationHint hint;
-			OTuple		secondaryTup;
-			OBTreeKeyBound bound;
-
-			tup = btree_seq_scan_getnext(sscan, primarySlot->tts_mcxt,
-										 &tupleCsn, &hint);
-			if (O_TUPLE_IS_NULL(tup))
-				break;
-
-			tts_orioledb_store_tuple(primarySlot, tup, descr, tupleCsn,
-									 PrimaryIndexNumber, true, &hint);
-			slot_getallattrs(primarySlot);
-
-			MemoryContextReset(idx->econtext->ecxt_per_tuple_memory);
-
-			if (!o_is_index_predicate_satisfied(idx, primarySlot, idx->econtext))
-			{
-				ExecClearTuple(primarySlot);
-				continue;
-			}
-
-			secondaryTup = tts_orioledb_make_secondary_tuple(primarySlot, idx, true);
-			o_fill_key_bound(idx, secondaryTup, BTreeKeyLeafTuple, &bound);
-
-			(void) o_btree_modify(&idx->desc, BTreeOperationInsert,
-								  secondaryTup, BTreeKeyLeafTuple,
-								  (Pointer) &bound, BTreeKeyBound,
-								  cov_oxid, cov_snap.csn,
-								  RowLockUpdate,
-								  NULL, &permInsertCb);
-
-			pfree(secondaryTup.data);
-			ExecClearTuple(primarySlot);
-		}
-		ExecDropSingleTupleTableSlot(primarySlot);
-		free_btree_seq_scan(sscan);
-	}
-
-	/*
 	 * The writers spooled their changes without a look at the index, so the
 	 * keys they have inserted are still to be checked.  The index keeps the
 	 * BUILDING state on failure.
@@ -1119,10 +1046,9 @@ o_define_index_concurrent_finish(Relation heap, Relation index,
 		cic_spool_check_unique(idx);
 
 	/*
-	 * Final pause before VALID.  Drain + covering + unique check have all
-	 * settled under AccessExclusiveLock; DML can't run here, but tests can
-	 * still inspect tree state (orioledb_index_oids, sys-tree contents) from
-	 * a separate connection that doesn't need RowExclusive.
+	 * Final pause before VALID.  The drain and the uniqueness check are done
+	 * and the writers are still locked out, so a test can inspect the tree
+	 * the index is left with.
 	 */
 	if (STOPEVENTS_ENABLED())
 		STOPEVENT(STOPEVENT_CIC_BEFORE_FLIP,
@@ -1138,11 +1064,11 @@ o_define_index_concurrent_finish(Relation heap, Relation index,
 
 	/*
 	 * build_secondary_index already dropped the shared_root_info above. Do
-	 * NOT drop it again here: drain + covering scan have just inserted into
-	 * the tree, advancing the in-memory root via COW. Dropping
-	 * shared_root_info would discard that tracking and force other backends
-	 * to re-read the file header — which still points at the bulk-load
-	 * root, missing our drained/covering rows.
+	 * NOT drop it again here: the drain has just inserted into the tree,
+	 * advancing the in-memory root via COW. Dropping shared_root_info would
+	 * discard that tracking and force other backends to re-read the file
+	 * header, which still points at the bulk-load root, missing the drained
+	 * rows.
 	 */
 
 	cic_spool_drop_dir(tableOids, idx->builderOxid);
