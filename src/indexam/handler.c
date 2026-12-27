@@ -2576,6 +2576,34 @@ bridged_aminsert(Relation rel, Datum *values, bool *isnull,
 							   checkUnique, indexUnchanged, indexInfo);
 }
 
+/*
+ * Insert an entry for the row with the given bridge ctid into a bridged
+ * index, whatever the executor would have decided about it.
+ */
+bool
+o_bridged_index_insert(Relation index, Datum *values, bool *isnull,
+					   ItemPointer bridgeCtid, Relation heapRel,
+					   IndexUniqueCheck checkUnique, IndexInfo *indexInfo)
+{
+	Datum		tupleid = ItemPointerGetDatum(bridgeCtid);
+	IndexAmRoutine *amroutine;
+
+	if (index->rd_rel->relam == BTREE_AM_OID)
+		return btinsert(index, values, isnull, tupleid, heapRel,
+						checkUnique, false, indexInfo);
+
+	amroutine = find_bridged_am(index);
+	Assert(amroutine != NULL);
+
+	if (amroutine->aminsertextended)
+		return amroutine->aminsertextended(index, values, isnull, tupleid,
+										   heapRel, checkUnique, false,
+										   indexInfo);
+
+	return amroutine->aminsert(index, values, isnull, bridgeCtid, heapRel,
+							   checkUnique, false, indexInfo);
+}
+
 static IndexScanDesc
 bridged_ambeginscan(Relation rel, int nkeys, int norderbys)
 {

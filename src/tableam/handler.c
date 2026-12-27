@@ -27,6 +27,7 @@
 #include "catalog/o_indices.h"
 #include "catalog/o_tables.h"
 #include "catalog/o_sys_cache.h"
+#include "indexam/handler.h"
 #include "recovery/wal.h"
 #include "tableam/descr.h"
 #include "tableam/handler.h"
@@ -1387,6 +1388,136 @@ orioledb_index_build_range_scan(Relation heapRelation,
 	return 0.0;
 }
 
+/*
+ * Phase 3 of a concurrent build of a bridged index: insert the rows of the
+ * reference snapshot the index has no entry for.  The writers only started
+ * to maintain the index after the build of phase 2 had read the table.
+ *
+ * The index keeps bridge ctids, and state->tuplesort has those of its
+ * entries in order.  The bridge index gives the ctids of the rows the
+ * snapshot sees in the same order, so the two are merged, as heapam merges
+ * the entries of an index with the heap.
+ */
+static void
+bridged_index_validate_scan(Relation heapRelation,
+							Relation indexRelation,
+							IndexInfo *indexInfo,
+							Snapshot snapshot,
+							ValidateIndexState *state)
+{
+	OTableDescr *descr = relation_get_descr_checked(heapRelation);
+	OIndexDescr *bridge = descr->bridge;
+	OSnapshot	oSnapshot;
+	BTreeIterator *it;
+	IndexFetchTableData *fetch;
+	TupleTableSlot *slot;
+	EState	   *estate;
+	ExprContext *econtext;
+	ExprState  *predicate;
+	Datum		values[INDEX_MAX_KEYS];
+	bool		isnull[INDEX_MAX_KEYS];
+	ItemPointerData indexCtid;
+	bool		indexCtidValid = false;
+	bool		indexDone = false;
+
+	if (bridge == NULL)
+		elog(ERROR, "table \"%s\" of bridged index \"%s\" has no bridge index",
+			 RelationGetRelationName(heapRelation),
+			 RelationGetRelationName(indexRelation));
+
+	estate = CreateExecutorState();
+	econtext = GetPerTupleExprContext(estate);
+	slot = MakeSingleTupleTableSlot(descr->tupdesc, &TTSOpsOrioleDB);
+	econtext->ecxt_scantuple = slot;
+	predicate = ExecPrepareQual(indexInfo->ii_Predicate, estate);
+
+	O_LOAD_SNAPSHOT(&oSnapshot, snapshot);
+	fetch = orioledb_index_fetch_begin(heapRelation, indexRelation);
+	it = o_btree_iterator_create(&bridge->desc, NULL, BTreeKeyNone,
+								 &oSnapshot, ForwardScanDirection);
+
+	for (;;)
+	{
+		OTuple		bridgeTup;
+		Datum		ctidDatum;
+		ItemPointerData ctid;
+		bool		attnull;
+		bool		call_again;
+
+		CHECK_FOR_INTERRUPTS();
+
+		bridgeTup = o_btree_iterator_fetch(it, NULL, NULL, BTreeKeyNone,
+										   false, NULL);
+		if (O_TUPLE_IS_NULL(bridgeTup))
+			break;
+
+		ctidDatum = o_fastgetattr(bridgeTup, 1, bridge->leafTupdesc,
+								  &bridge->leafSpec, &attnull);
+		ctid = *DatumGetItemPointer(ctidDatum);
+		pfree(bridgeTup.data);
+		state->htups += 1;
+
+		/* Skip the index entries that precede this ctid. */
+		while (!indexDone &&
+			   (!indexCtidValid || ItemPointerCompare(&indexCtid, &ctid) < 0))
+		{
+			Datum		encoded;
+			bool		encodedNull;
+
+			if (tuplesort_getdatum(state->tuplesort, true, false,
+								   &encoded, &encodedNull, NULL))
+			{
+				itemptr_decode(&indexCtid, DatumGetInt64(encoded));
+				indexCtidValid = true;
+			}
+			else
+				indexDone = true;
+		}
+
+		if (!indexDone && ItemPointerEquals(&indexCtid, &ctid))
+			continue;
+
+		if (!orioledb_index_fetch_tuple(fetch, ItemPointerGetDatum(&ctid),
+										false, snapshot, slot, &call_again,
+										NULL))
+			elog(ERROR, "bridge ctid (%u,%u) of table \"%s\" has no row",
+				 ItemPointerGetBlockNumber(&ctid),
+				 ItemPointerGetOffsetNumber(&ctid),
+				 RelationGetRelationName(heapRelation));
+		Assert(ItemPointerEquals(&((OTableSlot *) slot)->bridge_ctid, &ctid));
+
+		MemoryContextReset(econtext->ecxt_per_tuple_memory);
+
+		if (predicate == NULL || ExecQual(predicate, econtext))
+		{
+			FormIndexDatum(indexInfo, slot, estate, values, isnull);
+
+			/*
+			 * The row may be dead by now, but its later versions keep the
+			 * ctid until a column of a bridged index changes, so the entry is
+			 * theirs as well, the uniqueness check included.
+			 */
+			o_bridged_index_insert(indexRelation, values, isnull, &ctid,
+								   heapRelation,
+								   indexInfo->ii_Unique ?
+								   UNIQUE_CHECK_YES : UNIQUE_CHECK_NO,
+								   indexInfo);
+			state->tups_inserted += 1;
+		}
+
+		ExecClearTuple(slot);
+	}
+
+	btree_iterator_free(it);
+	orioledb_index_fetch_end(fetch);
+	ExecDropSingleTupleTableSlot(slot);
+	FreeExecutorState(estate);
+
+	/* These may have been pointing to the now-gone estate */
+	indexInfo->ii_ExpressionsState = NIL;
+	indexInfo->ii_PredicateState = NULL;
+}
+
 static void
 orioledb_index_validate_scan(Relation heapRelation,
 							 Relation indexRelation,
@@ -1398,24 +1529,19 @@ orioledb_index_validate_scan(Relation heapRelation,
 	bool		bridged;
 
 	/*
-	 * Bridged non-unique index (any non-btree AM, or btree with
-	 * orioledb_index = false): it's a stock-PG index keyed by bridge_ctid.
-	 * The phase-2 build was done by the AM's own ambuild via bridged_ambuild
-	 * / btbuild, and PG has already set indisready=true between phase 2 and
-	 * this call, so concurrent writers update the index live via
-	 * bridged_aminsert.  We have nothing native to do here -- no OIndex
-	 * sys-tree row, no orioledb tree, no spool.  PG will mark the index valid
-	 * on return.
-	 *
-	 * PG's heap-AM validate_index would catch inserts made after the phase-2
-	 * snapshot by re-walking the heap here.  Orioledb-bridged does not yet
-	 * have an equivalent walk of the primary tree, so bridged UNIQUE CIC is
-	 * downgraded or rejected by the utility hook.
+	 * Bridged index (any non-btree AM, or btree with orioledb_index = false):
+	 * a stock-PG index keyed by bridge_ctid, with no OIndex sys-tree row, no
+	 * orioledb tree and no spool.  The AM's own ambuild has built it in phase
+	 * 2, and the writers maintain it since indisready was set.
 	 */
 	bridged = indexRelation->rd_rel->relam != BTREE_AM_OID ||
 		(options && !options->orioledb_index);
 	if (bridged)
+	{
+		bridged_index_validate_scan(heapRelation, indexRelation, indexInfo,
+									snapshot, state);
 		return;
+	}
 
 	/*
 	 * Phase-3 of CREATE INDEX CONCURRENTLY for a native orioledb btree. Up to

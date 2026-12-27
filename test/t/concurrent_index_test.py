@@ -31,8 +31,8 @@ class ConcurrentIndexTest(BaseTest):
 	WITH(orioledb_index=false), or btree on a table with
 	index_bridging enabled) are stock-PG indexes keyed by
 	bridge_ctid.  Non-unique CIC flows through PG's standard
-	machinery.  UNIQUE CIC is downgraded to a plain build because
-	OrioleDB does not yet provide the bridged phase-3 catch-up scan.
+	machinery, see bridged_concurrent_index_test.py.  UNIQUE CIC is
+	downgraded to a plain build.
 	"""
 
 	def test_cic_basic(self):
