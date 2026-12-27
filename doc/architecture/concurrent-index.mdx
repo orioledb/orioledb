@@ -101,26 +101,35 @@ orioledb_data/cic_<datoid>_<reloid>_<builderOxid>/spool_<backendid>.bin
 
 The per-CIC directory is created by `cic_spool_ensure_dir` once in ambuild,
 before the new `OIndex` is inserted; each backend lazily opens its own
-`spool_<backendid>.bin` on first append and holds the file descriptor until
-backend exit (or `cic_spool_close_local`).  No cross-backend coordination is
-required: every backend writes to a private file, and the builder merges them.
+`spool_<backendid>.bin` on first append and closes it at the end of the
+transaction.  Every backend writes to a private file, and the builder merges
+them; the only thing the backends share is the counter that numbers the
+appends.
+
+The directory lasts as long as the build: the builder drops it at the flip
+to `VALID`, and also when one of its transactions aborts.  A writer that finds
+no directory does not spool the change, since nothing will replay it.
 
 Each spool entry records:
 
 | Field             | Purpose                                                    |
 |-------------------|------------------------------------------------------------|
-| `undoPosition`    | Position in `UndoLogRegular` that produced the entry       |
-| `fileSeq`         | Per-file monotonic counter (tie-breaker on equal undoPos)  |
+| `seq`             | Number of the append among those of all backends           |
 | `opType`          | `INSERT` / `DELETE` / `REVERSE_INSERT` / `REVERSE_DELETE`  |
 | `keyFormatFlags`  | `OTuple` flags needed to reconstitute the key bytes        |
 | `tupleFormatFlags`| `OTuple` flags needed to reconstitute the tuple bytes      |
 | `keyLength`       | Length of the following key payload                        |
 | `tupleLength`     | Length of the following leaf-tuple payload                 |
 
-Entries are NOT WAL-logged and are NOT crash-recoverable: if CIC does not
-finish, the half-built `OIndex` is rolled back by the surrounding
-transaction's abort during redo, and the spool directory becomes
-unreachable — see [crash cleanup](#crash-cleanup) below.
+A writer changes the table first and the indexes after that, so every entry
+is appended while the transaction still holds the row whose index entry it
+describes.  The changes of one index entry therefore appear in the spool in
+the order they were made, whichever backends made them, and that is the
+order the replay needs.
+
+Entries are NOT WAL-logged and are NOT crash-recoverable: a build that does
+not finish leaves the index in the `BUILDING` state for the user to drop, and
+its spool directory is removed — see [crash cleanup](#crash-cleanup) below.
 
 ### Subxact-correct REVERSE-op emission
 
@@ -135,20 +144,25 @@ xact (or subxact), it calls `cic_capture_undo_callback`, which appends a
 compensating REVERSE entry with the op flipped.  Subxact correctness
 comes for free because `apply_undo_stack` already segments per subxact.
 
+The undo item of a captured change sits above the undo item of the row
+change it belongs to, so the abort appends the REVERSE entries before it
+gives the row back to other transactions.
+
 ### K-way merge replay
 
 At drain time, `cic_spool_open_reader` opens every `spool_<n>.bin` in the
-CIC directory as one stream of a binary heap ordered by
-`(undoPosition, fileSeq)`.  `cic_spool_replay_into` walks the merged
-stream and applies each entry to the new index with a permissive callback:
+CIC directory and `cic_spool_read_next` merges them by `seq`.
+`cic_spool_replay_into` applies each entry to the new index so that the
+entry ends up as its last change left it:
 
-- Live tuple at the key → callback returns `DoNothing`, no-op.
-- Deleted tuple at the key → callback returns `Update`, replaces in place.
-- No tuple at the key → `o_btree_modify_insert_update` writes the new
-  tuple.
+- INSERT / REVERSE_DELETE: a live tuple at the key stays as it is, a
+  deleted one is replaced in place, a missing one is inserted.
+- DELETE / REVERSE_INSERT: a live tuple at the key is deleted, anything
+  else is a no-op.
 
-This is invoked under `AccessExclusiveLock` so concurrent writers are
-blocked for the duration of the drain.
+This runs with the writers locked out, so the spool does not grow during
+the drain.  Every replayed entry is also written to WAL — see
+[standby replay](#standby-replay).
 
 ## Phase orchestration
 
@@ -178,18 +192,20 @@ PG phase 3: validate_index ──────────► orioledb_index_vali
                                        ─► o_define_index_concurrent_finish
                                           - recreate_table_descr_by_oids
                                           - build_secondary_index
-                                            (uses PG's fresh phase-3 snapshot;
-                                             concurrent DML continues to spool)
+                                            (reads the table by PG's
+                                             reference snapshot; concurrent
+                                             DML continues to spool)
+                                          - fsync the built tree
                                           - LockRelationOid(AccessExclusiveLock)
                                           - cic_spool_replay_into (drain)
-                                          - covering scan (re-insert all
-                                            primary rows; no-op on collision)
+                                          - cic_spool_check_unique
+                                            (unique indexes)
                                           - o_indices_set_state(VALID)
                                           - emit WAL_REC_CIC_INDEX_VALID
                                           - cic_spool_drop_dir
             commit (releases AccessExclusiveLock)
 
-PG WaitForLockers (phase-3)
+PG WaitForOlderSnapshots (phase-3)
 PG sets indisvalid=true
 ```
 
@@ -197,35 +213,59 @@ PG sets indisvalid=true
 
 There are two cross-backend race windows the implementation must close:
 
-1. **Phase-1 ambuild boundary.**  ambuild commits the new `OIndex` with
+1. **Phase-2 ambuild boundary.**  ambuild commits the new `OIndex` with
    `state=BUILDING_PHASE_2`.  Without the `ShareLock` we take around the
    OTable update, a writer in the middle of a long INSERT could finish
    before its `AcceptInvalidationMessages` runs, bypassing the new index
    entirely.  `ShareLock` conflicts with the `RowExclusive` every DML
-   holds, so the writer's next statement blocks here; by the time the
-   ambuild txn commits and the lock is released, the SI invalidation has
-   been globally visible.
+   holds, so no writer holds its lock across the commit of ambuild.  The
+   invalidations are in the queue before the `ShareLock` is released, and
+   a writer reads the queue as it gets its lock, so it captures for the
+   new index.
 
 2. **Phase-3 cut-over.**  We take `AccessExclusiveLock` around drain +
-   covering scan + state flip + spool drop.  Without this, writers whose
-   cached `OTableDescr` is mid-refresh after our SI invalidation could
-   race past the flip and produce spool entries that get dropped along
-   with the directory.  The lock is held only for the brief window of
-   drain + covering + flip + dir-drop, then released at commit.
+   uniqueness check + state flip + spool drop.  A change spooled after the
+   drain has read the spool would be dropped along with the directory.
+   The lock is held for as long as it takes to replay what the writers have
+   spooled during the build, not for a pass over the table or the index.
 
-### Covering scan
+### Why the table needs no second pass
 
-`build_secondary_index` runs **before** we take `AccessExclusiveLock`
-(intentionally — that's the whole point of "concurrent"), so a writer can
-commit a primary-only row between the bulk-load's sequential primary scan
-and the scan finishing its sort+write of the secondary tree.  Such a row
-ends up in the primary but missing from the secondary.
+The build reads the table by the reference snapshot PostgreSQL takes for
+`validate_index`, after it has waited out every transaction that held a
+lock on the table when phase 2 committed.  Two facts make the result
+complete:
 
-To close this gap, after acquiring `AccessExclusiveLock` and draining the
-spool, `o_define_index_concurrent_finish` re-scans the primary under the
-lock and INSERTs every visible row into the secondary with a permissive
-callback.  Rows the bulk-load already wrote no-op via the callback;
-missed rows land in place.
+- Every transaction whose changes the snapshot does not see took its lock
+  on the table after phase 2 committed, so it captures each change of the
+  index, or reverses the capture when it aborts.
+- The changes of one index entry are replayed in the order they were made.
+
+So after the drain an entry that has spooled changes is as its last change
+left it, which is how the table has it, and an entry with none is as the
+snapshot saw it, which nothing has changed since.
+
+The snapshot matters.  A writer changes the table before it calls the index
+AM, and it can fail in between — on a unique violation or a lock wait in
+another index, for instance.  A scan of the latest row versions would index
+such a change, and with nothing spooled for it nothing would take it back
+out.
+
+### Uniqueness
+
+While the index is `BUILDING`, the writers spool their changes without a
+look at it, so a key can be in the table twice for a while.  The build
+checks the result in two steps:
+
+- The sort of the build fails on a duplicate among the rows of the
+  reference snapshot, as a plain `CREATE UNIQUE INDEX` does.
+- After the drain, `cic_spool_check_unique` looks up every key the drain
+  has inserted and fails if the index holds it more than once.  A
+  duplicate the index is left with has at least one such entry, because
+  the rows of the snapshot were distinct.
+
+Either failure aborts the statement and leaves the index `BUILDING` and
+invalid, to be dropped by the user.
 
 ### Sys-tree state re-read on the capture hot path
 
@@ -241,41 +281,56 @@ the sys-tree (a cheap in-progress snapshot lookup) before falling into
 the spool branch.  If the fresh state is VALID, fall through to the
 normal index write.
 
-## Standby replay
+## Standby replay {#standby-replay}
 
-CIC emits one WAL phase record for observability,
-`WAL_REC_CIC_INDEX_VALID`, when the index becomes visible to readers, and its
-redo handler is a no-op.  `WAL_REC_CIC_WRITERS_DIRECT` and
-`WAL_REC_CIC_DRAIN_BARRIER` are defined alongside it but never written: like
-the unused `OIndexState` values they only reserve the numbering catchup mode
-would need, for the same reason -- a record number added later would not be
+A standby, and the primary in crash recovery, builds its own copy of the
+index when it replays the commit of phase 2, from the table as of that point:
+phase 2 held `ShareLock`, so no transaction that changed the table is in
+progress there.  Until the index is valid, recovery skips it in the changes
+of the table, as the writers on the primary do.  What the writers change in
+the meantime reaches the standby through the drain:
+
+- `cic_spool_replay_into` logs every entry it replays as a row record of the
+  index tree, including the entries that change nothing on the primary: the
+  standby's tree comes from an earlier state of the table.  One recovery
+  worker gets all the records of an index, which keeps their order.
+- The files of the built tree are synced before the drain, so that crash
+  recovery finds the tree these records apply to.
+- The redo of `WAL_REC_CIC_INDEX_VALID` invalidates the descriptor of the
+  index in the recovery workers, which then maintain the index with the
+  changes of the table.
+- Logical decoding passes the records of the index by.
+
+Recovery builds from an earlier state than the primary, so its build does
+not fail on a duplicate key or on a row too long for the index: the row can
+be gone by the reference snapshot, and if it is not, the primary's build
+fails and the index never becomes valid.  An error of the index expression
+or predicate is not fatal for recovery either; the primary hits the same
+error.
+
+`WAL_REC_CIC_WRITERS_DIRECT` and `WAL_REC_CIC_DRAIN_BARRIER` are defined
+alongside `WAL_REC_CIC_INDEX_VALID` but never written: like the unused
+`OIndexState` values they only reserve the numbering catchup mode would
+need, for the same reason -- a record number added later would not be
 understood by an older binary.
-
-The data-changing operations all use orioledb's standard WAL channel:
-
-- `o_tables_update` (catalog) replays the OTable change.
-- `o_indices` set_state replays the BUILDING → VALID flip via the
-  generic sys-tree update path.
-- `build_secondary_index`'s bulk-load writes go through normal page WAL.
-- The drain's per-row `o_btree_modify` calls go through normal page WAL.
-
-The standby therefore converges without any phase-record-specific redo
-logic.  This is verified by `test_cic_streaming_replica` in
-`test/t/concurrent_index_test.py`.
 
 ## Crash cleanup {#crash-cleanup}
 
 A CIC that crashes before flipping the OIndex to VALID leaves behind:
 
-1. A half-built `OIndex` sys-tree record — rolled back by the surrounding
-   transaction's abort during WAL redo.
+1. The `OIndex` in the `BUILDING` state, committed by phase 2.  As in
+   PostgreSQL, the index stays invalid until the user drops it.
 2. A `cic_<datoid>_<reloid>_<oxid>/` directory full of spool files —
    not WAL-logged, so redo has no way to roll it back.
 
 `cic_spool_cleanup_orphans()` scans `orioledb_data/` for any `cic_*`
 entries and removes them.  It runs from the OrioleDB resource manager's
 `rm_cleanup` callback at the end of WAL recovery, immediately after the
-existing recovery-finish work.
+existing recovery-finish work.  With the directory gone, the writers stop
+spooling for the index.
+
+A build that fails without a crash drops its directory itself, when the
+transaction aborts.
 
 ## Tests
 
@@ -287,7 +342,9 @@ existing recovery-finish work.
   enforceUnique catches a snapshot-side duplicate.
 - `test_cic_unique_native_rejects_concurrent_dup`: two concurrent
   writers insert different PKs with same secondary value; the
-  post-drain unique-fields walk catches the duplicate.
+  post-drain check of the inserted keys catches the duplicate.
+- `test_cic_unique_nulls_not_distinct`: NULL keys under both NULLS
+  [NOT] DISTINCT settings.
 - `test_cic_bridged_gin`: bridged GIN CIC through PG's machinery.
 - `test_cic_bridged_unique_btree`: bridged UNIQUE CIC is safely downgraded.
 - `test_cic_bridged_unique_concurrent_insert`: a writer paused inside the
@@ -297,10 +354,20 @@ existing recovery-finish work.
 - `test_cic_writer_spans_all_phases`: writer commits tiny transactions
   spanning all phases; final `pk_cnt` must equal `idx_cnt`.
 - `test_cic_streaming_replica`: standby converges after CIC on master.
+- `test_cic_streaming_replica_writes_*`: changes made during and after
+  the build reach the standby's index.
+- `test_cic_streaming_replica_*_gone_before_snapshot`: the standby builds
+  from a table that still has a duplicate, or a value too long for the
+  index, which the master's snapshot does not see.
 - `test_cic_streaming_replica_failing_expr`: CIC whose expression
   errors on some row leaves the replica caught up rather than stalled.
 - `test_cic_crash_orphan_cleanup`: planted `cic_*/spool_*.bin` is
   removed by `rm_cleanup` on SIGKILL-induced WAL recovery.
+
+`test/t/concurrent_index_stopevents_test.py` parks the build at the
+`cic_after_ambuild`, `cic_before_build`, `cic_before_drain` and
+`cic_before_flip` stop events to place concurrent changes, failures and
+crashes at exact points of the protocol.
 
 ## Limitations
 
@@ -308,15 +375,20 @@ existing recovery-finish work.
   default, or rejected when `orioledb.strict_mode` is enabled.  A concurrent
   implementation needs a bridged phase-3 primary-tree walk equivalent to
   PostgreSQL's heap validation scan.
-- **DEFERRABLE INITIALLY DEFERRED UNIQUE** within a *single*
-  transaction that creates and resolves duplicates inside the build
-  window is currently not supported: the spool replays every event
-  (`INSERT v1; INSERT v1; DELETE v1` lands as three entries), the
-  drain inserts both INSERTs on different leaf keys (val + PK
-  differ), and the post-drain unique-fields walk sees both before
-  the DELETE-equivalent has run.  Upstream PG's CIC doesn't support
-  this pattern either — it sets `indisready=true` after phase 2, so
-  the writer's own next INSERT errors immediately even for deferred.
+- A duplicate key inserted while a unique index is being built fails the
+  build at its end, not the INSERT: the writers do not check an index in
+  the `BUILDING` state.
+- The table is locked for the drain, for the readers as well.  The lock
+  waits for the transactions that have used the table to finish, with
+  every new statement on the table queued behind it, and is then held for
+  a time proportional to the number of changes spooled during the build.
+  Catchup mode would drain most of the spool before taking the lock.
+- The entries the drain replays become visible with the commit of the
+  build, whenever the changes themselves were committed.  PostgreSQL waits
+  out the snapshots that are not newer than the reference snapshot before
+  it marks the index valid; a REPEATABLE READ transaction whose snapshot was
+  taken between the reference snapshot and that commit can still be
+  running then, and gets the index without the rows inserted in between.
 - The `BUILDING_PHASE_1/3/4` states are reserved for a future
   catchup-mode protocol; only `VALID` and `BUILDING_PHASE_2` are
   used today (see [Index lifecycle](#index-lifecycle-oindexstate)).
@@ -331,6 +403,6 @@ existing recovery-finish work.
   would mean rewriting every row rather than building a secondary
   structure beside it.  `REINDEX TABLE CONCURRENTLY` skips the primary
   index and rebuilds the secondary ones.
-- Phase-transition WAL records are emitted for observability but
-  have no redo-side handling.  Future revisions may use them to
-  drive standby-side catchup-mode switches.
+- Of the phase-transition WAL records only `WAL_REC_CIC_INDEX_VALID` is
+  written.  Future revisions may use the other two to drive standby-side
+  catchup-mode switches.

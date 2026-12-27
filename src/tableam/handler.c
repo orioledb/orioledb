@@ -1430,10 +1430,10 @@ orioledb_index_validate_scan(Relation heapRelation,
 	 * the spool of captured concurrent DML, flip OIndex.state to VALID, emit
 	 * WAL_REC_CIC_INDEX_VALID, drop the spool dir.
 	 *
-	 * Native UNIQUE indexes are checked during build and by the post-drain
-	 * unique-fields walk before their state is flipped to VALID.
+	 * Native UNIQUE indexes are checked during build and, for the keys the
+	 * drain has inserted, before their state is flipped to VALID.
 	 */
-	o_define_index_concurrent_finish(heapRelation, indexRelation);
+	o_define_index_concurrent_finish(heapRelation, indexRelation, snapshot);
 }
 
 

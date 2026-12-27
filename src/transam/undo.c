@@ -4025,6 +4025,8 @@ undo_xact_callback(XactEvent event, void *arg)
 
 	if (event == XACT_EVENT_COMMIT || event == XACT_EVENT_ABORT)
 	{
+		cic_spool_at_xact_end(event == XACT_EVENT_COMMIT);
+
 		for (i = 0; i < (int) UndoLogsCount; i++)
 			release_undo_size((UndoLogType) i);
 

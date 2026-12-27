@@ -265,6 +265,7 @@ static ShmemItem shmemItems[] = {
 	{s3_workers_shmem_needs, s3_workers_init_shmem},
 	{s3_headers_shmem_needs, s3_headers_shmem_init},
 	{rewind_shmem_needs, rewind_init_shmem},
+	{cic_spool_shmem_needs, cic_spool_shmem_init},
 #if PG_VERSION_NUM >= 180000
 	{btree_prefetch_shmem_needs, btree_prefetch_shmem_init},
 #endif

@@ -3,14 +3,16 @@
 
 import re
 import threading
+import time
 
-from .base_test import BaseTest, ThreadQueryExecutor, wait_stopevent
+from .base_test import BaseTest, ThreadQueryExecutor
+from .base_test import wait_stopevent, wait_checkpointer_stopevent
 
 
 class ConcurrentIndexStopEventsTest(BaseTest):
 	"""
 	Deterministic CIC concurrency tests driven by stop events placed at
-	three phase boundaries:
+	four phase boundaries:
 
 	  - cic_after_ambuild: fires from orioledb_ambuild right after the
 	    OIndex has been installed in BUILDING_PHASE_2.  PG holds
@@ -21,8 +23,12 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	  - cic_before_build: pauses validation after PG has committed
 	    indisready, while the tree still has a shared-root placeholder.
 	    UPDATE capture can run without racing the bulk build.
+	  - cic_before_drain: pauses validation after the bulk build, before
+	    the table is locked for the drain.  The build's scan has seen
+	    everything committed so far; whatever a writer does now reaches
+	    the index only through the spool.
 	  - cic_before_flip: fires from o_define_index_concurrent_finish
-	    after drain + covering pass + unique walk, just before the
+	    after the drain and the uniqueness check, just before the
 	    OIndex.state flip to VALID.  AccessExclusive is held; DML is
 	    blocked, but tests can inspect the final pre-VALID tree state.
 
@@ -82,6 +88,25 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	def _heap_count(self):
 		return self.node.execute("SELECT count(*) FROM t;")[0][0]
 
+	def _assert_index_matches_heap(self, index, table='t', columns='val'):
+		"""
+		The index must hold exactly the table's values.  An index-only
+		scan reads them without fetching the rows, which would hide
+		stale entries.
+		"""
+		query = f"SELECT {columns} FROM {table} ORDER BY {columns}"
+		with self.node.connect() as c:
+			c.execute("SET enable_indexscan = off")
+			c.execute("SET enable_indexonlyscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			heap = c.execute(query)
+		with self.node.connect() as c:
+			c.execute("SET enable_seqscan = off")
+			c.execute("SET enable_bitmapscan = off")
+			plan = str(c.execute("EXPLAIN (COSTS off) " + query))
+			self.assertIn(f"index only scan of: {index}", plan)
+			self.assertEqual(c.execute(query), heap)
+
 	# -------------------------- tests --------------------------
 
 	def test_update_during_concurrent_reindex(self):
@@ -115,6 +140,398 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self.assertEqual(
 		    node.execute("SELECT orioledb_tbl_check('t'::regclass)"),
 		    [(True, )])
+
+	def test_delete_after_build_scan(self):
+		"""
+		The build's scan has seen the rows a later DELETE removes, so the
+		drain has to find their index entries from the captured tuples.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("DELETE FROM t WHERE id <= 3")
+			with node.connect() as w:
+				w.execute("DELETE FROM t WHERE id IN (4, 5)")
+				w.rollback()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 97)
+		self._assert_index_matches_heap('t_val_idx')
+
+	def test_delete_of_oversized_row(self):
+		"""
+		A value too long for the index fails the build that meets it, but
+		the row can be deleted before the build takes its snapshot.  Such a
+		DELETE has nothing to remove from the index.
+		"""
+		node = self.node
+		node.safe_psql("""
+			INSERT INTO t
+			SELECT 1000, string_agg(md5(g::text), '')
+			FROM generate_series(1, 4000) g;
+		""")
+		ctrl = node.connect(autocommit=True)
+		# The build holds its lock on the table here: the DELETE goes on
+		# once the index is there to capture for, and the build waits for
+		# the DELETE before it takes the snapshot.
+		self._arm(ctrl, 'cic_after_ambuild')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		writer = node.connect(autocommit=True)
+		wpid = writer.execute("SELECT pg_backend_pid();")[0][0]
+		wthread = ThreadQueryExecutor(writer, "DELETE FROM t WHERE id = 1000;")
+		wait_stopevent(node, pid)
+		wthread.start()
+		try:
+			while node.execute("SELECT wait_event_type FROM pg_stat_activity "
+			                   f"WHERE pid = {wpid}")[0][0] != 'Lock':
+				time.sleep(0.1)
+		finally:
+			self._release(ctrl, 'cic_after_ambuild')
+			wthread.join()
+			thread.join()
+			writer.close()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx')
+
+	def test_writer_fails_before_capture(self):
+		"""
+		A writer changes the table first and its indexes one by one
+		afterwards.  If it fails in an older index, it has spooled
+		nothing for the index being built, and nothing undoes what the
+		build's scan has read of its change.
+		"""
+		node = self.node
+		node.safe_psql("""
+			CREATE TABLE u (
+				id int NOT NULL PRIMARY KEY,
+				uniq int NOT NULL,
+				val int NOT NULL
+			) USING orioledb;
+			CREATE UNIQUE INDEX u_uniq_idx ON u (uniq);
+			INSERT INTO u SELECT g, g, g FROM generate_series(1, 100) g;
+		""")
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_build')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY u_val_idx ON u (val);")
+		holder = node.connect()
+		writers = []
+		try:
+			wait_stopevent(node, pid)
+			# Both writers wait for this row in u_uniq_idx
+			holder.execute("INSERT INTO u VALUES (1000, 1000, 1000)")
+			for sql in ("INSERT INTO u VALUES (1001, 1000, 1001)",
+			            "UPDATE u SET uniq = 1000, val = 1002 WHERE id = 2"):
+				wconn = node.connect(autocommit=True)
+				wpid = wconn.execute("SELECT pg_backend_pid();")[0][0]
+				wthread = ThreadQueryExecutor(wconn, sql)
+				wthread.start()
+				while not ctrl.execute(f"""
+					SELECT count(*) FROM pg_stat_activity
+					WHERE pid = {wpid} AND wait_event_type = 'Lock'
+				""")[0][0]:
+					time.sleep(0.05)
+				writers.append((wconn, wthread))
+			self._arm(ctrl, 'cic_before_drain')
+			self._release(ctrl, 'cic_before_build')
+			wait_stopevent(node, pid)
+			holder.commit()
+			for wconn, wthread in writers:
+				with self.assertRaises(Exception) as e:
+					wthread.join()
+				self.assertIn('duplicate key value', str(e.exception))
+				wconn.close()
+		finally:
+			self._release(ctrl, 'cic_before_build')
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			holder.close()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(node.execute("SELECT count(*) FROM u")[0][0], 101)
+		self._assert_index_matches_heap('u_val_idx',
+		                                table='u',
+		                                columns='val, id')
+
+	def _duplicate_across_leaves(self, load_both):
+		"""
+		Makes the duplicate of a key that starts a leaf while the index
+		is built: it lands at the end of the leaf before it.  The drain
+		brings that leaf into memory, and the other one only if asked
+		to.  The check of the key has to find both entries.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("orioledb.main_buffers = 8MB\n")
+		node.start()
+		node.safe_psql("""
+			CREATE TABLE q (
+				id int NOT NULL PRIMARY KEY,
+				uniq int NOT NULL
+			) USING orioledb;
+			INSERT INTO q SELECT g, g FROM generate_series(1001, 101000) g;
+			CREATE UNIQUE INDEX q_probe_idx ON q (uniq);
+		""")
+		with node.connect() as c:
+			c.execute("SET enable_seqscan = off")
+			c.execute("SELECT count(*) FROM q WHERE uniq = 50000")
+			structure = c.execute(
+			    "SELECT orioledb_tbl_structure('q'::regclass, 'ne', 1)")[0][0]
+		structure = structure[structure.index('Index q_probe_idx contents'):]
+		# The keys of the root are the first keys of leaves
+		firstKeys = re.findall(r"Item \d+: [^\n]*, key = \('(\d+)', '\d+'\)",
+		                       structure)
+		self.assertGreater(len(firstKeys), 2)
+		node.safe_psql("DROP INDEX q_probe_idx")
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE UNIQUE INDEX CONCURRENTLY q_uniq_idx ON q (uniq);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute(f"INSERT INTO q VALUES (1, {firstKeys[1]})")
+			if load_both:
+				# The next key is in the leaf the duplicated one starts
+				ctrl.execute(
+				    f"DELETE FROM q WHERE id = {int(firstKeys[1]) + 1}")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			with self.assertRaises(Exception) as e:
+				thread.join()
+			conn.close()
+			ctrl.close()
+		self.assertIn('could not create unique index', str(e.exception))
+
+	def test_unique_validation_across_leaves(self):
+		self._duplicate_across_leaves(False)
+
+	def test_unique_validation_across_loaded_leaves(self):
+		self._duplicate_across_leaves(True)
+
+	def test_unique_duplicate_gone_by_drain(self):
+		"""
+		The writers do not check the keys of an index being built, so a
+		key can be in the table twice for a while.  What decides is the
+		index the drain leaves.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE UNIQUE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("INSERT INTO t VALUES (1001, 'v1')")
+			ctrl.execute("DELETE FROM t WHERE id = 1")
+			ctrl.execute("""
+				BEGIN;
+				INSERT INTO t VALUES (1002, 'v2');
+				DELETE FROM t WHERE id = 2;
+				COMMIT;
+			""")
+			with node.connect() as w:
+				w.execute("INSERT INTO t VALUES (1003, 'v3')")
+				w.rollback()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+		with self.assertRaises(Exception) as e:
+			node.safe_psql("INSERT INTO t VALUES (1004, 'v4')")
+		self.assertIn('duplicate key value', str(e.exception))
+
+	def test_spool_order_across_undo_chunks(self):
+		"""
+		The spool is replayed in the order of the appends.  Undo
+		locations do not follow it when the transactions write their
+		undo to chunks of different NUMA nodes.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("orioledb.debug_undo_numa_nodes = 3\n")
+		node.start()
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			# Two backends, so that their entries meet in the merge.
+			w1 = node.connect(autocommit=True)
+			w2 = node.connect(autocommit=True)
+			for i in range(1000, 1040):
+				w1.execute(f"INSERT INTO t VALUES ({i}, 'w{i}')")
+				w2.execute(f"DELETE FROM t WHERE id = {i}")
+			w1.close()
+			w2.close()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx')
+
+	def test_writes_after_crash_during_build(self):
+		"""
+		A crash ends the build and removes its spool, while the index
+		stays in the building state.  The writers must do without the
+		spool then.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		wait_stopevent(node, pid)
+		node.stop(['-m', 'immediate'])
+		with self.assertRaises(Exception):
+			thread.join()
+		conn.close()
+		ctrl.close()
+		node.start()
+
+		node.safe_psql("""
+			INSERT INTO t VALUES (1000, 'new');
+			UPDATE t SET val = 'updated' WHERE id = 1;
+			DELETE FROM t WHERE id = 2;
+		""")
+		self.assertEqual(self._heap_count(), 100)
+
+		node.safe_psql("DROP INDEX t_val_idx;")
+		node.safe_psql("CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		self._assert_index_matches_heap('t_val_idx')
+
+	def test_crash_after_build(self):
+		"""
+		The built tree gets to the disk without the WAL, and the changes
+		the drain makes to it are logged.  Crash recovery needs both.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("""
+				INSERT INTO t VALUES (1000, 'new');
+				UPDATE t SET val = 'updated' || id WHERE id <= 3;
+				DELETE FROM t WHERE id IN (4, 5);
+			""")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+		node.safe_psql("""
+			INSERT INTO t VALUES (1001, 'newer');
+			UPDATE t SET val = 'again' || id WHERE id IN (6, 7);
+			DELETE FROM t WHERE id = 8;
+		""")
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		self.assertEqual(self._heap_count(), 99)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+
+	def test_crash_after_checkpoint_past_drain(self):
+		"""
+		A checkpoint that starts before the drain and gets to the index
+		after later changes of the drained rows has their final state in
+		its image of the index.  Replaying the records of the drain over
+		it would bring the old one back.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		wait_stopevent(node, pid)
+		ctrl.execute("INSERT INTO t VALUES (1000, 'new')")
+		ctrl.execute("DELETE FROM t WHERE id = 1")
+
+		# Recovery starts from here; the secondary indexes come later.
+		ctrl.execute("SELECT pg_stopevent_set('checkpoint_index_start', "
+		             "'$.treeName == \"t_pkey\"')")
+		chkp_con = node.connect(autocommit=True)
+		chkp_thread = ThreadQueryExecutor(chkp_con, "CHECKPOINT;")
+		chkp_thread.start()
+		wait_checkpointer_stopevent(node)
+
+		self._release(ctrl, 'cic_before_drain')
+		thread.join()
+		conn.close()
+		ctrl.execute("DELETE FROM t WHERE id = 1000")
+		ctrl.execute("INSERT INTO t VALUES (1, 'v1')")
+
+		self._release(ctrl, 'checkpoint_index_start')
+		chkp_thread.join()
+		chkp_con.close()
+		ctrl.close()
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+
+	def test_logical_decoding_of_drain(self):
+		"""
+		The drain logs its changes of the index.  They are not changes of
+		the table, so logical decoding has to pass them by.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("wal_level = logical\n")
+		node.start()
+		node.safe_psql("SELECT pg_create_logical_replication_slot("
+		               "'cic_slot', 'test_decoding', false, true);")
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("INSERT INTO t VALUES (1000, 'new')")
+			ctrl.execute("DELETE FROM t WHERE id = 1")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+		node.safe_psql("UPDATE t SET val = 'updated' WHERE id = 2;")
+
+		changes = node.execute("SELECT data FROM pg_logical_slot_get_changes("
+		                       "'cic_slot', NULL, NULL);")
+		self.assertEqual(
+		    [row[0] for row in changes if row[0].startswith('table ')], [
+		        "table public.t: INSERT: id[integer]:1000 val[text]:'new'",
+		        "table public.t: DELETE: id[integer]:1",
+		        "table public.t: UPDATE: old-key: id[integer]:2 "
+		        "new-tuple: id[integer]:2 val[text]:'updated'"
+		    ])
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
 
 	def test_oindex_in_building_state_at_after_ambuild(self):
 		"""
@@ -274,8 +691,8 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	def test_tree_settled_at_before_flip(self):
 		"""
 		At cic_before_flip the BUILDING secondary has already been
-		populated by build_secondary_index plus drain + covering
-		scan.  The state flip to VALID hasn't happened yet -- so the
+		populated by build_secondary_index plus the drain.  The state
+		flip to VALID hasn't happened yet -- so the
 		index_relnode is visible in orioledb_index_oids() and
 		queryable, but the OIndex state row in the sys-tree still
 		reports BUILDING.  This pins the "tree is complete before

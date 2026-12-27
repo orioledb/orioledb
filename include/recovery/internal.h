@@ -71,6 +71,11 @@ extern uint64 recovery_queue_data_size;
 										+ recovery_queue_data_size * (worker_id)))
 #define GET_WORKER_ID(hash) ((hash) % recovery_pool_size_guc)
 
+/* A secondary index, as opposed to a primary, TOAST or bridge tree */
+#define O_INDEX_TYPE_IS_SECONDARY(type) \
+	((type) == oIndexUnique || (type) == oIndexRegular || \
+	 (type) == oIndexExclusion)
+
 /*
  * Recovery from master to workers messages format.
  */

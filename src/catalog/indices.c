@@ -138,6 +138,8 @@ typedef struct oIdxBuildState
 	void		(*worker_heap_sort_fn) (oIdxSpool *, void *, Sharedsort **, int worker_sortmem, bool progress);
 	OIndexNumber ix_num;
 	bool		isrebuild;
+	OSnapshot	snapshot;
+	bool		strict;
 } oIdxBuildState;
 
 static void _o_index_end_parallel(oIdxLeader *btleader);
@@ -146,7 +148,7 @@ static Size _o_index_parallel_estimate_shared(Size o_table_size, int nindices);
 static void build_secondary_index_worker_sort(oIdxSpool *btspool, void *btshared,
 											  Sharedsort **sharedsort, int worker_sortmem,
 											  bool progress);
-static void build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx, ParallelOScanDesc poscan, Tuplesortstate **sortstates, bool progress, double *heap_tuples, double *index_tuples[]);
+static void build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx, ParallelOScanDesc poscan, OSnapshot *snapshot, bool strict, Tuplesortstate **sortstates, bool progress, double *heap_tuples, double *index_tuples[]);
 static void rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 										Sharedsort **sharedsort, int worker_sortmem,
 										bool progress);
@@ -904,7 +906,7 @@ o_define_index(Relation heap, Relation index, Oid indoid, bool reindex,
 		{
 			Assert(!is_recovery_in_progress());
 			build_secondary_index(oldTblRelnode, o_table, descr, ix_num, false,
-								  result);
+								  NULL, result);
 		}
 	}
 	else
@@ -926,30 +928,31 @@ o_define_index(Relation heap, Relation index, Oid indoid, bool reindex,
 
 /*
  * Phase 3 of CIC.  Called from orioledb_index_validate_scan after PG has
- * (a) committed the OIndex-in-BUILDING insert, (b) set pg_index.indisready
- * = true, (c) executed WaitForLockers(ShareLock) so old DML writers settled.
+ * committed the index in the BUILDING state, set pg_index.indisready and
+ * waited out the transactions that could change the table without spooling
+ * the changes for the index.
  *
- * What we do here:
- *
- *	 1. Reload OTableDescr (fresh, with the BUILDING secondary in place).
- *	 2. Build the index from the snapshot PG pushed before the validate
- *	    pass.  Captures concurrent writes via the spool (their capture
- *	    hook fires because state == BUILDING).
- *	 3. Brief ShareLock window: WaitForLockers + drain spool + flip
- *	    OIndex.state to VALID + emit WAL_REC_CIC_INDEX_VALID + drop spool
- *	    dir + drop shared-root placeholder.  ShareLock is released as
- *	    part of the surrounding transaction commit; concurrent writers
- *	    that hit the table after release see state == VALID and write
- *	    directly to the new tree.
+ *	 1. Build the index from the reference snapshot.  Every transaction the
+ *		snapshot does not see spools its changes.
+ *	 2. Lock the writers out and replay the spool in the order of the appends.
+ *		The changes of an index entry are spooled under the lock of its row, so
+ *		the last one replayed leaves the entry as the table has it, and an
+ *		entry with no spooled change is as the snapshot saw it.  The table
+ *		needs no second pass.
+ *	 3. Check the unique keys the replay has inserted, flip the state to
+ *		VALID, emit WAL_REC_CIC_INDEX_VALID and drop the spool.  The lock
+ *		goes with the commit; writers that come after it write to the tree.
  */
 void
-o_define_index_concurrent_finish(Relation heap, Relation index)
+o_define_index_concurrent_finish(Relation heap, Relation index,
+								 Snapshot snapshot)
 {
 	ORelOids	tableOids;
 	ORelOids	idx_oids;
 	OIndexType	ix_type;
 	OXid		oxid;
 	OSnapshot	snap;
+	OSnapshot	buildSnapshot;
 	OTable	   *o_table;
 	OTableDescr *descr;
 	OIndexDescr *idx;
@@ -988,11 +991,34 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 
 	idx = descr->indices[o_table->has_primary ? ix_num : ix_num + 1];
 
-	/* Phase-2 build under the BUILDING state.  Concurrent writers spool. */
 	if (STOPEVENTS_ENABLED())
 		STOPEVENT(STOPEVENT_CIC_BEFORE_BUILD,
 				  cic_stopevent_params(idx_oids, idx->name.data));
-	build_secondary_index(InvalidOid, o_table, descr, ix_num, false, &result_local);
+
+	/*
+	 * Build by the reference snapshot, which shows no change of a running
+	 * transaction.  A writer changes the table before it spools the change,
+	 * and if it fails in between, nothing takes what a scan of the latest
+	 * versions has read of that change back out of the index.
+	 */
+	O_LOAD_SNAPSHOT(&buildSnapshot, snapshot);
+	build_secondary_index(InvalidOid, o_table, descr, ix_num, false,
+						  &buildSnapshot, &result_local);
+
+	/*
+	 * After a crash the drain's records are replayed over the tree built
+	 * above, so it has to be on disk before the first of them is logged.
+	 */
+	if (idx->desc.storageType == BTreeStoragePersistence)
+	{
+		OIndexKey	key = {.oids = idx->desc.oids};
+
+		fsync_btree_files(key);
+	}
+
+	if (STOPEVENTS_ENABLED())
+		STOPEVENT(STOPEVENT_CIC_BEFORE_DRAIN,
+				  cic_stopevent_params(idx_oids, idx->name.data));
 
 	/*
 	 * Phase-3 catchup / final-drain barrier.  Promote our lock to
@@ -1000,7 +1026,7 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 	 * here, writers whose cached OTableDescr is mid-refresh after our SI
 	 * invalidation can race past the flip and produce spool entries that get
 	 * dropped along with the dir.  The lock is held for the brief duration of
-	 * drain + covering scan + flip + dir drop, then released at txn commit.
+	 * drain + flip + dir drop, then released at txn commit.
 	 */
 	LockRelationOid(heap->rd_id, AccessExclusiveLock);
 
@@ -1013,183 +1039,17 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 	}
 
 	/*
-	 * Covering pass: writers whose cached OTableDescr did not yet have the
-	 * BUILDING secondary (e.g. those whose RowExclusive happened between PG's
-	 * phase-2 ambuild commit and the cross-backend invalidation reaching
-	 * their backend) wrote only to the primary and bypassed the capture hook.
-	 * Their rows are in the primary tree but may have been missed by
-	 * build_secondary_index's sequential scan due to physical ordering. Under
-	 * ShareLock the primary is stable; re-scan it and INSERT each row through
-	 * a permissive callback so anything missed lands in the new tree. Rows
-	 * that the build already inserted no-op via the callback.
-	 */
-	{
-		void	   *sscan;
-		TupleTableSlot *primarySlot;
-		BTreeModifyCallbackInfo permInsertCb = {
-			.waitCallback = NULL,
-			.modifyCallback = NULL,
-			.modifyDeletedCallback = NULL,
-			.needsUndoForSelfCreated = false,
-			.arg = NULL,
-		};
-		OXid		cov_oxid;
-		OSnapshot	cov_snap;
-
-		fill_current_oxid_osnapshot(&cov_oxid, &cov_snap);
-
-		sscan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc,
-									&o_in_progress_snapshot, NULL);
-		primarySlot = MakeSingleTupleTableSlot(descr->tupdesc, &TTSOpsOrioleDB);
-
-		while (true)
-		{
-			OTuple		tup;
-			CommitSeqNo tupleCsn;
-			BTreeLocationHint hint;
-			OTuple		secondaryTup;
-			OBTreeKeyBound bound;
-
-			tup = btree_seq_scan_getnext(sscan, primarySlot->tts_mcxt,
-										 &tupleCsn, &hint);
-			if (O_TUPLE_IS_NULL(tup))
-				break;
-
-			tts_orioledb_store_tuple(primarySlot, tup, descr, tupleCsn,
-									 PrimaryIndexNumber, true, &hint);
-			slot_getallattrs(primarySlot);
-
-			MemoryContextReset(idx->econtext->ecxt_per_tuple_memory);
-
-			if (!o_is_index_predicate_satisfied(idx, primarySlot, idx->econtext))
-			{
-				ExecClearTuple(primarySlot);
-				continue;
-			}
-
-			secondaryTup = tts_orioledb_make_secondary_tuple(primarySlot, idx, true);
-			o_fill_key_bound(idx, secondaryTup, BTreeKeyLeafTuple, &bound);
-
-			(void) o_btree_modify(&idx->desc, BTreeOperationInsert,
-								  secondaryTup, BTreeKeyLeafTuple,
-								  (Pointer) &bound, BTreeKeyBound,
-								  cov_oxid, cov_snap.csn,
-								  RowLockUpdate,
-								  NULL, &permInsertCb);
-
-			pfree(secondaryTup.data);
-			ExecClearTuple(primarySlot);
-		}
-		ExecDropSingleTupleTableSlot(primarySlot);
-		free_btree_seq_scan(sscan);
-	}
-
-	/*
-	 * UNIQUE validation pass.
-	 *
-	 * For an orioledb unique secondary the leaf key is the (unique-fields +
-	 * pk-extension) tuple, not just unique-fields -- two rows that share a
-	 * unique-fields value but have different PKs live on different btree
-	 * keys, so o_btree_modify above happily inserted both of them.  Unique
-	 * enforcement therefore can't piggyback on the insert callback (that's
-	 * what o_btree_insert_unique is for, but using it during drain would
-	 * break DEFERRABLE INITIALLY DEFERRED patterns where a single xact's net
-	 * effect is fine but its intermediate spool entries look like duplicates,
-	 * and would also be wrong for the recovery-worker-desync window where
-	 * transient dups are expected to settle).
-	 *
-	 * Instead, after drain + covering settle the tree we walk it in sort
-	 * order under AccessExclusiveLock and compare the unique-fields portion
-	 * of each pair of adjacent leaf tuples. Two rows with equal non-NULL
-	 * unique-fields are a real duplicate; abort CIC (the OIndex stays at
-	 * BUILDING; user must DROP).  NULLs follow the index's NULLS [NOT]
-	 * DISTINCT setting.
+	 * The writers spooled their changes without a look at the index, so the
+	 * keys they have inserted are still to be checked.  The index keeps the
+	 * BUILDING state on failure.
 	 */
 	if (idx->unique)
-	{
-		void	   *sscan;
-		OBTreeKeyBound prev_bound;
-		bool		have_prev = false;
-		MemoryContext val_mctx;
-		MemoryContext oldcxt;
-
-		val_mctx = AllocSetContextCreate(CurrentMemoryContext,
-										 "CIC unique validation",
-										 ALLOCSET_DEFAULT_SIZES);
-		oldcxt = MemoryContextSwitchTo(val_mctx);
-
-		sscan = make_btree_seq_scan(&idx->desc, &o_in_progress_snapshot, NULL);
-		while (true)
-		{
-			OTuple		tup;
-			CommitSeqNo tupleCsn;
-			BTreeLocationHint hint;
-			OBTreeKeyBound bound;
-
-			tup = btree_seq_scan_getnext(sscan, val_mctx, &tupleCsn, &hint);
-			if (O_TUPLE_IS_NULL(tup))
-				break;
-
-			o_fill_key_bound(idx, tup, BTreeKeyLeafTuple, &bound);
-
-			if (have_prev)
-			{
-				bool		all_equal = true;
-				bool		any_null = false;
-				int			i;
-
-				for (i = 0; i < idx->nUniqueFields; i++)
-				{
-					if (OIgnoreColumn(idx, i))
-						continue;
-					if ((prev_bound.keys[i].flags & O_VALUE_BOUND_NULL) ||
-						(bound.keys[i].flags & O_VALUE_BOUND_NULL))
-					{
-						any_null = true;
-						all_equal = false;
-						break;
-					}
-					if (o_idx_cmp_value_bounds(&prev_bound.keys[i],
-											   &bound.keys[i],
-											   &idx->fields[i],
-											   idx->oids.datoid, NULL) != 0)
-					{
-						all_equal = false;
-						break;
-					}
-				}
-
-				/*
-				 * NULLS DISTINCT (default) treats two NULL unique-keys as not
-				 * equal; NULLS NOT DISTINCT treats them as equal.
-				 */
-				if (all_equal ||
-					(any_null && idx->nulls_not_distinct))
-				{
-					MemoryContextSwitchTo(oldcxt);
-					ereport(ERROR,
-							(errcode(ERRCODE_UNIQUE_VIOLATION),
-							 errmsg("could not create unique index \"%s\"",
-									idx->name.data),
-							 errdetail("Duplicate unique-key payloads remain "
-									   "in the index after concurrent build, "
-									   "drain and covering scan.")));
-				}
-			}
-
-			prev_bound = bound;
-			have_prev = true;
-		}
-		free_btree_seq_scan(sscan);
-		MemoryContextSwitchTo(oldcxt);
-		MemoryContextDelete(val_mctx);
-	}
+		cic_spool_check_unique(idx);
 
 	/*
-	 * Final pause before VALID.  Drain + covering + unique walk have all
-	 * settled under AccessExclusiveLock; DML can't run here, but tests can
-	 * still inspect tree state (orioledb_index_oids, sys-tree contents) from
-	 * a separate connection that doesn't need RowExclusive.
+	 * Final pause before VALID.  The drain and the uniqueness check are done
+	 * and the writers are still locked out, so a test can inspect the tree
+	 * the index is left with.
 	 */
 	if (STOPEVENTS_ENABLED())
 		STOPEVENT(STOPEVENT_CIC_BEFORE_FLIP,
@@ -1205,11 +1065,11 @@ o_define_index_concurrent_finish(Relation heap, Relation index)
 
 	/*
 	 * build_secondary_index already dropped the shared_root_info above. Do
-	 * NOT drop it again here: drain + covering scan have just inserted into
-	 * the tree, advancing the in-memory root via COW. Dropping
-	 * shared_root_info would discard that tracking and force other backends
-	 * to re-read the file header — which still points at the bulk-load
-	 * root, missing our drained/covering rows.
+	 * NOT drop it again here: the drain has just inserted into the tree,
+	 * advancing the in-memory root via COW. Dropping shared_root_info would
+	 * discard that tracking and force other backends to re-read the file
+	 * header, which still points at the bulk-load root, missing the drained
+	 * rows.
 	 */
 
 	cic_spool_drop_dir(tableOids, idx->builderOxid);
@@ -1454,6 +1314,8 @@ _o_index_begin_parallel(oIdxBuildState *buildstate, bool isconcurrent, int reque
 	btshared->participantfailed = false;
 	for (i = 0; i < (int) UndoLogsCount; i++)
 		btshared->retainUndoLocations[i] = get_my_snapshot_retain_location((UndoLogType) i);
+	btshared->snapshot = buildstate->snapshot;
+	btshared->strict = buildstate->strict;
 	btshared->reltuples = 0.0;
 	memset(o_index_shared_indtuples(btshared), 0,
 		   sizeof(double) * btspool->descr->nIndices);
@@ -1995,9 +1857,15 @@ build_secondary_index_worker_sort(oIdxSpool *btspool, void *bt_shared, Sharedsor
 
 	/* Begin "partial" tuplesort */
 	btspool->sortstates = palloc0(sizeof(Pointer));
-	btspool->sortstates[0] = tuplesort_begin_orioledb_index(idx, worker_sortmem, false, coordinate);
+	btspool->sortstates[0] = tuplesort_begin_orioledb_index(idx,
+															idx->unique && btshared->strict,
+															worker_sortmem, false, coordinate);
 
-	build_secondary_index_worker_heap_scan(btspool->descr, idx, poscan, btspool->sortstates, progress, &heaptuples, &indtuples);
+	build_secondary_index_worker_heap_scan(btspool->descr, idx, poscan,
+										   &btshared->snapshot,
+										   btshared->strict,
+										   btspool->sortstates, progress,
+										   &heaptuples, &indtuples);
 
 	/* Execute this worker's part of the sort */
 	if (progress)
@@ -2057,6 +1925,7 @@ scan_getnextslot_allattrs(BTreeSeqScan *scan, OTableDescr *descr,
 static void
 build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx,
 									   ParallelOScanDesc poscan,
+									   OSnapshot *snapshot, bool strict,
 									   Tuplesortstate **sortstates,
 									   bool progress, double *heap_tuples,
 									   double *index_tuples[])
@@ -2064,7 +1933,7 @@ build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx,
 	void	   *sscan;
 	TupleTableSlot *primarySlot;
 
-	sscan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc, &o_in_progress_snapshot, poscan);
+	sscan = make_btree_seq_scan(&GET_PRIMARY(descr)->desc, snapshot, poscan);
 	primarySlot = MakeSingleTupleTableSlot(descr->tupdesc, &TTSOpsOrioleDB);
 
 	*heap_tuples = 0;
@@ -2077,14 +1946,17 @@ build_secondary_index_worker_heap_scan(OTableDescr *descr, OIndexDescr *idx,
 
 		if (o_is_index_predicate_satisfied(idx, primarySlot, idx->econtext))
 		{
+			Size		size;
+
 			secondaryTup = tts_orioledb_make_secondary_tuple(primarySlot,
 															 idx, true);
-			(*index_tuples[0])++;
-
-			o_btree_check_size_of_tuple(o_tuple_size(secondaryTup,
-													 &idx->leafSpec),
-										idx->name.data, true);
-			tuplesort_putotuple(sortstates[0], secondaryTup);
+			size = o_tuple_size(secondaryTup, &idx->leafSpec);
+			if (strict || size <= O_BTREE_MAX_TUPLE_SIZE)
+			{
+				(*index_tuples[0])++;
+				o_btree_check_size_of_tuple(size, idx->name.data, true);
+				tuplesort_putotuple(sortstates[0], secondaryTup);
+			}
 			pfree(secondaryTup.data);
 		}
 
@@ -2212,10 +2084,14 @@ o_estimate_parallel_workers(double table_pages, double index_pages,
 	return parallel_workers;
 }
 
+/*
+ * The table is read by the given snapshot, or as it is now if there is none.
+ */
 void
 build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 					  OTableDescr *descr, OIndexNumber ix_num,
 					  bool in_dedicated_recovery_worker,
+					  OSnapshot *snapshot,
 					  IndexBuildResult *result)
 {
 	Tuplesortstate **sortstates;
@@ -2238,6 +2114,27 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 	ctid = 1;
 	idx = descr->indices[o_table->has_primary ? ix_num : ix_num + 1];
 	buildstate.btleader = NULL;
+	buildstate.snapshot = snapshot ? *snapshot : o_in_progress_snapshot;
+
+	/*
+	 * Recovery builds an index created concurrently from the table as of
+	 * phase 2, and the primary from the reference snapshot, taken later.  A
+	 * duplicate or a row too long for the index can be gone in between, so
+	 * neither fails the build here.  If it is still there, the primary fails
+	 * and the index never becomes valid.
+	 */
+	buildstate.strict = true;
+	if (is_recovery_in_progress())
+	{
+		OIndex	   *oIndex = o_indices_get(o_table->indices[ix_num].oids,
+										   o_table->indices[ix_num].type);
+
+		if (oIndex)
+		{
+			buildstate.strict = (oIndex->state == OINDEX_STATE_VALID);
+			free_o_index(oIndex);
+		}
+	}
 
 	/*
 	 * Set snapshot retain undo locations to prevent undo cleanup during the
@@ -2300,14 +2197,19 @@ build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 
 	/* Begin serial/leader tuplesort */
 	sortstates = (Tuplesortstate **) palloc0(sizeof(Pointer));
-	sortstates[0] = tuplesort_begin_orioledb_index(idx, maintenance_work_mem, false, coordinate);
+	sortstates[0] = tuplesort_begin_orioledb_index(idx,
+												   idx->unique && buildstate.strict,
+												   maintenance_work_mem, false, coordinate);
 
 	/* Fill spool using either serial or parallel heap scan */
 	if (!buildstate.btleader)
 	{
 		/* Serial build */
-		build_secondary_index_worker_heap_scan(descr, idx, NULL, sortstates,
-											   false, &heap_tuples, &index_tuples);
+		build_secondary_index_worker_heap_scan(descr, idx, NULL,
+											   &buildstate.snapshot,
+											   buildstate.strict,
+											   sortstates, false,
+											   &heap_tuples, &index_tuples);
 	}
 	else
 	{
@@ -2443,7 +2345,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	sortstate_sortmem = worker_sortmem / nallindices;
 	for (i = PrimaryIndexNumber; i < nIndices; i++)
 	{
-		btspool->sortstates[i] = tuplesort_begin_orioledb_index(btspool->descr->indices[i], sortstate_sortmem, false, &(coordinate[i]));
+		btspool->sortstates[i] = tuplesort_begin_orioledb_index(btspool->descr->indices[i], btspool->descr->indices[i]->unique, sortstate_sortmem, false, &(coordinate[i]));
 	}
 	if (btspool->descr->toast)
 	{
@@ -2455,7 +2357,7 @@ rebuild_indices_worker_sort(oIdxSpool *btspool, void *bt_shared,
 	{
 		int			bridge_idx = nIndices + (btspool->descr->toast ? 1 : 0);
 
-		btspool->sortstates[bridge_idx] = tuplesort_begin_orioledb_index(btspool->descr->bridge, sortstate_sortmem, false, &(coordinate[bridge_idx]));
+		btspool->sortstates[bridge_idx] = tuplesort_begin_orioledb_index(btspool->descr->bridge, btspool->descr->bridge->unique, sortstate_sortmem, false, &(coordinate[bridge_idx]));
 	}
 
 	rebuild_indices_worker_heap_scan(btspool->old_descr, btspool->descr,
@@ -2716,7 +2618,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 
 	for (i = PrimaryIndexNumber; i < descr->nIndices; i++)
 	{
-		sortstates[i] = tuplesort_begin_orioledb_index(descr->indices[i], leader_sortmem, false, coordinate[i]);
+		sortstates[i] = tuplesort_begin_orioledb_index(descr->indices[i], descr->indices[i]->unique, leader_sortmem, false, coordinate[i]);
 	}
 
 	if (descr->toast)
@@ -2732,7 +2634,7 @@ rebuild_indices(OTable *old_o_table, OTableDescr *old_descr,
 		int			bridge_idx = descr->nIndices + (descr->toast ? 1 : 0);
 
 		btree_open_smgr(&descr->bridge->desc);
-		sortstates[bridge_idx] = tuplesort_begin_orioledb_index(descr->bridge, leader_sortmem, false, coordinate[bridge_idx]);
+		sortstates[bridge_idx] = tuplesort_begin_orioledb_index(descr->bridge, descr->bridge->unique, leader_sortmem, false, coordinate[bridge_idx]);
 	}
 
 	/* Fill spool using either serial or parallel heap scan */

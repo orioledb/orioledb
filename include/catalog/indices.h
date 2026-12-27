@@ -110,6 +110,11 @@ typedef struct oIdxShared
 	 */
 	UndoLocation retainUndoLocations[UndoLogsCount];
 
+	/* What a build of a single index reads the table by */
+	OSnapshot	snapshot;
+	/* Does it fail on a row the index cannot take? */
+	bool		strict;
+
 	double		reltuples;
 
 	/* Oriole-specific */
@@ -150,7 +155,8 @@ extern void o_define_index(Relation heap, Relation index, Oid indoid, bool reind
  * spool, flip OIndex.state to VALID.  Called from
  * orioledb_index_validate_scan when the index is in BUILDING state.
  */
-extern void o_define_index_concurrent_finish(Relation heap, Relation index);
+extern void o_define_index_concurrent_finish(Relation heap, Relation index,
+											 Snapshot snapshot);
 
 extern void o_index_drop(Relation tbl, OIndexNumber ix_num);
 extern OIndexNumber o_find_ix_num_by_name(OTableDescr *descr,
@@ -169,6 +175,7 @@ extern void recreate_o_table(OTable *old_o_table, OTable *o_table);
 extern void build_secondary_index(Oid oldTblRelnode, OTable *o_table,
 								  OTableDescr *descr, OIndexNumber ix_num,
 								  bool in_dedicated_recovery_worker,
+								  OSnapshot *snapshot,
 								  IndexBuildResult *result);
 PGDLLEXPORT void _o_index_parallel_build_main(dsm_segment *seg, shm_toc *toc);
 extern void _o_index_parallel_build_inner(dsm_segment *seg, shm_toc *toc,

@@ -1117,7 +1117,9 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				}
 				else
 				{
-					Assert(ctx->ix_type == oIndexBridge);
+					/* Nothing to decode in a bridge or a secondary index */
+					Assert(ctx->ix_type == oIndexBridge ||
+						   O_INDEX_TYPE_IS_SECONDARY(ctx->ix_type));
 				}
 
 				if (ctx->descr && ctx->descr->toast)
