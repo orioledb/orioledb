@@ -30,6 +30,7 @@
 #include "orioledb.h"
 #include "catalog/cic_spool.h"
 
+#include "btree/iterator.h"
 #include "btree/modify.h"
 #include "miscadmin.h"
 #include "recovery/wal.h"
@@ -792,6 +793,83 @@ cic_spool_replay_into(OIndexDescr *idx, OXid replayOxid, CommitSeqNo replayCsn)
 
 	cic_spool_close_reader(reader);
 	return applied;
+}
+
+/*
+ * Is the unique key of the tuple in the index more than once?
+ */
+static bool
+cic_key_is_duplicated(OIndexDescr *idx, OTuple leafTup)
+{
+	OBTreeKeyBound bound;
+	BTreeIterator *it;
+	int			found = 0;
+	int			i;
+
+	o_fill_key_bound(idx, leafTup, BTreeKeyLeafTuple, &bound);
+
+	if (!idx->nulls_not_distinct)
+	{
+		for (i = 0; i < idx->nUniqueFields; i++)
+		{
+			if (!OIgnoreColumn(idx, i) &&
+				(bound.keys[i].flags & O_VALUE_BOUND_NULL))
+				return false;
+		}
+	}
+
+	it = o_btree_iterator_create(&idx->desc, &bound, BTreeKeyUniqueLowerBound,
+								 &o_in_progress_snapshot,
+								 ForwardScanDirection);
+	while (found < 2)
+	{
+		OTuple		tup;
+
+		tup = o_btree_iterator_fetch(it, NULL, &bound,
+									 BTreeKeyUniqueUpperBound, true, NULL);
+		if (O_TUPLE_IS_NULL(tup))
+			break;
+		pfree(tup.data);
+		found++;
+	}
+	btree_iterator_free(it);
+
+	return found > 1;
+}
+
+void
+cic_spool_check_unique(OIndexDescr *idx)
+{
+	CICSpoolReader *reader;
+	CICSpoolEntry entry;
+	bool		duplicated = false;
+
+	reader = cic_spool_open_reader(idx->tableOids, idx->builderOxid);
+	if (reader == NULL)
+		return;
+
+	while (!duplicated && cic_spool_read_next(reader, &entry))
+	{
+		OTuple		leafTup = {.data = entry.tupleData,.formatFlags = entry.hdr.tupleFormatFlags};
+
+		CHECK_FOR_INTERRUPTS();
+
+		if (entry.hdr.tupleLength == 0 || entry.tupleData == NULL)
+			continue;
+
+		if (entry.hdr.opType == CIC_OP_INSERT ||
+			entry.hdr.opType == CIC_OP_REVERSE_DELETE)
+			duplicated = cic_key_is_duplicated(idx, leafTup);
+	}
+
+	cic_spool_close_reader(reader);
+
+	if (duplicated)
+		ereport(ERROR,
+				(errcode(ERRCODE_UNIQUE_VIOLATION),
+				 errmsg("could not create unique index \"%s\"",
+						idx->name.data),
+				 errdetail("Duplicate keys exist.")));
 }
 
 /* ---------------------------------------------------------------------------

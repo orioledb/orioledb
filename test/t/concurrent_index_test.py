@@ -23,9 +23,9 @@ class ConcurrentIndexTest(BaseTest):
 	    the spool.
 	  - PG's phase-3 validate_index calls
 	    orioledb_index_validate_scan, which runs the real build,
-	    drains the spool under AccessExclusiveLock, validates
-	    uniqueness for unique indexes via a unique-fields walk,
-	    and flips state to VALID.
+	    drains the spool under AccessExclusiveLock, checks the
+	    unique keys the drain has inserted, and flips state to
+	    VALID.
 
 	Bridged indexes (any non-btree AM, or btree with
 	WITH(orioledb_index=false), or btree on a table with
@@ -177,6 +177,55 @@ class ConcurrentIndexTest(BaseTest):
 				node.stop()
 			except Exception:
 				pass
+
+	def test_cic_unique_nulls_not_distinct(self):
+		"""
+		NULLS NOT DISTINCT makes two NULL keys duplicates of each other,
+		not a NULL key a duplicate of its neighbour in the index.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_cic_nnd (
+				id int NOT NULL PRIMARY KEY,
+				a int,
+				b int
+			) USING orioledb;
+			INSERT INTO o_cic_nnd
+			SELECT g, g, g FROM generate_series(1, 100) g;
+			INSERT INTO o_cic_nnd VALUES (101, NULL, NULL), (102, 5, NULL),
+										 (103, NULL, 5);
+		""")
+		node.safe_psql("""
+			CREATE UNIQUE INDEX CONCURRENTLY o_cic_nnd_idx
+				ON o_cic_nnd (a, b) NULLS NOT DISTINCT;
+		""")
+		self.assertEqual(
+		    node.execute("""
+				SELECT indisvalid FROM pg_index
+				WHERE indexrelid = 'o_cic_nnd_idx'::regclass
+			""")[0][0], True)
+		with self.assertRaises(Exception) as e:
+			node.safe_psql("INSERT INTO o_cic_nnd VALUES (104, 5, NULL)")
+		self.assertIn('duplicate key value', str(e.exception))
+
+		node.safe_psql("""
+			DROP INDEX o_cic_nnd_idx;
+			INSERT INTO o_cic_nnd VALUES (104, 5, NULL);
+		""")
+		with self.assertRaises(Exception) as e:
+			node.safe_psql("""
+				CREATE UNIQUE INDEX CONCURRENTLY o_cic_nnd_idx
+					ON o_cic_nnd (a, b) NULLS NOT DISTINCT;
+			""")
+		self.assertIn('could not create unique index', str(e.exception))
+		node.safe_psql("DROP INDEX o_cic_nnd_idx")
+		node.safe_psql("""
+			CREATE UNIQUE INDEX CONCURRENTLY o_cic_nnd_idx
+				ON o_cic_nnd (a, b);
+		""")
+		node.stop()
 
 	def test_cic_unique_native_rejects_concurrent_dup(self):
 		"""

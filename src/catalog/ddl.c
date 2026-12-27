@@ -1811,10 +1811,10 @@ orioledb_utility_command(PlannedStmt *pstmt,
 				 * orioledb_index_validate_scan, which runs the build, drains
 				 * the spool under AccessExclusiveLock, flips state to VALID,
 				 * and emits WAL_REC_CIC_INDEX_VALID.  UNIQUE is enforced via
-				 * tuplesort during the build, and a post-drain index walk
-				 * that compares the unique-fields portion of adjacent leaf
-				 * tuples; a duplicate aborts CIC and leaves the OIndex in
-				 * BUILDING -- the user must DROP INDEX manually.
+				 * tuplesort during the build, and a post-drain check of the
+				 * keys the drain has inserted; a duplicate aborts CIC and
+				 * leaves the OIndex in BUILDING -- the user must DROP INDEX
+				 * manually.
 				 *
 				 * - *Bridged* (any non-btree AM, or btree with
 				 * WITH(orioledb_index=false), or btree on a table whose

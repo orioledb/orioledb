@@ -160,4 +160,11 @@ extern uint64 cic_spool_replay_into(struct OIndexDescr *idx,
 									OXid replayOxid,
 									CommitSeqNo replayCsn);
 
+/*
+ * Fail if a unique key the replayed spool has inserted is in the index more
+ * than once.  The build has checked the rows it read against each other, so
+ * this finds every duplicate the index is left with.
+ */
+extern void cic_spool_check_unique(struct OIndexDescr *idx);
+
 #endif							/* __CIC_SPOOL_H__ */

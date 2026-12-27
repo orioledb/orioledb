@@ -28,7 +28,7 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 	    everything committed so far; whatever a writer does now reaches
 	    the index only through the spool.
 	  - cic_before_flip: fires from o_define_index_concurrent_finish
-	    after drain + covering pass + unique walk, just before the
+	    after drain + covering pass + unique check, just before the
 	    OIndex.state flip to VALID.  AccessExclusive is held; DML is
 	    blocked, but tests can inspect the final pre-VALID tree state.
 
@@ -226,6 +226,98 @@ class ConcurrentIndexStopEventsTest(BaseTest):
 		self._assert_index_matches_heap('u_val_idx',
 		                                table='u',
 		                                columns='val, id')
+
+	def _duplicate_across_leaves(self, load_both):
+		"""
+		Makes the duplicate of a key that starts a leaf while the index
+		is built: it lands at the end of the leaf before it.  The drain
+		brings that leaf into memory, and the other one only if asked
+		to.  The check of the key has to find both entries.
+		"""
+		node = self.node
+		node.stop()
+		node.append_conf("orioledb.main_buffers = 8MB\n")
+		node.start()
+		node.safe_psql("""
+			CREATE TABLE q (
+				id int NOT NULL PRIMARY KEY,
+				uniq int NOT NULL
+			) USING orioledb;
+			INSERT INTO q SELECT g, g FROM generate_series(1001, 101000) g;
+			CREATE UNIQUE INDEX q_probe_idx ON q (uniq);
+		""")
+		with node.connect() as c:
+			c.execute("SET enable_seqscan = off")
+			c.execute("SELECT count(*) FROM q WHERE uniq = 50000")
+			structure = c.execute(
+			    "SELECT orioledb_tbl_structure('q'::regclass, 'ne', 1)")[0][0]
+		structure = structure[structure.index('Index q_probe_idx contents'):]
+		# The keys of the root are the first keys of leaves
+		firstKeys = re.findall(r"Item \d+: [^\n]*, key = \('(\d+)', '\d+'\)",
+		                       structure)
+		self.assertGreater(len(firstKeys), 2)
+		node.safe_psql("DROP INDEX q_probe_idx")
+
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE UNIQUE INDEX CONCURRENTLY q_uniq_idx ON q (uniq);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute(f"INSERT INTO q VALUES (1, {firstKeys[1]})")
+			if load_both:
+				# The next key is in the leaf the duplicated one starts
+				ctrl.execute(
+				    f"DELETE FROM q WHERE id = {int(firstKeys[1]) + 1}")
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			with self.assertRaises(Exception) as e:
+				thread.join()
+			conn.close()
+			ctrl.close()
+		self.assertIn('could not create unique index', str(e.exception))
+
+	def test_unique_validation_across_leaves(self):
+		self._duplicate_across_leaves(False)
+
+	def test_unique_validation_across_loaded_leaves(self):
+		self._duplicate_across_leaves(True)
+
+	def test_unique_duplicate_gone_by_drain(self):
+		"""
+		The writers do not check the keys of an index being built, so a
+		key can be in the table twice for a while.  What decides is the
+		index the drain leaves.
+		"""
+		node = self.node
+		ctrl = node.connect(autocommit=True)
+		self._arm(ctrl, 'cic_before_drain')
+		conn, thread, pid = self._start_cic(
+		    "CREATE UNIQUE INDEX CONCURRENTLY t_val_idx ON t (val);")
+		try:
+			wait_stopevent(node, pid)
+			ctrl.execute("INSERT INTO t VALUES (1001, 'v1')")
+			ctrl.execute("DELETE FROM t WHERE id = 1")
+			ctrl.execute("""
+				BEGIN;
+				INSERT INTO t VALUES (1002, 'v2');
+				DELETE FROM t WHERE id = 2;
+				COMMIT;
+			""")
+			with node.connect() as w:
+				w.execute("INSERT INTO t VALUES (1003, 'v3')")
+				w.rollback()
+		finally:
+			self._release(ctrl, 'cic_before_drain')
+			thread.join()
+			conn.close()
+			ctrl.close()
+
+		self.assertEqual(self._heap_count(), 100)
+		self._assert_index_matches_heap('t_val_idx', columns='val, id')
+		with self.assertRaises(Exception) as e:
+			node.safe_psql("INSERT INTO t VALUES (1004, 'v4')")
+		self.assertIn('duplicate key value', str(e.exception))
 
 	def test_spool_order_across_undo_chunks(self):
 		"""
