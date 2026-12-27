@@ -1924,3 +1924,63 @@ class IndexBridgingTest(BaseTest):
 		    node.execute("SELECT count(*) FROM o_uniq WHERE val = 10;")[0][0],
 		    1)
 		node.stop()
+
+	def test_bridging_switch_waits_for_writers(self):
+		"""
+		Switching index bridging rewrites the table.  ALTER TABLE SET and
+		RESET and CREATE INDEX CONCURRENTLY hold a lock that lets the writers
+		in.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
+		cases = (("", "ALTER TABLE o_test SET (index_bridging)"),
+		         ("WITH (index_bridging)",
+		          "ALTER TABLE o_test RESET (index_bridging)"),
+		         ("", "CREATE INDEX CONCURRENTLY o_test_tags ON o_test "
+		          "USING gin (tags)"))
+		for options, ddl in cases:
+			for finish in ("commit", "rollback"):
+				node.safe_psql(f"""
+					DROP TABLE IF EXISTS o_test;
+					CREATE TABLE o_test (
+						id int PRIMARY KEY,
+						tags int[]
+					) USING orioledb {options};
+					INSERT INTO o_test
+						SELECT g, ARRAY[g] FROM generate_series(1, 100) g;
+				""")
+				writer = node.connect()
+				writer.execute("INSERT INTO o_test VALUES (101, ARRAY[101])")
+				ddl_con = node.connect(autocommit=True)
+				pid = ddl_con.execute("SELECT pg_backend_pid()")[0][0]
+				t = ThreadQueryExecutor(ddl_con, ddl)
+				t.start()
+				for _ in range(600):
+					if node.execute(
+					    "SELECT count(*) FROM pg_locks "
+					    f"WHERE pid = {pid} AND NOT granted")[0][0]:
+						break
+					time.sleep(0.1)
+				else:
+					self.fail(f"{ddl} does not wait for a lock")
+				writer.execute("INSERT INTO o_test VALUES (102, ARRAY[102])")
+				writer.commit() if finish == "commit" else writer.rollback()
+				t.join()
+				writer.close()
+				ddl_con.close()
+				expected = [(101, ), (102, )] if finish == "commit" else []
+				self.assertEqual(
+				    node.execute(
+				        "SELECT id FROM o_test WHERE id > 100 ORDER BY id"),
+				    expected, f"{ddl}, {finish}")
+				if ddl.startswith("CREATE"):
+					with node.connect() as con:
+						con.execute("SET enable_seqscan = off")
+						query = ("SELECT id FROM o_test "
+						         "WHERE tags && ARRAY[101, 102]")
+						plan = con.execute(f"EXPLAIN (COSTS OFF) {query}")
+						self.assertIn("o_test_tags",
+						              " ".join(row[0] for row in plan))
+						self.assertEqual(sorted(con.execute(query)), expected)
+		node.stop()

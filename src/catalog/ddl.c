@@ -3323,6 +3323,13 @@ add_bridge_index(Relation tbl, OTable *o_table, bool manually, Oid amoid)
 		ReleaseSysCache(tuple);
 	}
 
+	/*
+	 * What a writer puts into the old trees after rebuild_indices() has read
+	 * them is lost.  CREATE INDEX CONCURRENTLY and ALTER TABLE SET come here
+	 * with a lock that lets the writers in.
+	 */
+	LockRelationOid(RelationGetRelid(tbl), ShareLock);
+
 	old_o_table = o_table;
 	o_table = o_tables_get(o_table->oids);
 	o_table->index_bridging = true;
@@ -3374,6 +3381,9 @@ drop_bridge_index(Relation tbl, OTable *o_table)
 	OTableDescr *descr;
 	OTableDescr *old_descr;
 	int			ix_num = InvalidIndexNumber;
+
+	/* As in add_bridge_index(): no writers during the rewrite. */
+	LockRelationOid(RelationGetRelid(tbl), ShareLock);
 
 	old_o_table = o_table;
 	o_table = o_tables_get(o_table->oids);
