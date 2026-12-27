@@ -2961,6 +2961,7 @@ evict_btree(BTreeDescr *desc, uint32 checkpoint_number)
 	bool		was_dirty;
 	uint32		chkpNum = 0;
 	bool		notModified;
+	bool		storeEvictedData;
 	bool		hasMetaLock = LWLockHeldByMe(&checkpoint_state->oTablesMetaLock);
 	SharedRootInfoKey evict_key;
 	int			evict_lockNo;
@@ -3187,8 +3188,31 @@ evict_btree(BTreeDescr *desc, uint32 checkpoint_number)
 	 * system trees (they are not cleaned up on eviction), causing assertion
 	 * failures in free_extent().
 	 */
-	if (desc->storageType != BTreeStoragePersistence || !notModified ||
-		OCompressIsValid(desc->compress))
+	storeEvictedData = desc->storageType != BTreeStoragePersistence ||
+		!notModified || OCompressIsValid(desc->compress);
+
+	/*
+	 * Nor can the *.map file of a checkpoint that is still running stand in
+	 * for the evicted data.  Its free list is the one the tree has once that
+	 * checkpoint is complete: it names the blocks the checkpoint relocated
+	 * pages from, which the previous checkpoint's image keeps until then.  A
+	 * tree reloaded from it would write over them, and the checkpoint would
+	 * punch them out of the file on completion.
+	 */
+	if (!storeEvictedData)
+	{
+		bool		found;
+		uint32		mapChkpNum;
+
+		mapChkpNum = o_get_latest_chkp_num(desc->oids.datoid,
+										   desc->oids.relnode,
+										   desc->oids.spcoid,
+										   PG_UINT32_MAX, &found);
+		if (found && mapChkpNum > checkpoint_state->lastCheckpointNumber)
+			storeEvictedData = true;
+	}
+
+	if (storeEvictedData)
 		insert_evicted_data(&evicted_tree_data);
 
 	elog(DEBUG1, "evict_btree: (%u, %u) chkpNum=%u notModified=%d",

@@ -385,6 +385,70 @@ class EvictionTest(BaseTest):
 		    [0])
 		node.stop()
 
+	def test_eviction_reload_under_checkpoint(self):
+		"""
+		A tree reloaded under the checkpoint that wrote its map file leaves
+		alone the blocks that checkpoint has freed.
+
+		The checkpoint moves the pages it writes, and lists the blocks they
+		leave in the tree's new *.map file.  The previous checkpoint's image
+		lives there until this one completes; then the blocks are free, and
+		their holes are punched.  Evicting an unmodified tree used to leave
+		nothing but that map file to reload from, also while its checkpoint
+		was still at work on other trees.
+		"""
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
+		    "orioledb.enable_stopevents = true\n"
+		    "checkpoint_timeout = 1h\n"
+		    "autovacuum = off\n")
+		node.start()
+		self._victim_and_churn(node)
+		# The victim is modified, so that the checkpoint moves its page and
+		# writes a map file; the churn table, so that the checkpoint does not
+		# pass it by.
+		node.safe_psql("UPDATE o_victim SET v = repeat('u', 100);\n"
+		               "UPDATE o_churn SET v = v || 'x' WHERE id = 1;")
+
+		ctrl = node.connect()
+		# The checkpointer holds a tree until it starts walking the next one.
+		ctrl.execute("SELECT pg_stopevent_set('checkpoint_step',"
+		             " '$.treeName == \"o_churn_pkey\"');")
+		chkp = Thread(target=lambda: node.safe_psql('CHECKPOINT;'))
+		chkp.start()
+		try:
+			self.assertTrue(self._wait_parked(ctrl, 'checkpoint_step', []),
+			                "checkpointer never reached o_churn")
+
+			# Not modified since its map file was written.
+			self.assertTrue(
+			    self._press_until(node,
+			                      lambda: not self._victim_resident(node),
+			                      120), "o_victim stayed loaded")
+			node.safe_psql("UPDATE o_victim SET v = repeat('w', 100);")
+			# This eviction moves the page to a free block.
+			self.assertTrue(
+			    self._press_until(node,
+			                      lambda: not self._victim_resident(node),
+			                      120), "o_victim stayed loaded")
+		finally:
+			ctrl.execute("SELECT pg_stopevent_reset('checkpoint_step');")
+			chkp.join(timeout=self.PARK_TIMEOUT)
+			ctrl.close()
+
+		# The checkpointer loads the tree to punch the holes, and a page in
+		# memory hides what happened to its block.
+		node.stop()
+		node.start()
+		self.assertEqual(
+		    node.execute("SELECT count(*), min(v), max(v) FROM o_victim"
+		                 " WHERE id > 0;")[0], (20, 'w' * 100, 'w' * 100))
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_victim'::regclass);")[0]
+		    [0])
+		node.stop()
+
 	def _park_victim_eviction(self, node, ctrl):
 		"""Press the pool until an eviction of the victim's root parks."""
 		ctrl.execute("SELECT pg_stopevent_set('after_tree_root_page_write',"
