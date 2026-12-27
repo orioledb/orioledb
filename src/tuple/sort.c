@@ -30,6 +30,8 @@ typedef struct
 	TupleDesc	tupDesc;
 	OIndexDescr *id;
 	bool		enforceUnique;
+	/* Leading sort keys covered by the uniqueness check. */
+	int			nUniqueKeys;
 } OIndexBuildSortArg;
 
 static void
@@ -53,6 +55,26 @@ read_o_tuple(void *ptr)
 	tup.data = p;
 
 	return tup;
+}
+
+/*
+ * Complain about two tuples whose unique keys are equal, unless NULLs make
+ * them distinct.
+ *
+ * It is sufficient to make the test in the comparator, because if two tuples
+ * are equal they *must* get compared at some stage of the sort --- otherwise
+ * the sort algorithm wouldn't have checked whether one must appear before the
+ * other.
+ */
+static inline void
+check_unique_violation(OIndexBuildSortArg *arg, bool equal_hasnull)
+{
+	if (arg->enforceUnique && !(!arg->id->nulls_not_distinct && equal_hasnull))
+		ereport(ERROR,
+				(errcode(ERRCODE_UNIQUE_VIOLATION),
+				 errmsg("could not create unique index \"%s\"",
+						arg->id->name.data),
+				 errdetail("Duplicate keys exist.")));
 }
 
 static int
@@ -107,6 +129,13 @@ comparetup_orioledb_index(const SortTuple *a, const SortTuple *b, Tuplesortstate
 	sortKey++;
 	for (nkey = 1; nkey < base->nKeys; nkey++, sortKey++)
 	{
+		/*
+		 * The remaining keys only order the tuples the uniqueness check let
+		 * through: the tree compares them too, so the build has to as well.
+		 */
+		if (nkey == arg->nUniqueKeys)
+			check_unique_violation(arg, equal_hasnull);
+
 		if (!OIgnoreColumn(arg->id, nkey))
 		{
 			attno = sortKey->ssup_attno;
@@ -126,25 +155,8 @@ comparetup_orioledb_index(const SortTuple *a, const SortTuple *b, Tuplesortstate
 		}
 	}
 
-	/* FIXME: all orioledb indexes should be unique */
-
-	/*
-	 * If btree has asked us to enforce uniqueness, complain if two equal
-	 * tuples are detected (unless there was at least one NULL field).
-	 *
-	 * It is sufficient to make the test here, because if two tuples are equal
-	 * they *must* get compared at some stage of the sort --- otherwise the
-	 * sort algorithm wouldn't have checked whether one must appear before the
-	 * other.
-	 */
-	if (arg->enforceUnique && !(!arg->id->nulls_not_distinct && equal_hasnull))
-	{
-		ereport(ERROR,
-				(errcode(ERRCODE_UNIQUE_VIOLATION),
-				 errmsg("could not create unique index \"%s\"",
-						arg->id->name.data),
-				 errdetail("Duplicate keys exist.")));
-	}
+	if (base->nKeys <= arg->nUniqueKeys)
+		check_unique_violation(arg, equal_hasnull);
 
 	return 0;
 }
@@ -229,19 +241,15 @@ tuplesort_begin_orioledb_index(OIndexDescr *idx,
 	TuplesortPublic *base = TuplesortstateGetPublic(state);
 	MemoryContext oldcontext;
 	OIndexBuildSortArg *arg;
-	int			sort_fields;
+	int			sort_fields = idx->nFields;
 	int			i;
-
-	if (idx->unique)
-		sort_fields = idx->nKeyFields;
-	else
-		sort_fields = idx->nFields;
 
 	oldcontext = MemoryContextSwitchTo(base->maincontext);
 	arg = (OIndexBuildSortArg *) palloc0(sizeof(OIndexBuildSortArg));
 	arg->id = idx;
 	arg->tupDesc = idx->leafTupdesc;
 	arg->enforceUnique = idx->unique;
+	arg->nUniqueKeys = idx->nUniqueFields;
 
 	base->sortKeys = (SortSupport) palloc0(sort_fields *
 										   sizeof(SortSupportData));
@@ -300,6 +308,7 @@ tuplesort_begin_orioledb_toast(OIndexDescr *toast,
 	arg->id = primary;
 	arg->tupDesc = toast->leafTupdesc;
 	arg->enforceUnique = true;
+	arg->nUniqueKeys = key_fields + TOAST_NON_LEAF_FIELDS_NUM;
 
 	base->sortKeys = (SortSupport)
 		palloc0((key_fields + TOAST_NON_LEAF_FIELDS_NUM) *

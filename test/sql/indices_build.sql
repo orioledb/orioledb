@@ -806,6 +806,23 @@ SELECT relname, reltuples FROM pg_class
 SELECT orioledb_tbl_check('o_indices_many'::regclass, true);
 DROP TABLE o_indices_many;
 
+-- The uniqueness check treats rows with a NULL key as distinct, but the
+-- build still has to order them by the primary key, as the tree does
+CREATE TABLE o_unique_nulls_build (id int PRIMARY KEY, v int) USING orioledb;
+INSERT INTO o_unique_nulls_build
+	SELECT i, CASE WHEN i % 3 = 0 THEN NULL ELSE i END
+	FROM generate_series(1, 300) i;
+CREATE UNIQUE INDEX o_unique_nulls_build_v ON o_unique_nulls_build (v);
+UPDATE o_unique_nulls_build SET v = -id WHERE id IN (3, 9, 126);
+DELETE FROM o_unique_nulls_build WHERE id IN (6, 12);
+SET enable_seqscan = off;
+EXPLAIN (COSTS off)
+	SELECT count(*) FROM o_unique_nulls_build WHERE v IS NULL;
+SELECT count(*) FROM o_unique_nulls_build WHERE v IS NULL;
+RESET enable_seqscan;
+SELECT orioledb_tbl_check('o_unique_nulls_build'::regclass);
+DROP TABLE o_unique_nulls_build;
+
 -- Parallel bridged index build must not leak BTreeSeqScans
 SET min_parallel_table_scan_size = 0;
 CREATE TABLE t_bridge_parallel (i int) USING orioledb
