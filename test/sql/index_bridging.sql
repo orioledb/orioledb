@@ -1327,6 +1327,23 @@ SELECT count(*), sum(a * 1000 + b) FROM o_bridge_pk2
 	WHERE tags @> ARRAY[3] OR (a, b) IN ((0, 5), (7, 10), (20, 40), (39, 49));
 DROP TABLE o_bridge_pk2;
 
+-- BRIN returns lossy pages. Both primary keys require fixed-width bitmaps.
+CREATE TABLE o_bridge_brin_pk2 (a int, b int, v int, PRIMARY KEY (a, b)) USING orioledb;
+INSERT INTO o_bridge_brin_pk2 VALUES (1, 1, 1);
+CREATE INDEX ON o_bridge_brin_pk2 USING brin (v);
+
+CREATE TABLE o_bridge_brin_uuid (id uuid PRIMARY KEY, v int) USING orioledb;
+INSERT INTO o_bridge_brin_uuid VALUES ('00000000-0000-0000-0000-000000000001', 1);
+CREATE INDEX ON o_bridge_brin_uuid USING brin (v);
+
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_brin_pk2 WHERE v = 1;
+SELECT * FROM o_bridge_brin_pk2 WHERE v = 1;
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_brin_uuid WHERE v = 1;
+SELECT * FROM o_bridge_brin_uuid WHERE v = 1;
+RESET enable_seqscan;
+DROP TABLE o_bridge_brin_pk2, o_bridge_brin_uuid;
+
 -- a bitmap qual pairing a bridged index with a native secondary one: the key
 -- bitmap of the native arm turns into bridge pointers for the bridged arm's
 -- TIDBitmap, with a composite primary key too
