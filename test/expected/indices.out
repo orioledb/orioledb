@@ -100,7 +100,7 @@ CREATE TABLE o_test51
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(value)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test51'::regclass);
               orioledb_tbl_indices              
 ------------------------------------------------
@@ -179,7 +179,7 @@ CREATE TABLE o_test52
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(key, value)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test52'::regclass);
               orioledb_tbl_indices              
 ------------------------------------------------
@@ -259,7 +259,7 @@ CREATE TABLE o_test53
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(key)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test53'::regclass);
               orioledb_tbl_indices              
 ------------------------------------------------
