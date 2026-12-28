@@ -2,6 +2,8 @@
 # coding: utf-8
 
 import os
+import re
+import signal
 import unittest
 import testgres
 import logging
@@ -108,6 +110,86 @@ class RecoveryWorkerTest(BaseTest):
 		with open(node.pg_log_file) as f:
 			self.assertIn('WARNING:  unable to start recovery workers',
 			              f.read())
+
+	def recovery_worker_pids(self, node):
+		"""
+		Pids of the recovery workers of the node by worker number, as the
+		workers logged them at start.
+		"""
+		pids = {}
+		with open(node.pg_log_file) as f:
+			for match in re.finditer(
+			    r'\[(\d+)\] LOG:  orioledb recovery worker (\d+) started',
+			    f.read()):
+				pids[int(match.group(2))] = int(match.group(1))
+		return pids
+
+	def test_standby_stops_when_worker_exits(self):
+		"""
+		A recovery worker of a standby exits with an error while the startup
+		process waits for WAL and has nothing to send.  The standby must
+		stop, not go on without the worker.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.recovery_pool_size = 3\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (id int PRIMARY KEY) USING orioledb;
+			INSERT INTO o_test SELECT generate_series(1, 100);
+		""")
+		replica = self.getReplica()
+		replica.start()
+		self.catchup_orioledb(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test")[0][0], 100)
+
+		pids = self.recovery_worker_pids(replica)
+		self.assertIn(1, pids)
+
+		# The primary stays idle from here on
+		os.kill(pids[1], signal.SIGTERM)
+
+		deadline = time.time() + 120
+		while (replica.status() == NodeStatus.Running
+		       and time.time() < deadline):
+			time.sleep(0.1)
+		self.assertNotEqual(replica.status(), NodeStatus.Running,
+		                    "the standby goes on without a recovery worker")
+		with open(replica.pg_log_file) as f:
+			log = f.read()
+		self.assertIn("FATAL:  orioledb recovery worker 1 exited unexpectedly",
+		              log)
+
+	def test_standby_shutdown_does_not_blame_workers(self):
+		"""
+		A shutdown stops the recovery workers along with the startup process.
+		That is not a worker failure.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf',
+		                 "orioledb.recovery_pool_size = 3\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (id int PRIMARY KEY) USING orioledb;
+		""")
+		replica = self.getReplica()
+		replica.start()
+		for i in range(5):
+			node.safe_psql(
+			    f"INSERT INTO o_test SELECT generate_series({i * 100 + 1}, "
+			    f"{i * 100 + 100});")
+			self.catchup_orioledb(replica)
+			replica.stop(['-m', 'fast'] if i % 2 == 0 else ['-m', 'smart'])
+			replica.start()
+		self.catchup_orioledb(replica)
+		self.assertEqual(
+		    replica.execute("SELECT count(*) FROM o_test")[0][0], 500)
+		replica.stop()
+		with open(replica.pg_log_file) as f:
+			self.assertNotIn("exited unexpectedly", f.read())
 
 	def wait_recovery_breakpoint(self, block_pid):
 		recovery_pid = None
