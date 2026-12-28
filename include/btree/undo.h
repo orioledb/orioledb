@@ -245,7 +245,8 @@ StaticAssertDecl(MAXALIGN(sizeof(UndoPageImageHeader)) ==
 
 extern bool page_item_rollback(BTreeDescr *desc, Page p, BTreePageItemLocator *locator,
 							   bool loop, BTreeLeafTuphdr *non_lock_tuphdr_ptr,
-							   UndoLocation nonLockUndoLocation);
+							   UndoLocation nonLockUndoLocation,
+							   LocationIndex *roomNeeded);
 extern UndoLocation make_undo_record(BTreeDescr *desc, OTuple tuple,
 									 bool is_tuple,
 									 BTreeOperationType action,
