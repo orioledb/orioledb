@@ -349,6 +349,150 @@ class ParallelBitmapScanTest(BaseTest):
 			ctrl_con.close()
 			dml_con.close()
 
+	def test_bitmap_scan_redescent_into_merged_leaf(self):
+		"""Merge the leaf the walk has finished into the next one.
+
+		The scan parks before the on-demand read of the next chunk, with the
+		previous downlink's leaf already returned.  A checkpoint then merges
+		the sparse leaves, so the chunk read fails and the walk descends
+		again by the key it stopped at -- into a leaf that now begins with
+		the rows of the one it has finished.
+		"""
+		node = self.node
+		node.safe_psql(
+		    'postgres', """
+			CREATE TABLE o_sparse (id int8 NOT NULL, val int8 NOT NULL,
+				PRIMARY KEY (id)) USING orioledb
+				WITH (index_bridging, fillfactor = 10);
+			INSERT INTO o_sparse SELECT i, i % 1000
+				FROM generate_series(1, 6000) i;
+			CREATE INDEX o_sparse_val ON o_sparse USING btree (val)
+				WITH (orioledb_index = off);
+			ANALYZE o_sparse;
+		""")
+		sql = "SELECT id FROM o_sparse WHERE val < 900"
+		reference = sorted(r[0] for r in node.execute('postgres', sql))
+		self.assertEqual(len(reference), 5400)
+
+		scan_con = node.connect()
+		ctrl_con = node.connect()
+		try:
+			scan_con.execute("SET orioledb.enable_stopevents = true;")
+			for g in ("SET enable_seqscan = off;",
+			          "SET enable_indexscan = off;",
+			          "SET enable_indexonlyscan = off;",
+			          "SET max_parallel_workers_per_gather = 0;"):
+				scan_con.execute(g)
+			scan_pid = scan_con.pid
+
+			ctrl_con.execute(
+			    "SELECT pg_stopevent_set('seq_scan_int_next_key',\n"
+			    "'$.treeName == \"o_sparse_pkey\" && $.isPartial == true"
+			    " && $.firstPass == false && $.lastInChunk == true"
+			    " && $.nextChunkLoaded == false');")
+			ctrl_con.commit()
+
+			scan = ThreadQueryExecutor(scan_con, sql)
+			scan.start()
+			try:
+				deadline = time.time() + 30
+				while not node.execute(
+				    "SELECT EXISTS(SELECT 1 FROM pg_stopevents() se"
+				    f" WHERE se.waiter_pids @> ARRAY[{scan_pid}])")[0][0]:
+					self.assertLess(time.time(), deadline,
+					                "the scan never parked")
+					time.sleep(0.01)
+				node.safe_psql('postgres', "CHECKPOINT;")
+			finally:
+				ctrl_con.execute(
+				    "SELECT pg_stopevent_reset('seq_scan_int_next_key');")
+
+			self.assertEqual(sorted(r[0] for r in scan.join()), reference)
+		finally:
+			scan_con.close()
+			ctrl_con.close()
+
+	def test_bitmap_scan_redescent_low_key(self):
+		"""Evict the leaf a descent by key has landed on.
+
+		The inserts make the chunk read fail, so the walk descends again and
+		lands in the middle of the internal page.  Evicting the leaf under
+		the landed downlink before it is read sends the scan to an iterator
+		over that downlink's key range, which must begin at the downlink's
+		own key, not at the page's.
+		"""
+		node = self.node
+		node.safe_psql(
+		    'postgres', f"""
+			CREATE TABLE o_lokey (id int8 NOT NULL, val int8 NOT NULL,
+				PRIMARY KEY (id)) USING orioledb;
+			INSERT INTO o_lokey SELECT i * 10, i % 1000
+				FROM generate_series(1, {NROWS}) i;
+			CREATE INDEX o_lokey_val ON o_lokey (val);
+			ANALYZE o_lokey;
+		""")
+		sql = "SELECT id FROM o_lokey WHERE val < 900"
+		reference = sorted(r[0] for r in node.execute('postgres', sql))
+		self.assertEqual(len(reference), NROWS // 10 * 9)
+
+		scan_con = node.connect()
+		ctrl_con = node.connect()
+		dml_con = node.connect()
+		try:
+			scan_con.execute("SET orioledb.enable_stopevents = true;")
+			for g in ("SET enable_seqscan = off;",
+			          "SET enable_indexscan = off;",
+			          "SET enable_indexonlyscan = off;",
+			          "SET max_parallel_workers_per_gather = 0;"):
+				scan_con.execute(g)
+			scan_pid = scan_con.pid
+
+			def wait_parked(event):
+				deadline = time.time() + 30
+				while not node.execute(
+				    "SELECT EXISTS(SELECT 1 FROM pg_stopevents() se"
+				    f" WHERE se.stopevent = '{event}'"
+				    f" AND se.waiter_pids @> ARRAY[{scan_pid}])")[0][0]:
+					self.assertLess(time.time(), deadline,
+					                "the scan never parked")
+					time.sleep(0.01)
+
+			ctrl_con.execute(
+			    "SELECT pg_stopevent_set('seq_scan_int_next_key',\n"
+			    "'$.treeName == \"o_lokey_pkey\" && $.isPartial == true"
+			    " && $.firstPass == false && $.lastInChunk == true"
+			    " && $.nextChunkLoaded == false');")
+			ctrl_con.commit()
+
+			scan = ThreadQueryExecutor(scan_con, sql)
+			scan.start()
+			try:
+				wait_parked('seq_scan_int_next_key')
+				dml_con.execute("INSERT INTO o_lokey SELECT i * 10 + 5, 950 "
+				                f"FROM generate_series(1, {NROWS}) i;")
+				dml_con.commit()
+				ctrl_con.execute(
+				    "SELECT pg_stopevent_set('step_down',\n"
+				    "'$.treeName == \"o_lokey_pkey\" && $.level == 1');")
+				ctrl_con.execute(
+				    "SELECT pg_stopevent_reset('seq_scan_int_next_key');")
+				ctrl_con.commit()
+				wait_parked('step_down')
+				node.safe_psql(
+				    'postgres',
+				    "SELECT orioledb_evict_pages('o_lokey'::regclass::oid, 0);"
+				)
+			finally:
+				ctrl_con.execute(
+				    "SELECT pg_stopevent_reset('seq_scan_int_next_key');")
+				ctrl_con.execute("SELECT pg_stopevent_reset('step_down');")
+
+			self.assertEqual(sorted(r[0] for r in scan.join()), reference)
+		finally:
+			scan_con.close()
+			ctrl_con.close()
+			dml_con.close()
+
 	# Two parallel bitmap scans parked at once; cross DML lands while both are
 	# parked, then both are released together.
 	def test_two_concurrent_bitmaps(self):
