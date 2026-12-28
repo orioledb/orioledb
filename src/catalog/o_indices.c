@@ -1799,22 +1799,35 @@ o_index_fill_descr(OIndexDescr *descr, OIndex *oIndex, void *o_table_source, OTa
 			cache_scan_tupdesc_and_slot(descr, oIndex);
 	}
 
-	o_set_syscache_hooks();
-	descr->predicate_state = ExecInitQual(descr->predicate, NULL);
-	o_index_expr_redirect_sql_funcs(descr->predicate_state);
+	descr->predicate_state = NULL;
 	descr->expressions_state = NIL;
-	foreach(lc, descr->expressions)
+
+	/*
+	 * In a transaction the lookups below go to the catalog of our database.
+	 * It does not describe the functions of an index of another one, which we
+	 * can meet when a page of it is the one to evict.  Reading and writing
+	 * pages takes no expression, and nothing else can be done to such an
+	 * index from here.
+	 */
+	if (!IsTransactionState() ||
+		oIndex->tableOids.datoid == MyDatabaseId)
 	{
-		Expr	   *node = (Expr *) lfirst(lc);
-		ExprState  *expr_state;
+		o_set_syscache_hooks();
+		descr->predicate_state = ExecInitQual(descr->predicate, NULL);
+		o_index_expr_redirect_sql_funcs(descr->predicate_state);
+		foreach(lc, descr->expressions)
+		{
+			Expr	   *node = (Expr *) lfirst(lc);
+			ExprState  *expr_state;
 
-		expr_state = ExecInitExpr(node, NULL);
-		o_index_expr_redirect_sql_funcs(expr_state);
+			expr_state = ExecInitExpr(node, NULL);
+			o_index_expr_redirect_sql_funcs(expr_state);
 
-		descr->expressions_state = lappend(descr->expressions_state,
-										   expr_state);
+			descr->expressions_state = lappend(descr->expressions_state,
+											   expr_state);
+		}
+		o_unset_syscache_hooks();
 	}
-	o_unset_syscache_hooks();
 	if (oIndex->indexType == oIndexPrimary)
 	{
 		descr->pk_tbl_field_map = palloc0(sizeof(AttrNumberMap) * descr->nFields);
