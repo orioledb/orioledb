@@ -116,6 +116,7 @@ struct BTreeIterator
 	 */
 	OInMemoryBlkno endPageBlkno;
 	uint32		endPageChangeCount;
+	uint64		endPageState;
 	void	   *endPageKey;
 	BTreeKeyType endPageKeyKind;
 	bool		endPageIsIncluded;
@@ -2353,6 +2354,7 @@ iterator_end_may_be_on_page(BTreeIterator *it, BtreeIterationEnd *end)
 {
 	OBTreeFindPageContext *context = &it->context;
 	OBtreePageFindItem *item = &context->items[context->index];
+	uint64		state;
 
 	/*
 	 * A partial leaf may not have its hikeys loaded, and if loading them
@@ -2377,12 +2379,21 @@ iterator_end_may_be_on_page(BTreeIterator *it, BtreeIterationEnd *end)
 		return true;
 
 	/*
+	 * A merge with the right sibling moves the hikey of a leaf and leaves its
+	 * block and change count as they were.  Only the state the image was
+	 * copied at tells the two contents apart.
+	 */
+	state = pg_atomic_read_u64(&O_PAGE_HEADER(context->img)->state) &
+		PAGE_STATE_CHANGE_COUNT_MASK;
+
+	/*
 	 * Recompute on another leaf, a changed page, or another end bound.
 	 * o_btree_iterator_advance() also invalidates the cache.
 	 */
 	if (!it->endPageValid ||
 		it->endPageBlkno != item->blkno ||
 		it->endPageChangeCount != item->pageChangeCount ||
+		it->endPageState != state ||
 		it->endPageKey != end->key ||
 		it->endPageKeyKind != end->keyKind ||
 		it->endPageIsIncluded != end->isIncluded)
@@ -2391,6 +2402,7 @@ iterator_end_may_be_on_page(BTreeIterator *it, BtreeIterationEnd *end)
 										  get_lokey_if_exists(it), end);
 		it->endPageBlkno = item->blkno;
 		it->endPageChangeCount = item->pageChangeCount;
+		it->endPageState = state;
 		it->endPageKey = end->key;
 		it->endPageKeyKind = end->keyKind;
 		it->endPageIsIncluded = end->isIncluded;

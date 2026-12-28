@@ -915,6 +915,52 @@ class MergeTest(BaseTest):
 		chk_con.close()
 		ctl.close()
 
+	def test_merge_under_range_scan_end_bound(self):
+		"""
+		A range scan decides once per leaf whether its end bound may fall on
+		that leaf.  A merge with the right sibling brings keys past the bound
+		into the leaf, and the scan must not return them.
+		"""
+		node = self.node
+		table = 'o_merge_bound'
+		node.safe_psql(
+		    'postgres', f"CREATE TABLE {table} ("
+		    "    id int NOT NULL,"
+		    "    payload text NOT NULL,"
+		    "    PRIMARY KEY (id)"
+		    ") USING orioledb WITH (fillfactor = 10);"
+		    f"INSERT INTO {table} "
+		    "(SELECT id, repeat('x', 100) FROM generate_series(1, 3000) id);")
+		leaves = (f"SELECT count FROM orioledb_tree_stat('{table}'::regclass) "
+		          "WHERE level = 0;")
+		leaves_before = node.execute(leaves)[0][0]
+
+		con = node.connect()
+		con.begin()
+		con.execute("SET LOCAL enable_seqscan = off;")
+		con.execute("SET LOCAL enable_bitmapscan = off;")
+		# Which leaves survive the merges isn't known in advance, so stop a
+		# scan after every row of a few adjacent leaves.  The bound is 8 rows
+		# further, on one of the next leaves.
+		stops = range(104, 122)
+		rows = {}
+		for stop in stops:
+			con.execute(f"DECLARE c{stop} CURSOR FOR SELECT id FROM {table} "
+			            f"WHERE id BETWEEN 1 AND {stop + 8} ORDER BY id;")
+			rows[stop] = con.execute(f"FETCH {stop} FROM c{stop};")
+
+		# the sparse leaves are merged with no undo image: the scans go on
+		# reading the pages as they are now
+		node.execute("CHECKPOINT;")
+		self.assertLess(node.execute(leaves)[0][0], leaves_before)
+
+		for stop in stops:
+			rows[stop] += con.execute(f"FETCH ALL FROM c{stop};")
+			self.assertEqual([row[0] for row in rows[stop]],
+			                 list(range(1, stop + 9)))
+		con.commit()
+		con.close()
+
 	def test_non_concurrent_merge(self):
 		node = self.node
 		node.execute("INSERT INTO o_merge"
