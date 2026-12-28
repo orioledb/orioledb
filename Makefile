@@ -173,6 +173,7 @@ REGRESSCHECKS = btree_sys_check \
 REGRESSCHECKS_PART_1 = indices_build parallel_scan database
 REGRESSCHECKS_PART_2 = $(filter-out $(REGRESSCHECKS_PART_1),$(REGRESSCHECKS))
 ISOLATIONCHECKS = bitmap_hist_scan \
+				  bitmap_hist_jump \
 				  bitmap_for_update_epq \
 				  bridge_index \
 				  btree_iterate \

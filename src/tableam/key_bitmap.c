@@ -27,6 +27,8 @@
 
 #include "tableam/bitmap_scan.h"
 
+#include "port/pg_bitutils.h"
+#include "port/pg_bswap.h"
 #include "utils/memutils.h"
 
 #define OKBM_CHUNK_BITS		10
@@ -96,6 +98,21 @@ struct OKeyBitmap
 	bool		finalized;
 
 	/*
+	 * Chunks arrive in ascending order from a scan of one index, so
+	 * o_keybitmap_insert() first appends them to chunks[]/payloads[]
+	 * directly, which keeps the arrays final (finalized) without the radix
+	 * tree.  The tree is built from the arrays only when something else needs
+	 * it: an out-of-order key or a set operation (okbm_ensure_tree()).
+	 */
+	bool		ordered;
+
+	/*
+	 * Where the last okbm_lower_bound() ended.  Ordered seeks come with
+	 * growing keys, so the next one usually lands a few chunks further.
+	 */
+	int			seekHint;
+
+	/*
 	 * A shared (read-only) bitmap attached over a serialized buffer: chunks/
 	 * payloads/fkeys point into that buffer, tree/ftree are NULL and
 	 * finalized is true.  o_keybitmap_free() must not free the buffer-backed
@@ -105,6 +122,7 @@ struct OKeyBitmap
 };
 
 static void okbm_finalize(OKeyBitmap *bm);
+static void okbm_ensure_tree(OKeyBitmap *bm);
 static int	okbm_lower_bound(OKeyBitmap *bm, uint64 target);
 static int	okbmf_lower_bound(OKeyBitmap *bm, const uint8 *target);
 
@@ -114,30 +132,75 @@ static int	okbmf_lower_bound(OKeyBitmap *bm, const uint8 *target);
 static int
 find_next_offset(const uint8 *bitmap, int minOffset)
 {
-	int			i;
-	uint8		mask;
+	int			i = minOffset >> 3;
+	uint64		word;
 
-	i = minOffset >> 3;
-	mask = 0xFF << (minOffset & 7);
-	while (i < OKBM_BITMAP_BYTES)
+	if (i >= OKBM_BITMAP_BYTES)
+		return -1;
+
+	/* the partial first byte */
+	word = bitmap[i] & (0xFF << (minOffset & 7));
+	if (word)
+		return (i << 3) + pg_rightmost_one_pos32((uint32) word);
+	i++;
+
+	/* whole words; keys are looked up one by one, so most chunks are sparse */
+	for (; i < OKBM_BITMAP_BYTES; i += 8)
 	{
-		mask &= bitmap[i];
-		if (mask)
-		{
-			int			result;
+		int			j;
 
-			result = i << 3;
-			while (!(mask & 1))
+		if (i + 8 <= OKBM_BITMAP_BYTES)
+		{
+			memcpy(&word, bitmap + i, 8);
+			if (word)
 			{
-				result++;
-				mask >>= 1;
+#ifdef WORDS_BIGENDIAN
+				word = pg_bswap64(word);
+#endif
+				return (i << 3) + pg_rightmost_one_pos64(word);
 			}
-			return result;
+			continue;
 		}
-		mask = 0xFF;
-		i++;
+		for (j = i; j < OKBM_BITMAP_BYTES; j++)
+			if (bitmap[j])
+				return (j << 3) + pg_rightmost_one_pos32(bitmap[j]);
 	}
 	return -1;
+}
+
+/* Make room for one more chunk in chunks[] and payloads[]. */
+static void
+okbm_grow_chunks(OKeyBitmap *bm)
+{
+	bm->chunksCapacity = bm->chunksCapacity ? bm->chunksCapacity * 2 : 64;
+	if (bm->chunks == NULL)
+	{
+		bm->chunks = MemoryContextAlloc(bm->cxt,
+										sizeof(uint64) * bm->chunksCapacity);
+		bm->payloads = MemoryContextAlloc(bm->cxt,
+										  sizeof(OKeyBitmapChunk) * bm->chunksCapacity);
+	}
+	else
+	{
+		bm->chunks = repalloc(bm->chunks,
+							  sizeof(uint64) * bm->chunksCapacity);
+		bm->payloads = repalloc(bm->payloads,
+								sizeof(OKeyBitmapChunk) * bm->chunksCapacity);
+	}
+}
+
+/* Leave the ordered mode: the radix tree gets the chunks appended so far. */
+static void
+okbm_ensure_tree(OKeyBitmap *bm)
+{
+	int			i;
+
+	if (!bm->ordered)
+		return;
+	for (i = 0; i < bm->nchunks; i++)
+		(void) okbm_set(bm->tree, bm->chunks[i], &bm->payloads[i]);
+	bm->ordered = false;
+	bm->finalized = false;
 }
 
 OKeyBitmap *
@@ -159,6 +222,7 @@ o_keybitmap_create(void)
 	bm->treeCxt = AllocSetContextCreate(bm->cxt, "o_keybitmap radix tree",
 										ALLOCSET_SMALL_SIZES);
 	bm->fixed = false;
+	bm->ordered = true;
 	bm->tree = okbm_create(bm->treeCxt);
 	bm->ftree = NULL;
 	bm->chunks = NULL;
@@ -284,8 +348,29 @@ o_keybitmap_insert(OKeyBitmap *bm, uint64 value)
 {
 	uint64		chunk = value >> OKBM_CHUNK_BITS;
 	int			offset = value & OKBM_LOW_MASK;
-	OKeyBitmapChunk *entry = okbm_find(bm->tree, chunk);
+	OKeyBitmapChunk *entry;
 
+	if (bm->ordered)
+	{
+		if (bm->nchunks > 0 && bm->chunks[bm->nchunks - 1] == chunk)
+		{
+			bm->payloads[bm->nchunks - 1].bitmap[offset >> 3] |= (1 << (offset & 7));
+			return;
+		}
+		if (bm->nchunks == 0 || bm->chunks[bm->nchunks - 1] < chunk)
+		{
+			if (bm->nchunks >= bm->chunksCapacity)
+				okbm_grow_chunks(bm);
+			bm->chunks[bm->nchunks] = chunk;
+			memset(&bm->payloads[bm->nchunks], 0, sizeof(OKeyBitmapChunk));
+			bm->payloads[bm->nchunks].bitmap[offset >> 3] |= (1 << (offset & 7));
+			bm->nchunks++;
+			return;
+		}
+		okbm_ensure_tree(bm);
+	}
+
+	entry = okbm_find(bm->tree, chunk);
 	if (entry == NULL)
 	{
 		OKeyBitmapChunk newentry;
@@ -324,7 +409,10 @@ o_keybitmap_emit(OKeyBitmap *bm, uint64 value)
 	int			offset = value & OKBM_LOW_MASK;
 	int			byte = offset >> 3;
 	uint8		mask = 1 << (offset & 7);
-	OKeyBitmapChunk *entry = okbm_find(bm->tree, chunk);
+	OKeyBitmapChunk *entry;
+
+	okbm_ensure_tree(bm);
+	entry = okbm_find(bm->tree, chunk);
 
 	if (entry == NULL)
 	{
@@ -356,6 +444,8 @@ o_keybitmap_is_empty(OKeyBitmap *bm)
 		empty = (okbmf_iterate_next(iter, &k) == NULL);
 		okbmf_end_iterate(iter);
 	}
+	else if (bm->ordered)
+		empty = (bm->nchunks == 0);
 	else
 	{
 		okbm_iter  *iter = okbm_begin_iterate(bm->tree);
@@ -395,6 +485,8 @@ o_keybitmap_union(OKeyBitmap *a, OKeyBitmap *b)
 		return;
 	}
 
+	okbm_ensure_tree(a);
+	okbm_ensure_tree(b);
 	iter = okbm_begin_iterate(b->tree);
 
 	while ((bentry = okbm_iterate_next(iter, &chunk)) != NULL)
@@ -462,6 +554,8 @@ o_keybitmap_intersect(OKeyBitmap *a, OKeyBitmap *b)
 		return;
 	}
 
+	okbm_ensure_tree(a);
+	okbm_ensure_tree(b);
 	iter = okbm_begin_iterate(a->tree);
 
 	/*
@@ -521,6 +615,12 @@ okbm_finalize(OKeyBitmap *bm)
 
 	if (bm->finalized)
 		return;
+
+	if (bm->ordered)
+	{
+		bm->finalized = true;
+		return;
+	}
 
 	bm->nchunks = 0;
 
@@ -582,6 +682,7 @@ okbm_finalize(OKeyBitmap *bm)
 	okbm_end_iterate(iter);
 
 	bm->finalized = true;
+	bm->seekHint = 0;
 }
 
 /* Index of the first chunk key >= target. */
@@ -590,6 +691,22 @@ okbm_lower_bound(OKeyBitmap *bm, uint64 target)
 {
 	int			lo = 0,
 				hi = bm->nchunks;
+	int			hint = bm->seekHint;
+
+	/* try a few chunks past the previous result before searching */
+	if (hint < hi && (hint == 0 || bm->chunks[hint - 1] < target))
+	{
+		int			end = Min(hint + 4, hi);
+
+		for (lo = hint; lo < end; lo++)
+		{
+			if (bm->chunks[lo] >= target)
+			{
+				bm->seekHint = lo;
+				return lo;
+			}
+		}
+	}
 
 	while (lo < hi)
 	{
@@ -600,6 +717,7 @@ okbm_lower_bound(OKeyBitmap *bm, uint64 target)
 		else
 			hi = mid;
 	}
+	bm->seekHint = lo;
 	return lo;
 }
 
