@@ -94,6 +94,7 @@
 PG_MODULE_MAGIC;
 
 static bool debug_disable_pools_limit = false;
+static int	min_pool_size;
 static Pointer shared_segment = NULL;
 static bool shared_segment_initialized = false;
 static int	free_tree_buffers_guc;
@@ -582,6 +583,48 @@ static RmgrData rmgr =
 	.rm_decode = orioledb_decode
 };
 
+/*
+ * Raises the size of a shared page pool to the minimum, with a warning as the
+ * server starts.
+ */
+static void
+raise_pool_size(const char *name, int *newval)
+{
+	if (*newval >= min_pool_size || debug_disable_pools_limit)
+		return;
+
+	/* A reload checks the setting again in every process: don't repeat */
+	if (process_shared_preload_libraries_in_progress && !IsUnderPostmaster)
+		ereport(WARNING,
+				errmsg("\"%s\" is raised from %d kB to %d kB",
+					   name, *newval * (BLCKSZ / 1024),
+					   min_pool_size * (BLCKSZ / 1024)),
+				errdetail("A page pool has to hold what %d processes can reserve at once.",
+						  max_procs));
+	*newval = min_pool_size;
+}
+
+static bool
+check_main_buffers(int *newval, void **extra, GucSource source)
+{
+	raise_pool_size("orioledb.main_buffers", newval);
+	return true;
+}
+
+static bool
+check_free_tree_buffers(int *newval, void **extra, GucSource source)
+{
+	raise_pool_size("orioledb.free_tree_buffers", newval);
+	return true;
+}
+
+static bool
+check_catalog_buffers(int *newval, void **extra, GucSource source)
+{
+	raise_pool_size("orioledb.catalog_buffers", newval);
+	return true;
+}
+
 static bool
 orioledb_enable_s3_check_hook(bool *newval, void **extra, GucSource source)
 {
@@ -697,7 +740,6 @@ _PG_init(void)
 {
 	Size		main_buffers_count;
 	int			i;
-	int			min_pool_size;
 
 	if (!process_shared_preload_libraries_in_progress)
 		return;
@@ -721,7 +763,11 @@ _PG_init(void)
 		max_worker_processes + max_wal_senders + NUM_AUXILIARY_PROCS;
 #endif
 
-	min_pool_size = Max(PPOOL_MIN_SIZE_BLCKS, max_procs * 4);
+	/* Every process might hold its largest reservation at the same time */
+	min_pool_size = (int) Min((Size) INT_MAX,
+							  ((Size) PPOOL_MIN_SIZE +
+							   (Size) max_procs * PPOOL_MAX_RESERVED_PAGES) *
+							  ORIOLEDB_BLCKSZ / BLCKSZ);
 
 	DefineCustomBoolVariable("orioledb.debug_disable_pools_limit",
 							 "Disables pools minimal limit for debug.",
@@ -786,11 +832,11 @@ _PG_init(void)
 							NULL,
 							&main_buffers_guc,
 							Max(8192, min_pool_size),
-							debug_disable_pools_limit ? 1 : min_pool_size,
+							1,
 							INT_MAX,
 							PGC_POSTMASTER,
 							GUC_UNIT_BLOCKS,
-							NULL,
+							check_main_buffers,
 							NULL,
 							NULL);
 
@@ -799,11 +845,11 @@ _PG_init(void)
 							NULL,
 							&free_tree_buffers_guc,
 							min_pool_size,
-							debug_disable_pools_limit ? 1 : min_pool_size,
+							1,
 							INT_MAX,
 							PGC_POSTMASTER,
 							GUC_UNIT_BLOCKS,
-							NULL,
+							check_free_tree_buffers,
 							NULL,
 							NULL);
 
@@ -812,11 +858,11 @@ _PG_init(void)
 							NULL,
 							&catalog_buffers_guc,
 							min_pool_size,
-							debug_disable_pools_limit ? 1 : min_pool_size,
+							1,
 							INT_MAX,
 							PGC_POSTMASTER,
 							GUC_UNIT_BLOCKS,
-							NULL,
+							check_catalog_buffers,
 							NULL,
 							NULL);
 

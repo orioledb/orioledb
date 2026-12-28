@@ -28,6 +28,14 @@
 #define PPOOL_RESERVE_SHARED_INFO_INSERT	3
 #define PPOOL_RESERVE_COUNT	4
 
+/*
+ * The most pages a process reserves at once in a pool: 8 of the meta kind and
+ * 2 of each other kind.  The minimal size of a shared pool covers that for
+ * every process.
+ */
+#define PPOOL_MAX_RESERVE(kind) ((kind) == PPOOL_RESERVE_META ? 8 : 2)
+#define PPOOL_MAX_RESERVED_PAGES	(8 + 2 * (PPOOL_RESERVE_COUNT - 1))
+
 #define PPOOL_KIND_GET_MASK(kind) (1 << (kind))
 
 #define PPOOL_RESERVE_META_MASK PPOOL_KIND_GET_MASK(PPOOL_RESERVE_META)
@@ -93,6 +101,7 @@ ppool_free_page(PagePool *pool, OInMemoryBlkno blkno, bool haveLock)
 static inline void
 ppool_reserve_pages(PagePool *pool, int pageReserveKind, int count)
 {
+	Assert(count <= PPOOL_MAX_RESERVE(pageReserveKind));
 	pool->ops->reserve_pages(pool, pageReserveKind, count);
 }
 

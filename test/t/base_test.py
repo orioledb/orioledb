@@ -351,8 +351,11 @@ class BaseTest(unittest.TestCase):
 		node.init(initdb_args if initdb_args is not None else
 		          ["--no-locale", "--encoding=UTF8"])
 		node.append_conf(
-		    'postgresql.conf', "shared_preload_libraries = orioledb\n"
+		    'postgresql.conf',
+		    "shared_preload_libraries = orioledb\n"
 		    "orioledb.use_sparse_files = true\n"
+		    # tests take pools below the minimum to make pages evicted
+		    "orioledb.debug_disable_pools_limit = true\n"
 		    "restart_after_crash = false\n")
 
 		if has_archiving:
