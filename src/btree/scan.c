@@ -1897,6 +1897,7 @@ seq_scan_load_leaf_under_parent(BTreeSeqScan *scan, OBTreeFindPageContext *ctx,
 
 			unlock_page(item->blkno);
 			wait_for_io_completion(ionum);
+			CHECK_FOR_INTERRUPTS();
 			parentBlkno = item->blkno;
 			parentChangeCount = item->pageChangeCount;
 			continue;
@@ -2805,6 +2806,7 @@ iterate_internal_page(BTreeSeqScan *scan)
 					pg_atomic_fetch_sub_u32(&scan->poscan->downlinksWritersInProgress, 1);
 
 				wait_for_io_completion(ionum);
+				CHECK_FOR_INTERRUPTS();
 
 				elog(DEBUG3, "DOWNLINK_IS_IN_IO");
 				scan_make_iterator(scan, scan->keyRangeLow.tuple, scan->keyRangeHigh.tuple);

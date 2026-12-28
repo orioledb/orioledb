@@ -1006,6 +1006,7 @@ check_walk_btree(BTreeCheckStatus *status, OInMemoryBlkno blkno,
 				/* The I/O owner locks this page to put in the new downlink */
 				unlock_page(blkno);
 				wait_for_io_completion(ionum);
+				CHECK_FOR_INTERRUPTS();
 				lock_page(blkno);
 
 				/*
@@ -1088,6 +1089,7 @@ btree_check_compression_recursive(BTreeDescr *desc, BTreeCompressStats *stats, O
 			else if (DOWNLINK_IS_IN_IO(tuphdr->downlink))
 			{
 				wait_for_io_completion(DOWNLINK_GET_IO_LOCKNUM(tuphdr->downlink));
+				CHECK_FOR_INTERRUPTS();
 				continue;
 			}
 			else if (DOWNLINK_IS_ON_DISK(tuphdr->downlink))

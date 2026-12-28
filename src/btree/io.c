@@ -3860,6 +3860,7 @@ retry:
 	if (checkResult == WalkPageCheckWaitIO)
 	{
 		wait_for_io_completion(ionum);
+		CHECK_FOR_INTERRUPTS();
 		goto retry;
 	}
 	if (checkResult == WalkPageCheckFailed)
