@@ -177,7 +177,8 @@ static void o_fill_new_slot(OTable *new_o_table, Relation rel, int attidx,
 							Node *expr, TupleTableSlot *old_slot,
 							TupleTableSlot *new_slot, TupleTableSlot *scan_slot);
 static void o_find_collation_dependencies(Oid colloid);
-static void redefine_indices(Relation rel, OTable *new_o_table, bool primary,
+static void redefine_indices(Relation rel, OTable *old_o_table,
+							 OTable *new_o_table, bool primary,
 							 Oid oldRelnode);
 
 static bool get_db_info(const char *name, LOCKMODE lockmode, Oid *dbIdP);
@@ -3084,12 +3085,45 @@ rewrite_table(Relation rel, OTable *old_o_table, OTable *new_o_table)
 	o_drop_table(old_o_table->oids);
 }
 
+/*
+ * The indices of rel in the order old_o_table has them, the ones it lacks
+ * last.  RelationGetIndexList() gives the OID order, which is not stable
+ * once PostgreSQL has re-created an index.
+ */
+static List *
+index_list_in_table_order(Relation rel, OTable *old_o_table)
+{
+	List	   *indexList = RelationGetIndexList(rel);
+	List	   *result = NIL;
+	int			i;
+
+	if (old_o_table == NULL)
+		return indexList;
+
+	for (i = 0; i < old_o_table->nindices; i++)
+	{
+		OTableIndex *old_index = &old_o_table->indices[i];
+		Oid			indexOid = old_index->oids.reloid;
+
+		/* A re-created index has a new OID under the old name */
+		if (!list_member_oid(indexList, indexOid))
+			indexOid = get_relname_relid(NameStr(old_index->name),
+										 RelationGetNamespace(rel));
+
+		if (list_member_oid(indexList, indexOid))
+			result = list_append_unique_oid(result, indexOid);
+	}
+
+	return list_concat_unique_oid(result, indexList);
+}
+
 static void
-redefine_indices(Relation rel, OTable *new_o_table, bool primary, Oid oldRelnode)
+redefine_indices(Relation rel, OTable *old_o_table, OTable *new_o_table,
+				 bool primary, Oid oldRelnode)
 {
 	ListCell   *index;
 
-	foreach(index, RelationGetIndexList(rel))
+	foreach(index, index_list_in_table_order(rel, old_o_table))
 	{
 		bool		closed = false;
 		Oid			indexOid = lfirst_oid(index);
@@ -3212,7 +3246,7 @@ redefine_pkey_for_rel(Relation rel)
 	o_table = o_tables_get(oids);
 	Assert(o_table != NULL);
 
-	redefine_indices(rel, o_table, true, InvalidOid);
+	redefine_indices(rel, NULL, o_table, true, InvalidOid);
 
 	o_table_free(o_table);
 }
@@ -4810,7 +4844,7 @@ orioledb_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
 					 * Redefining primary key here to not do rebuild after
 					 * rewrite_table
 					 */
-					redefine_indices(tbl, new_o_table, true, InvalidOid);
+					redefine_indices(tbl, old_o_table, new_o_table, true, InvalidOid);
 
 					o_table_free(new_o_table);
 					new_o_table = o_tables_get(new_oids);
@@ -4832,7 +4866,7 @@ orioledb_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
 							break;
 					}
 
-					redefine_indices(tbl, new_o_table, false, InvalidOid);
+					redefine_indices(tbl, old_o_table, new_o_table, false, InvalidOid);
 
 					o_table_free(old_o_table);
 					o_table_free(new_o_table);
@@ -4894,7 +4928,8 @@ orioledb_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
 						 * Redefining primary key here to not do rebuild after
 						 * rewrite_table
 						 */
-						redefine_indices(tbl, new_o_table, true, old_o_table->oids.relnode);
+						redefine_indices(tbl, old_o_table, new_o_table, true,
+										 old_o_table->oids.relnode);
 
 						o_table_free(new_o_table);
 						new_o_table = o_tables_get(oids);
@@ -4917,7 +4952,8 @@ orioledb_object_access_hook(ObjectAccessType access, Oid classId, Oid objectId,
 								break;
 						}
 
-						redefine_indices(tbl, new_o_table, false, old_o_table->oids.relnode);
+						redefine_indices(tbl, old_o_table, new_o_table, false,
+										 old_o_table->oids.relnode);
 
 						o_table_free(old_o_table);
 						o_table_free(new_o_table);
