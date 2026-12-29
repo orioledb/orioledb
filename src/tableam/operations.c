@@ -435,7 +435,7 @@ o_apply_new_bridge_index_ctid(OTableDescr *descr, Relation relation,
 		pfree(tuple.data);
 }
 
-static void
+void
 delete_old_bridge_index_ctid(OTableDescr *descr, Relation relation,
 							 ItemPointer iptr, CommitSeqNo csn)
 {
@@ -1238,7 +1238,12 @@ o_tbl_insert_with_arbiter(Relation rel,
 			}
 		}
 
-		if (descr->bridge)
+		/*
+		 * Bridged indexes have no undo, so don't touch them once an OrioleDB
+		 * arbiter conflicted: the row is not going to be inserted, and its
+		 * entries would point to a bridge ctid that never gets a row.
+		 */
+		if (descr->bridge && success)
 		{
 			Datum	   *conflictRowidPtr = &conflictRowid;
 			Datum		conflictRowidPtrDatum = PointerGetDatum(conflictRowidPtr);
