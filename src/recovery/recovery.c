@@ -3295,6 +3295,36 @@ recovery_delete_primary_callback(BTreeDescr *descr,
 	return OBTreeCallbackActionDelete;
 }
 
+/*
+ * May replay roll back an existing secondary-index item of the same
+ * transaction in place instead of applying the new modification on top of it?
+ *
+ * Without an active savepoint, collapsing our own earlier item avoids
+ * accumulating undo.  Once a savepoint is active, rolling back an item
+ * written before that savepoint would bypass recording undo above the
+ * savepoint, so a later ROLLBACK TO SAVEPOINT could not restore it.  Still
+ * roll back items that are at or above the savepoint, or that came from a
+ * fuzzy checkpoint image (a future state relative to current replay).
+ */
+static bool
+recovery_can_undo_overwrite(BTreeDescr *descr, OXid oxid,
+							OTupleXactInfo xactInfo, UndoLocation location)
+{
+	UndoLocation savepointUndoLoc;
+
+	if (!RECOVERY_WRITTEN_BY(xactInfo, oxid))
+		return false;
+
+	savepointUndoLoc = get_subxact_undo_location(descr->undoType);
+	if (!UndoLocationIsValid(savepointUndoLoc))
+		return true;
+
+	if (UndoLocationIsValid(location) && location >= savepointUndoLoc)
+		return true;
+
+	return recovery_can_rollback_conflict(descr->undoType, oxid, location);
+}
+
 OBTreeModifyCallbackAction
 recovery_insert_overwrite_callback(BTreeDescr *descr,
 								   OTuple tup, OTuple *newtup, OXid oxid,
@@ -3303,7 +3333,7 @@ recovery_insert_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3317,7 +3347,7 @@ recovery_delete_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
@@ -3374,7 +3404,7 @@ recovery_insert_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3389,7 +3419,7 @@ recovery_delete_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
