@@ -639,7 +639,7 @@ detoast_passed_values(OIndexDescr *index_descr, Datum *values, bool *isnull, boo
 		Datum		tmp;
 
 		if (!isnull[i] && att->attlen == -1 &&
-			VARATT_IS_EXTENDED(values[i]))
+			VARATT_IS_EXTERNAL(values[i]))
 		{
 			tmp = PointerGetDatum(PG_DETOAST_DATUM(values[i]));
 			Assert(values[i] != tmp);
@@ -662,6 +662,7 @@ form_sk_leaf_tuple(OIndexDescr *index_descr, OTableDescr *descr,
 				   CommitSeqNo *csn, uint32 *version)
 {
 	OTuple		tuple;
+	bool	   *vfree;
 
 	/*
 	 * An SK index may reference the same table column in multiple index
@@ -696,9 +697,17 @@ form_sk_leaf_tuple(OIndexDescr *index_descr, OTableDescr *descr,
 						tupleid, values, isnull,
 						csn, version);
 
+	vfree = palloc0(sizeof(bool) * index_descr->leafTupdesc->natts);
+	detoast_passed_values(index_descr, values, isnull, vfree);
 	tuple = o_form_tuple(index_descr->leafTupdesc,
 						 &index_descr->leafSpec,
 						 *version, values, isnull, NULL);
+	for (int i = 0; i < index_descr->leafTupdesc->natts; i++)
+	{
+		if (vfree[i])
+			pfree(DatumGetPointer(values[i]));
+	}
+	pfree(vfree);
 	tts_orioledb_store_tuple(index_descr->old_leaf_slot, tuple,
 							 descr, *csn, ix_num, false, NULL);
 	return tuple;
@@ -1019,6 +1028,7 @@ orioledb_amupdate(Relation rel, bool new_valid, bool old_valid,
 	OTuple		new_tuple;
 	OTuple		old_tuple;
 	bool	   *vfree;
+	bool	   *vfreeNew;
 	int			i;
 	OBTOptions *options = (OBTOptions *) rel->rd_options;
 
@@ -1085,7 +1095,15 @@ orioledb_amupdate(Relation rel, bool new_valid, bool old_valid,
 						&GET_PRIMARY(descr)->nonLeafSpec,
 						tupleid, values, isnull,
 						&csn, &version);
+	vfreeNew = palloc0(sizeof(bool) * index_descr->leafTupdesc->natts);
+	detoast_passed_values(index_descr, values, isnull, vfreeNew);
 	new_tuple = o_form_tuple(index_descr->leafTupdesc, &index_descr->leafSpec, version, values, isnull, NULL);
+	for (i = 0; i < index_descr->leafTupdesc->natts; i++)
+	{
+		if (vfreeNew[i])
+			pfree(DatumGetPointer(values[i]));
+	}
+	pfree(vfreeNew);
 	new_slot = index_descr->new_leaf_slot;
 	tts_orioledb_store_non_leaf_tuple(new_slot, new_tuple, descr, csn, ix_num, false, NULL);
 

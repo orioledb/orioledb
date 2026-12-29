@@ -242,3 +242,81 @@ class ToastIndexTest(BaseTest):
 		node.start()
 		self.check_result(4)
 		node.stop()
+
+	def test_external_toast_secondary_index_update(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE t (
+				id int PRIMARY KEY,
+				m1 text,
+				m2 text,
+				val text
+			) USING orioledb;
+			ALTER TABLE t ALTER m1 SET STORAGE EXTERNAL,
+						  ALTER m2 SET STORAGE EXTERNAL;
+			INSERT INTO t
+			SELECT i,
+			       repeat(md5(i::text), 60),
+			       repeat(md5((i + 1)::text), 60),
+			       'orig'
+			FROM generate_series(1, 300) i;
+			CREATE INDEX t_m1 ON t (m1);
+
+			UPDATE t SET val = 'src' WHERE id IN (50, 61);
+			UPDATE t SET m2 = 'x' WHERE id = 62;
+		""")
+
+		ios_res = node.execute("""
+			SET enable_seqscan = off;
+			SET enable_bitmapscan = off;
+			SELECT id, left(m1, 8), length(m1) FROM t
+			WHERE m1 < 'zz' AND left(m1, 32) IN (md5('50'), md5('61'), md5('62'))
+			ORDER BY id;
+		""")
+		self.assertEqual(ios_res, [
+		    (50, 'c0c7c76d', 1920),
+		    (61, '7f39f831', 1920),
+		    (62, '44f683a8', 1920),
+		])
+
+		is_res = node.execute("""
+			SET enable_seqscan = off;
+			SET enable_bitmapscan = off;
+			SELECT id, left(m1, 8), val FROM t
+			WHERE m1 < 'zz' AND left(m1, 32) IN (md5('50'), md5('61'), md5('62'))
+			ORDER BY id;
+		""")
+		self.assertEqual(is_res, [
+		    (50, 'c0c7c76d', 'src'),
+		    (61, '7f39f831', 'src'),
+		    (62, '44f683a8', 'orig'),
+		])
+
+		node.safe_psql("""
+			CREATE TABLE t_dst (
+				id int PRIMARY KEY,
+				m1 text,
+				m2 text,
+				val text
+			) USING orioledb;
+			ALTER TABLE t_dst ALTER m1 SET STORAGE EXTERNAL,
+							  ALTER m2 SET STORAGE EXTERNAL;
+			CREATE INDEX t_dst_m1 ON t_dst (m1);
+			INSERT INTO t_dst SELECT * FROM t WHERE id IN (50, 61, 62);
+		""")
+
+		dst_res = node.execute("""
+			SET enable_seqscan = off;
+			SET enable_bitmapscan = off;
+			SELECT id, left(m1, 8), val FROM t_dst
+			WHERE m1 < 'zz'
+			ORDER BY id;
+		""")
+		self.assertEqual(dst_res, [
+		    (50, 'c0c7c76d', 'src'),
+		    (61, '7f39f831', 'src'),
+		    (62, '44f683a8', 'orig'),
+		])
+		node.stop()
