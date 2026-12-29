@@ -185,12 +185,144 @@ SELECT count(*) AS oid_range_mismatch FROM (
                   0
 (1 row)
 
+-- Leaf tuples of different sizes: the key columns lead and a text column
+-- follows, so the tuples carry a header, with a null bitmap when a column is
+-- NULL.  The fast path searches the leaf item by item then, and leaves a leaf
+-- holding a NULL key column (here in the secondary indexes) to the slow path.
+CREATE TABLE ov (k int4 PRIMARY KEY, c int4, v text) USING orioledb;
+CREATE TABLE hv (k int4 PRIMARY KEY, c int4, v text);
+CREATE TABLE ocv (a int4, b int8, c int4, v text, PRIMARY KEY (a, b)) USING orioledb;
+CREATE TABLE hcv (a int4, b int8, c int4, v text, PRIMARY KEY (a, b));
+INSERT INTO ov SELECT g * 3, CASE WHEN g % 97 = 0 THEN NULL ELSE g % 5000 END,
+	CASE WHEN g % 11 = 0 THEN NULL ELSE repeat('v', g % 70) END
+	FROM generate_series(-50000, 49999) g;
+INSERT INTO ocv SELECT g / 100, (g % 100) * 7 - 300,
+	CASE WHEN g % 89 = 0 THEN NULL ELSE g % 5000 END,
+	CASE WHEN g % 13 = 0 THEN NULL ELSE repeat('v', g % 50) END
+	FROM generate_series(-50000, 49999) g;
+INSERT INTO hv SELECT * FROM ov;
+INSERT INTO hcv SELECT * FROM ocv;
+CREATE INDEX ov_c ON ov (c);
+CREATE INDEX hv_c ON hv (c);
+CREATE INDEX ocv_c ON ocv (c);
+CREATE INDEX hcv_c ON hcv (c);
+-- Probes: present keys, absent ones between them, and the ends.
+CREATE TABLE pv AS SELECT g AS k FROM generate_series(-150010, 150010, 17) g;
+CREATE TABLE pcv AS SELECT a, b FROM generate_series(-502, 502, 3) a,
+	generate_series(-301, 400, 29) b;
+ANALYZE;
+EXPLAIN (COSTS OFF)
+	SELECT o.k, o.v FROM pv p JOIN ov o ON o.k = p.k;
+               QUERY PLAN               
+----------------------------------------
+ Nested Loop
+   ->  Seq Scan on pv p
+   ->  Custom Scan (o_scan) on ov o
+         Forward index scan of: ov_pkey
+         Conds: (k = p.k)
+(5 rows)
+
+SELECT count(*) AS varlen_pk_mismatch FROM (
+	(SELECT o.k, o.v FROM pv p JOIN ov o ON o.k = p.k
+	 EXCEPT ALL SELECT h.k, h.v FROM pv p JOIN hv h ON h.k = p.k)
+	UNION ALL
+	(SELECT h.k, h.v FROM pv p JOIN hv h ON h.k = p.k
+	 EXCEPT ALL SELECT o.k, o.v FROM pv p JOIN ov o ON o.k = p.k)
+) d;
+ varlen_pk_mismatch 
+--------------------
+                  0
+(1 row)
+
+SELECT count(*) AS varlen_composite_pk_mismatch FROM (
+	(SELECT o.a, o.b, o.v FROM pcv p JOIN ocv o ON o.a = p.a AND o.b = p.b
+	 EXCEPT ALL SELECT h.a, h.b, h.v FROM pcv p JOIN hcv h ON h.a = p.a AND h.b = p.b)
+	UNION ALL
+	(SELECT h.a, h.b, h.v FROM pcv p JOIN hcv h ON h.a = p.a AND h.b = p.b
+	 EXCEPT ALL SELECT o.a, o.b, o.v FROM pcv p JOIN ocv o ON o.a = p.a AND o.b = p.b)
+) d;
+ varlen_composite_pk_mismatch 
+------------------------------
+                            0
+(1 row)
+
+SELECT count(*) AS varlen_sk_mismatch FROM (
+	(SELECT o.k, o.v FROM pc p JOIN ov o ON o.c = p.c
+	 EXCEPT ALL SELECT h.k, h.v FROM pc p JOIN hv h ON h.c = p.c)
+	UNION ALL
+	(SELECT h.k, h.v FROM pc p JOIN hv h ON h.c = p.c
+	 EXCEPT ALL SELECT o.k, o.v FROM pc p JOIN ov o ON o.c = p.c)
+	UNION ALL
+	(SELECT o.a, o.v FROM pc p JOIN ocv o ON o.c = p.c
+	 EXCEPT ALL SELECT h.a, h.v FROM pc p JOIN hcv h ON h.c = p.c)
+	UNION ALL
+	(SELECT h.a, h.v FROM pc p JOIN hcv h ON h.c = p.c
+	 EXCEPT ALL SELECT o.a, o.v FROM pc p JOIN ocv o ON o.c = p.c)
+) d;
+ varlen_sk_mismatch 
+--------------------
+                  0
+(1 row)
+
+-- Ranges with inclusive and exclusive bounds, on and between keys.
+SELECT count(*) AS varlen_range_mismatch FROM (
+	(SELECT o.k, o.v FROM pv p JOIN LATERAL
+		(SELECT * FROM ov WHERE k > p.k AND k < p.k + 7) o ON true
+	 EXCEPT ALL SELECT h.k, h.v FROM pv p JOIN LATERAL
+		(SELECT * FROM hv WHERE k > p.k AND k < p.k + 7) h ON true)
+	UNION ALL
+	(SELECT h.k, h.v FROM pv p JOIN LATERAL
+		(SELECT * FROM hv WHERE k > p.k AND k < p.k + 7) h ON true
+	 EXCEPT ALL SELECT o.k, o.v FROM pv p JOIN LATERAL
+		(SELECT * FROM ov WHERE k > p.k AND k < p.k + 7) o ON true)
+	UNION ALL
+	(SELECT o.k, o.v FROM pv p JOIN LATERAL
+		(SELECT * FROM ov WHERE k >= p.k AND k <= p.k + 6) o ON true
+	 EXCEPT ALL SELECT h.k, h.v FROM pv p JOIN LATERAL
+		(SELECT * FROM hv WHERE k >= p.k AND k <= p.k + 6) h ON true)
+	UNION ALL
+	(SELECT h.k, h.v FROM pv p JOIN LATERAL
+		(SELECT * FROM hv WHERE k >= p.k AND k <= p.k + 6) h ON true
+	 EXCEPT ALL SELECT o.k, o.v FROM pv p JOIN LATERAL
+		(SELECT * FROM ov WHERE k >= p.k AND k <= p.k + 6) o ON true)
+) d;
+ varlen_range_mismatch 
+-----------------------
+                     0
+(1 row)
+
+SELECT count(*) AS varlen_composite_range_mismatch FROM (
+	(SELECT o.a, o.b, o.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM ocv WHERE a = p.a AND b > p.b AND b < p.b + 30) o ON true
+	 EXCEPT ALL SELECT h.a, h.b, h.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM hcv WHERE a = p.a AND b > p.b AND b < p.b + 30) h ON true)
+	UNION ALL
+	(SELECT h.a, h.b, h.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM hcv WHERE a = p.a AND b > p.b AND b < p.b + 30) h ON true
+	 EXCEPT ALL SELECT o.a, o.b, o.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM ocv WHERE a = p.a AND b > p.b AND b < p.b + 30) o ON true)
+	UNION ALL
+	(SELECT o.a, o.b, o.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM ocv WHERE a > p.a AND a <= p.a + 1 AND b >= p.b) o ON true
+	 EXCEPT ALL SELECT h.a, h.b, h.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM hcv WHERE a > p.a AND a <= p.a + 1 AND b >= p.b) h ON true)
+	UNION ALL
+	(SELECT h.a, h.b, h.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM hcv WHERE a > p.a AND a <= p.a + 1 AND b >= p.b) h ON true
+	 EXCEPT ALL SELECT o.a, o.b, o.v FROM pcv p JOIN LATERAL
+		(SELECT * FROM ocv WHERE a > p.a AND a <= p.a + 1 AND b >= p.b) o ON true)
+) d;
+ varlen_composite_range_mismatch 
+---------------------------------
+                               0
+(1 row)
+
 RESET enable_bitmapscan;
 RESET enable_hashjoin;
 RESET enable_mergejoin;
 RESET enable_material;
 DROP SCHEMA fastpath_types CASCADE;
-NOTICE:  drop cascades to 11 other objects
+NOTICE:  drop cascades to 17 other objects
 DETAIL:  drop cascades to extension orioledb
 drop cascades to table o4
 drop cascades to table h4
@@ -202,3 +334,9 @@ drop cascades to table p4
 drop cascades to table p8
 drop cascades to table po
 drop cascades to table pc
+drop cascades to table ov
+drop cascades to table hv
+drop cascades to table ocv
+drop cascades to table hcv
+drop cascades to table pv
+drop cascades to table pcv

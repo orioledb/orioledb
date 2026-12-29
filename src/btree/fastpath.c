@@ -144,21 +144,23 @@ build_fastpath_index_meta(OIndexDescr *id, FastpathIndexMeta *im,
 	im->length = MAXALIGN(id->nonLeafSpec.len);
 
 	/*
-	 * A leaf item is fixed-format only when every attribute of the leaf tuple
-	 * is, and then the key columns sit at the offsets just computed if they
-	 * are its leading attributes.
+	 * The key columns of a fixed-format leaf tuple sit at the offsets just
+	 * computed if they are its leading attributes, and are fixed-format.  The
+	 * leaf items are all of one size only when every attribute of the leaf
+	 * tuple is fixed-format.
 	 */
 	i = 0;
-	if (id->leafSpec.natts == id->leafTupdesc->natts && !id->bridging)
+	if (!id->bridging)
 	{
-		for (i = 0; i < im->natts; i++)
+		for (i = 0; i < im->natts && i < id->leafSpec.natts; i++)
 		{
 			if (OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, i + 1) != i + 1 ||
 				TupleDescAttr(id->leafTupdesc, i)->atttypid != im->types[i])
 				break;
 		}
 	}
-	im->leafNatts = i;
+	im->leafPrefixNatts = i;
+	im->leafNatts = (id->leafSpec.natts == id->leafTupdesc->natts) ? i : 0;
 	im->leafStride = BTreeLeafTuphdrSize + MAXALIGN(id->leafSpec.len);
 	im->built = complete;
 }
@@ -233,9 +235,9 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 	meta->enabled = true;
 	meta->length = im->length;
 	meta->rawOrderExact = numKeys <= im->firstInexact;
-	meta->leafSearch = (meta->rawOrderExact && keyType == BTreeKeyBound &&
-						numKeys <= im->leafNatts);
-	if (meta->leafSearch)
+	meta->leafItemSearch = (meta->rawOrderExact && keyType == BTreeKeyBound &&
+							numKeys <= im->leafPrefixNatts);
+	if (meta->leafItemSearch)
 	{
 		OBTreeKeyBound *bound = (OBTreeKeyBound *) key;
 
@@ -244,12 +246,12 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 		 * compare.  NULL bounds and exclusion operators compare differently,
 		 * so leave them to btree_page_search_items().
 		 */
-		for (i = 0; meta->leafSearch && i < Min(numKeys, bound->nkeys); i++)
+		for (i = 0; meta->leafItemSearch && i < Min(numKeys, bound->nkeys); i++)
 		{
 			uint8		f = bound->keys[i].flags;
 
 			if ((f & O_VALUE_BOUND_NULL) || bound->keys[i].exclusion_fn)
-				meta->leafSearch = false;
+				meta->leafItemSearch = false;
 			else if (f & O_VALUE_BOUND_UNBOUNDED)
 			{
 				/* No value to compare with; meta->flags[] handles it */
@@ -263,6 +265,7 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 			}
 		}
 	}
+	meta->leafSearch = meta->leafItemSearch && numKeys <= im->leafNatts;
 	meta->leafStride = im->leafStride;
 }
 
@@ -281,6 +284,99 @@ fastpath_search_leaf_items(FastpathFindDownlinkMeta *meta,
 	int			upper;
 
 	return search_leaf_items(meta, loc, &upper);
+}
+
+/*
+ * fastpath_search_leaf_items(), or else a binary search through the item
+ * array that reads the key columns of each probed item at their fixed-format
+ * offsets: for leaf tuples that vary in size, such as those with a varlena
+ * column after the key.  A tuple with a header has them at the same offsets
+ * after it, as o_toast_nocachegetattr_ptr() reads them, unless one of them is
+ * NULL: then this returns false.
+ *
+ * The chunk must be in the caller's own page image.
+ */
+bool
+fastpath_search_leaf_items_any(FastpathFindDownlinkMeta *meta,
+							   BTreePageItemLocator *loc)
+{
+	BTreePageChunk *chunk = loc->chunk;
+	int			lower = 0,
+				upper = loc->chunkItemsCount;
+
+	if (!meta->leafItemSearch)
+		return false;
+	if (meta->leafSearch && fastpath_search_leaf_items(meta, loc))
+		return true;
+
+	while (lower < upper)
+	{
+		int			mid = lower + (upper - lower) / 2;
+		LocationIndex item = chunk->items[mid];
+		Pointer		base;
+		bool		below = false;
+		int			i;
+
+		Assert(ITEM_GET_OFFSET(item) + BTreeLeafTuphdrSize < loc->chunkSize);
+		base = (Pointer) chunk + ITEM_GET_OFFSET(item) + BTreeLeafTuphdrSize;
+		if (!(ITEM_GET_FLAGS(item) & O_TUPLE_FLAGS_FIXED_FORMAT))
+		{
+			OTupleHeader header = (OTupleHeader) base;
+
+			base += OTupleHeaderDataOff(header);
+			if (header->hasnulls)
+			{
+				/* The key columns are the leading ones, at most eight */
+				uint8		mask = (1 << meta->numKeys) - 1;
+
+				StaticAssertStmt(FASTPATH_FIND_DOWNLINK_MAX_KEYS <= 8,
+								 "key column bits must fit one byte");
+				if ((*(bits8 *) base & mask) != mask)
+					return false;
+				base += MAXALIGN(BITMAPLEN(header->natts));
+			}
+		}
+
+		/* As search_leaf_items() narrows a run down to one item */
+		for (i = 0; i < meta->numKeys; i++)
+		{
+			if (meta->flags[i] == 0)
+			{
+				int			lo = 0,
+							up = 1;
+
+				/* A run of one: any positive stride reads just that value */
+				meta->funcs[i] (base + meta->offsets[i], 1, &lo, &up,
+								meta->values[i], meta->ascending[i]);
+				if (lo == up)
+				{
+					below = (lo == 1);
+					break;
+				}
+				if (meta->leafExclusive[i] != 0)
+				{
+					below = (meta->leafExclusive[i] > 0);
+					break;
+				}
+			}
+			else if (meta->flags[i] & FASTPATH_FIND_DOWNLINK_FLAG_FIRST)
+				break;
+			else if (meta->flags[i] & FASTPATH_FIND_DOWNLINK_FLAG_LAST)
+			{
+				below = true;
+				break;
+			}
+		}
+
+		if (below)
+			lower = mid + 1;
+		else
+			upper = mid;
+	}
+
+	/* Items equal to an inclusive bound are not below it */
+	loc->itemOffset = lower;
+	return true;
 }
 
 /*

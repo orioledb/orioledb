@@ -52,6 +52,12 @@ typedef struct
 	int			natts;
 	/* of those, the leading ones that are also the leaf tuple's */
 	int			leafNatts;
+
+	/*
+	 * Like leafNatts, but for leaf tuples with variable-length columns after
+	 * the key: the leading fixed-format columns.
+	 */
+	int			leafPrefixNatts;
 	/* the first float column (raw order misplaces NaN), or natts */
 	int			firstInexact;
 	int			length;
@@ -87,6 +93,13 @@ typedef struct FastpathFindDownlinkMeta
 	int			leafStride;
 
 	/*
+	 * fastpath_search_leaf_items_any() can search leaf chunks item by item:
+	 * the key columns lead fixed-format leaf tuples, which may vary in size.
+	 * Implied by leafSearch.
+	 */
+	bool		leafItemSearch;
+
+	/*
 	 * Per key column: 1 for an exclusive lower bound, -1 for an exclusive
 	 * upper bound, 0 otherwise.  An exclusive bound equal to an item's value
 	 * sorts after (lower) or before (upper) the item, whatever the later
@@ -104,6 +117,7 @@ fastpath_find_downlink_disable(FastpathFindDownlinkMeta *meta)
 {
 	meta->enabled = false;
 	meta->leafSearch = false;
+	meta->leafItemSearch = false;
 }
 
 typedef enum
@@ -120,6 +134,8 @@ extern void can_fastpath_find_downlink(OBTreeFindPageContext *context,
 									   FastpathFindDownlinkMeta *meta);
 extern bool fastpath_search_leaf_items(FastpathFindDownlinkMeta *meta,
 									   BTreePageItemLocator *loc);
+extern bool fastpath_search_leaf_items_any(FastpathFindDownlinkMeta *meta,
+										   BTreePageItemLocator *loc);
 #define FASTPATH_PREFETCH_MAX 16
 
 /* A leaf's chunk of a key as the prefetch found it: index -1 if it did not */
