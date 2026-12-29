@@ -3360,6 +3360,57 @@ get_checkpoint_number(BTreeDescr *desc, OInMemoryBlkno blkno,
 }
 
 /*
+ * A split of an already captured leaf adds a live page that is absent from
+ * the checkpoint image.  The caller holds the leaf lock and copyBlknoLock.
+ * We need the image boundary here, including equality, independently of
+ * whether get_checkpoint_number() would allow the page to be evicted.
+ */
+bool
+checkpoint_leaf_split_behind(BTreeDescr *desc, Page page)
+{
+	OFixedKey	cur_key;
+	CurKeyType	cur_key_type;
+	int			before_changecount,
+				after_changecount;
+	bool		same_tree;
+	OTuple		hikey;
+
+	Assert(O_PAGE_IS(page, LEAF));
+	Assert(LWLockHeldByMe(&BTREE_GET_META(desc)->copyBlknoLock));
+	while (true)
+	{
+		chkp_save_changecount_before(checkpoint_state, before_changecount);
+		if (before_changecount & 1)
+			continue;
+
+		same_tree = chkp_ordering_cmp(desc->type, desc->oids.datoid,
+									  desc->oids.spcoid, desc->oids.relnode,
+									  checkpoint_state->treeType,
+									  checkpoint_state->datoid,
+									  checkpoint_state->tablespace,
+									  checkpoint_state->relnode) == 0;
+		cur_key_type = checkpoint_state->curKeyType;
+		if (same_tree && cur_key_type == CurKeyValue)
+			copy_from_fixed_shmem_key(&cur_key, &checkpoint_state->curKeyValue);
+
+		chkp_save_changecount_after(checkpoint_state, after_changecount);
+		if (before_changecount == after_changecount)
+			break;
+	}
+
+	if (!same_tree)
+		return false;
+	if (cur_key_type == CurKeyGreatest)
+		return true;
+	if (cur_key_type != CurKeyValue || O_PAGE_IS(page, RIGHTMOST))
+		return false;
+
+	BTREE_PAGE_GET_HIKEY(hikey, page);
+	return o_btree_cmp(desc, &hikey, BTreeKeyNonLeafKey,
+					   &cur_key.tuple, BTreeKeyNonLeafKey) <= 0;
+}
+
+/*
  * Sets the autonomous level by backend. It should not be called for leafs.
  */
 void
@@ -3417,6 +3468,11 @@ checkpoint_ix(int flags, BTreeDescr *descr)
 	Assert(ORootPageIsValid(descr) && OMetaPageIsValid(descr));
 	meta_page = BTREE_GET_META(descr);
 	meta_page->dirtyFlag1 = false;
+
+	/* Start with a fresh delta even if a previous walk was abandoned. */
+	LWLockAcquire(&meta_page->copyBlknoLock, LW_EXCLUSIVE);
+	pg_atomic_write_u32(&meta_page->checkpointLeafPagesDelta, 0);
+	LWLockRelease(&meta_page->copyBlknoLock);
 
 	/* Make checkpoint of the tree itself */
 	init_writeback(&writeback, flags, is_compressed);
@@ -3488,19 +3544,29 @@ checkpoint_ix(int flags, BTreeDescr *descr)
 	 */
 	LWLockAcquire(&meta_page->copyBlknoLock, LW_EXCLUSIVE);
 
-	chkp_inc_changecount_before(checkpoint_state);
-	checkpoint_state->curKeyType = CurKeyFinished;
-	chkp_inc_changecount_after(checkpoint_state);
-
-	/* Make header for the map file... */
+	/*
+	 * Make header for the map file...  Read leafPagesNum and the delta before
+	 * switching to CurKeyFinished: once the key is finished, merges stop
+	 * counting themselves in the delta, so one landing between the two steps
+	 * would be missed by the header.  Merges and splits adjust both under
+	 * this lock, so the pair read here is consistent.
+	 */
 	header.rootDownlink = root_downlink;
 	if (orioledb_s3_mode)
 		header.datafileLength = pg_atomic_read_u64(&meta_page->datafileLength[chkpNum % 2]);
 	else
 		header.datafileLength = pg_atomic_read_u64(&meta_page->datafileLength[0]);
-	header.leafPagesNum = pg_atomic_read_u32(&meta_page->leafPagesNum);
+	/* Undo the effect of leaf splits and merges behind this walk. */
+	header.leafPagesNum = pg_atomic_read_u32(&meta_page->leafPagesNum) +
+		pg_atomic_exchange_u32(&meta_page->checkpointLeafPagesDelta, 0);
 	header.ctid = pg_atomic_read_u64(&meta_page->ctid);
 	header.bridgeCtid = pg_atomic_read_u64(&meta_page->bridge_ctid);
+
+	STOPEVENT(STOPEVENT_CHECKPOINT_HEADER_READ, NULL);
+
+	chkp_inc_changecount_before(checkpoint_state);
+	checkpoint_state->curKeyType = CurKeyFinished;
+	chkp_inc_changecount_after(checkpoint_state);
 
 	if (!orioledb_s3_mode && !is_compressed)
 	{
