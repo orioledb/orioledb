@@ -1483,13 +1483,15 @@ DROP FUNCTION qual_flip();
 DROP SEQUENCE qual_calls;
 DROP TABLE o_qual_once;
 
--- Bitmap scans over int4, int8 and ctid primary keys must return what a
--- seq scan returns.  The predicates make the scan jump across leaves, build
--- the key bitmap out of order (a range of the secondary key), union and
+-- Bitmap scans over int4, int8, ctid and composite primary keys must return
+-- what a seq scan returns.  The predicates make the scan jump across leaves,
+-- build the key bitmap out of order (a range of the secondary key), union and
 -- intersect bitmaps, and leave gaps of many bitmap chunks between keys.
 CREATE TABLE o_bm_i4 (id int4 PRIMARY KEY, k int4, v text) USING orioledb;
 CREATE TABLE o_bm_i8 (id int8 PRIMARY KEY, k int4, v text) USING orioledb;
 CREATE TABLE o_bm_np (id int4, k int4, v text) USING orioledb;
+CREATE TABLE o_bm_cp (g int4, id int4, k int4, v text, PRIMARY KEY (g, id))
+	USING orioledb;
 INSERT INTO o_bm_i4 SELECT k, k, repeat('x', 40) || k
 	FROM generate_series(-30000, 69999) k;
 -- int8 keys beyond the int4 range, negative ones included
@@ -1497,11 +1499,13 @@ INSERT INTO o_bm_i8 SELECT k::int8 * 3000000000, k, repeat('x', 40) || k
 	FROM generate_series(-30000, 69999) k;
 INSERT INTO o_bm_np SELECT k, k, repeat('x', 40) || k
 	FROM generate_series(-30000, 69999) k;
+INSERT INTO o_bm_cp SELECT k / 7, k, k, repeat('x', 40) || k
+	FROM generate_series(-30000, 69999) k;
 DO $$
 DECLARE
 	t text;
 BEGIN
-	FOREACH t IN ARRAY ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np'] LOOP
+	FOREACH t IN ARRAY ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp'] LOOP
 		EXECUTE format('CREATE INDEX ON %I ((k %% 500))', t);
 		EXECUTE format('CREATE INDEX ON %I ((k %% 499))', t);
 		EXECUTE format('CREATE INDEX ON %I ((k / 1000))', t);
@@ -1509,7 +1513,7 @@ BEGIN
 		EXECUTE format('CREATE INDEX ON %I ((k %% 40000))', t);
 	END LOOP;
 END $$;
-ANALYZE o_bm_i4, o_bm_i8, o_bm_np;
+ANALYZE o_bm_i4, o_bm_i8, o_bm_np, o_bm_cp;
 CREATE TABLE o_bm_preds (n int, p text);
 INSERT INTO o_bm_preds VALUES
 	(1, '(k % 500) = 7'),
@@ -1545,7 +1549,7 @@ BEGIN
 	PERFORM set_config('enable_bitmapscan', 'on', true);
 END $$;
 SELECT t, n, c.*
-	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np']) t, o_bm_preds,
+	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp']) t, o_bm_preds,
 		LATERAL bm_check(t, p) c
 	ORDER BY t, n;
 -- The same with the transaction's own updates, deletes and inserts
@@ -1553,20 +1557,24 @@ BEGIN;
 UPDATE o_bm_i4 SET v = v || 'u' WHERE (k % 500) IN (3, 7);
 UPDATE o_bm_i8 SET v = v || 'u' WHERE (k % 500) IN (3, 7);
 UPDATE o_bm_np SET v = v || 'u' WHERE (k % 500) IN (3, 7);
+UPDATE o_bm_cp SET v = v || 'u' WHERE (k % 500) IN (3, 7);
 DELETE FROM o_bm_i4 WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
 DELETE FROM o_bm_i8 WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
 DELETE FROM o_bm_np WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
+DELETE FROM o_bm_cp WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
 INSERT INTO o_bm_i4 SELECT k, k, 'new' FROM generate_series(70000, 71000) k;
 INSERT INTO o_bm_i8 SELECT k::int8 * 3000000000, k, 'new'
 	FROM generate_series(70000, 71000) k;
 INSERT INTO o_bm_np SELECT k, k, 'new' FROM generate_series(70000, 71000) k;
+INSERT INTO o_bm_cp SELECT k / 7, k, k, 'new'
+	FROM generate_series(70000, 71000) k;
 SELECT t, n, c.*
-	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np']) t, o_bm_preds,
+	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp']) t, o_bm_preds,
 		LATERAL bm_check(t, p) c
 	ORDER BY t, n;
 ROLLBACK;
 DROP FUNCTION bm_check;
-DROP TABLE o_bm_preds, o_bm_i4, o_bm_i8, o_bm_np;
+DROP TABLE o_bm_preds, o_bm_i4, o_bm_i8, o_bm_np, o_bm_cp;
 
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA bitmap_scan CASCADE;
