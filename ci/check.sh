@@ -62,8 +62,12 @@ elif [ $CHECK_TYPE = "valgrind_3" ]; then
 elif [ $CHECK_TYPE = "sanitize" ]; then
 	if [ $COMPILER = "clang" ]; then
 		FAKE_STACK=1
+		ASAN_PRELOAD=
 	else
 		FAKE_STACK=0 # it is really slow for gcc
+		# the real stack is poisoned, so the server needs libasan's
+		# longjmp interceptor, see ASAN_PRELOAD in the Makefile
+		ASAN_PRELOAD=$(gcc -print-file-name=libasan.so)
 	fi
 
 	for pass in $(seq 1 "$REPEATS"); do
@@ -83,7 +87,7 @@ elif [ $CHECK_TYPE = "sanitize" ]; then
 		max_uar_stack_size_log=25:
 	END
 	) \
-		make USE_PGXS=1 IS_DEV=1 installcheck -j $(nproc) || status=$?
+		make USE_PGXS=1 IS_DEV=1 ASAN_PRELOAD=$ASAN_PRELOAD installcheck -j $(nproc) || status=$?
 	done
 elif [ $CHECK_TYPE = "pg_tests" ]; then
     cd ../postgresql
