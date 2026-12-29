@@ -5313,9 +5313,148 @@ SELECT id FROM o_bridge_ioc_dropped WHERE message_id = 2;
 (1 row)
 
 RESET enable_seqscan;
+-- An INSERT ON CONFLICT that conflicts on the primary key used to leave its
+-- new bridge ctid in the bridge tree, pointing to the conflicting row, and
+-- in the bridged indexes, so an index scan returned that row for the values
+-- that were never inserted.
+CREATE TABLE o_bridge_ioc_orphan (
+	id text PRIMARY KEY,
+	k integer,
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_orphan_k ON o_bridge_ioc_orphan USING btree (k)
+	WITH (orioledb_index = off);
+WARNING:  using bridged btree index for orioledb
+DETAIL:  This feature is intended for testing purposes and is not recommended for normal usage.
+INSERT INTO o_bridge_ioc_orphan VALUES ('a', 1, 'orig'), ('b', 2, 'orig');
+INSERT INTO o_bridge_ioc_orphan VALUES ('b', 3, 'nothing')
+	ON CONFLICT DO NOTHING RETURNING *;
+ id | k | v 
+----+---+---
+(0 rows)
+
+INSERT INTO o_bridge_ioc_orphan VALUES ('a', 4, 'update')
+	ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *;
+ id | k |   v    
+----+---+--------
+ a  | 1 | update
+(1 row)
+
+BEGIN;
+INSERT INTO o_bridge_ioc_orphan VALUES ('b', 5, 'nothing in xact')
+	ON CONFLICT DO NOTHING RETURNING *;
+ id | k | v 
+----+---+---
+(0 rows)
+
+COMMIT;
+-- the bridge tree holds one entry per row
+SELECT orioledb_tbl_structure('o_bridge_ioc_orphan'::regclass, 'ne');
+                       orioledb_tbl_structure                        
+---------------------------------------------------------------------
+ Index o_bridge_ioc_orphan_pkey contents                            +
+ Page 0: level = 0, maxKeyLen = 16, nVacatedBytes = 0               +
+ state = free, datoid equal, relnode equal, ix_type = primary, dirty+
+     Leftmost, Rightmost                                            +
+   Chunk 0: offset = 0, location = 256, hikey location = 64         +
+     Item 0: offset = 264, tuple = ('(0,1)', 'a', '1', 'update')    +
+     Item 1: offset = 312, tuple = ('(0,2)', 'b', '2', 'orig')      +
+                                                                    +
+ Index index_bridge contents                                        +
+ Page 0: level = 0, maxKeyLen = 8, nVacatedBytes = 0                +
+ state = free, datoid equal, relnode equal, ix_type = bridge, dirty +
+     Leftmost, Rightmost                                            +
+   Chunk 0: offset = 0, location = 256, hikey location = 64         +
+     Item 0: offset = 272, tuple = ('(0,1)', 'a')                   +
+     Item 1: offset = 304, tuple = ('(0,2)', 'b')                   +
+     Item 2: deleted, offset = 336, tuple = ('(0,3)', 'b')          +
+     Item 3: deleted, offset = 368, tuple = ('(0,4)', 'a')          +
+     Item 4: deleted, offset = 400, tuple = ('(0,5)', 'b')          +
+                                                                    +
+ Index toast: not loaded                                            +
+ 
+(1 row)
+
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_ioc_orphan WHERE k = 3;
+                          QUERY PLAN                           
+---------------------------------------------------------------
+ Index Scan using o_bridge_ioc_orphan_k on o_bridge_ioc_orphan
+   Index Cond: (k = 3)
+(2 rows)
+
+SELECT * FROM o_bridge_ioc_orphan WHERE k IN (3, 4, 5);
+ id | k | v 
+----+---+---
+(0 rows)
+
+SELECT * FROM o_bridge_ioc_orphan WHERE k IN (1, 2) ORDER BY id;
+ id | k |   v    
+----+---+--------
+ a  | 1 | update
+ b  | 2 | orig
+(2 rows)
+
+RESET enable_seqscan;
+-- a non-conflicting INSERT ON CONFLICT still goes into the bridged index
+INSERT INTO o_bridge_ioc_orphan VALUES ('c', 6, 'new')
+	ON CONFLICT DO NOTHING RETURNING *;
+ id | k |  v  
+----+---+-----
+ c  | 6 | new
+(1 row)
+
+SET enable_seqscan = off;
+SELECT * FROM o_bridge_ioc_orphan WHERE k = 6;
+ id | k |  v  
+----+---+-----
+ c  | 6 | new
+(1 row)
+
+RESET enable_seqscan;
+-- The same through a GIN index and a bitmap scan
+CREATE TABLE o_bridge_ioc_orphan_gin (
+	id integer PRIMARY KEY,
+	tags integer[],
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_orphan_gin_tags ON o_bridge_ioc_orphan_gin
+	USING gin (tags);
+INSERT INTO o_bridge_ioc_orphan_gin
+	SELECT n, ARRAY[n % 1000 + 10], 'fill' FROM generate_series(1, 20000) n;
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{1}', 'orig');
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{3}', 'nothing')
+	ON CONFLICT DO NOTHING;
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{4}', 'update')
+	ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+ANALYZE o_bridge_ioc_orphan_gin;
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+	SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{3}';
+                       QUERY PLAN                        
+---------------------------------------------------------
+ Custom Scan (o_scan) on o_bridge_ioc_orphan_gin
+   Bitmap heap scan
+   Recheck Cond: (tags @> '{3}'::integer[])
+   ->  Bitmap Index Scan on o_bridge_ioc_orphan_gin_tags
+         Index Cond: (tags @> '{3}'::integer[])
+(5 rows)
+
+SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{3}' OR tags @> '{4}';
+ id | tags | v 
+----+------+---
+(0 rows)
+
+SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{1}';
+ id | tags |   v    
+----+------+--------
+ -1 | {1}  | update
+(1 row)
+
+RESET enable_seqscan;
 DROP EXTENSION pageinspect;
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to 43 other objects
+NOTICE:  drop cascades to 45 other objects
 DETAIL:  drop cascades to table o_test_ix_ams
 drop cascades to table o_test_bridging_with_regular_no_pkey
 drop cascades to table o_test_bridging_with_regular_pkey
@@ -5359,6 +5498,8 @@ drop cascades to table o_bridge_expr
 drop cascades to table o_bridge_ioc_sk
 drop cascades to table o_bridge_ioc_plainsk
 drop cascades to table o_bridge_ioc_dropped
+drop cascades to table o_bridge_ioc_orphan
+drop cascades to table o_bridge_ioc_orphan_gin
 DROP SCHEMA index_bridging CASCADE;
 NOTICE:  drop cascades to 6 other objects
 DETAIL:  drop cascades to function btree_index_content(name)

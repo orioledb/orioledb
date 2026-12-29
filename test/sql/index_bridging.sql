@@ -1463,6 +1463,63 @@ SET enable_seqscan = off;
 SELECT id FROM o_bridge_ioc_dropped WHERE message_id = 2;
 RESET enable_seqscan;
 
+-- An INSERT ON CONFLICT that conflicts on the primary key used to leave its
+-- new bridge ctid in the bridge tree, pointing to the conflicting row, and
+-- in the bridged indexes, so an index scan returned that row for the values
+-- that were never inserted.
+CREATE TABLE o_bridge_ioc_orphan (
+	id text PRIMARY KEY,
+	k integer,
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_orphan_k ON o_bridge_ioc_orphan USING btree (k)
+	WITH (orioledb_index = off);
+INSERT INTO o_bridge_ioc_orphan VALUES ('a', 1, 'orig'), ('b', 2, 'orig');
+INSERT INTO o_bridge_ioc_orphan VALUES ('b', 3, 'nothing')
+	ON CONFLICT DO NOTHING RETURNING *;
+INSERT INTO o_bridge_ioc_orphan VALUES ('a', 4, 'update')
+	ON CONFLICT (id) DO UPDATE SET v = excluded.v RETURNING *;
+BEGIN;
+INSERT INTO o_bridge_ioc_orphan VALUES ('b', 5, 'nothing in xact')
+	ON CONFLICT DO NOTHING RETURNING *;
+COMMIT;
+-- the bridge tree holds one entry per row
+SELECT orioledb_tbl_structure('o_bridge_ioc_orphan'::regclass, 'ne');
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF) SELECT * FROM o_bridge_ioc_orphan WHERE k = 3;
+SELECT * FROM o_bridge_ioc_orphan WHERE k IN (3, 4, 5);
+SELECT * FROM o_bridge_ioc_orphan WHERE k IN (1, 2) ORDER BY id;
+RESET enable_seqscan;
+-- a non-conflicting INSERT ON CONFLICT still goes into the bridged index
+INSERT INTO o_bridge_ioc_orphan VALUES ('c', 6, 'new')
+	ON CONFLICT DO NOTHING RETURNING *;
+SET enable_seqscan = off;
+SELECT * FROM o_bridge_ioc_orphan WHERE k = 6;
+RESET enable_seqscan;
+
+-- The same through a GIN index and a bitmap scan
+CREATE TABLE o_bridge_ioc_orphan_gin (
+	id integer PRIMARY KEY,
+	tags integer[],
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_orphan_gin_tags ON o_bridge_ioc_orphan_gin
+	USING gin (tags);
+INSERT INTO o_bridge_ioc_orphan_gin
+	SELECT n, ARRAY[n % 1000 + 10], 'fill' FROM generate_series(1, 20000) n;
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{1}', 'orig');
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{3}', 'nothing')
+	ON CONFLICT DO NOTHING;
+INSERT INTO o_bridge_ioc_orphan_gin VALUES (-1, '{4}', 'update')
+	ON CONFLICT (id) DO UPDATE SET v = excluded.v;
+ANALYZE o_bridge_ioc_orphan_gin;
+SET enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+	SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{3}';
+SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{3}' OR tags @> '{4}';
+SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{1}';
+RESET enable_seqscan;
+
 DROP EXTENSION pageinspect;
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA index_bridging CASCADE;

@@ -644,6 +644,7 @@ orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 	OTableDescr *descr;
 	OTuple		tup;
 	OIndexDescr *id;
+	ItemPointerData bridgeCtid;
 
 	o_serializable_lock_relation(RelationGetRelid(rel));
 
@@ -671,6 +672,7 @@ orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 
 		fill_current_oxid_osnapshot(&oxid, &oSnapshot);
 		o_apply_new_bridge_index_ctid(descr, rel, slot, oSnapshot.csn, true);
+		bridgeCtid = ((OTableSlot *) slot)->bridge_ctid;
 	}
 
 	tts_orioledb_toast(slot, descr);
@@ -684,6 +686,20 @@ orioledb_tuple_insert_with_arbiter(ResultRelInfo *rinfo,
 
 	slot = o_tbl_insert_with_arbiter(rel, descr, slot, arbiterIndexes, cid,
 									 lockmode, lockedSlot, estate, rinfo);
+
+	/*
+	 * No row was inserted (conflict, or a retry from the executor): drop the
+	 * bridge entry made above, or it stays and resolves the bridge ctid to
+	 * the conflicting row.  A retry takes a new bridge ctid.
+	 */
+	if (slot == NULL && descr->bridge)
+	{
+		OSnapshot	oSnapshot;
+		OXid		oxid;
+
+		fill_current_oxid_osnapshot(&oxid, &oSnapshot);
+		delete_old_bridge_index_ctid(descr, rel, &bridgeCtid, oSnapshot.csn);
+	}
 
 	return slot;
 }
