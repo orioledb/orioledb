@@ -1537,6 +1537,63 @@ SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{3}' OR tags @> '{4}';
 SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{1}';
 RESET enable_seqscan;
 
+-- Targetless ON CONFLICT DO NOTHING conflicting on a bridged UNIQUE index
+-- must roll back the primary key and OrioleDB secondary indexes inserted
+-- in the first loop (issue #1876).
+CREATE TABLE o_bridge_ioc_uniq (
+	id text PRIMARY KEY,
+	s int,
+	u int,
+	k int,
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_uniq_s ON o_bridge_ioc_uniq (s);
+CREATE UNIQUE INDEX o_bridge_ioc_uniq_u ON o_bridge_ioc_uniq
+	USING btree (u) WITH (orioledb_index = off);
+CREATE INDEX o_bridge_ioc_uniq_k ON o_bridge_ioc_uniq
+	USING btree (k) WITH (orioledb_index = off);
+INSERT INTO o_bridge_ioc_uniq VALUES ('a', 100, 10, 1, 'orig');
+INSERT INTO o_bridge_ioc_uniq VALUES ('fresh_pk', 200, 10, 2, 'dup')
+	ON CONFLICT DO NOTHING RETURNING *;
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq ORDER BY id;
+SET enable_seqscan = off;
+RESET enable_indexscan;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE u = 10 ORDER BY id;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE s = 200 ORDER BY id;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE k = 2 ORDER BY id;
+SELECT count(*) FROM bt_page_items('o_bridge_ioc_uniq_u', 1);
+SELECT count(*) FROM bt_page_items('o_bridge_ioc_uniq_k', 1);
+-- Inserting the same PK later with a non-conflicting unique value succeeds.
+INSERT INTO o_bridge_ioc_uniq VALUES ('fresh_pk', 200, 20, 2, 'real')
+	ON CONFLICT DO NOTHING RETURNING id, u, v;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE u = 20 ORDER BY id;
+SELECT orioledb_tbl_check('o_bridge_ioc_uniq'::regclass, true);
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+
+-- Non-arbiter PK with an OrioleDB unique arbiter and a bridged GiST exclusion
+-- constraint: writing bridged indexes after the second loop must still let
+-- the exclusion check skip our own newly inserted primary-key row.
+CREATE TABLE o_bridge_ioc_excl (
+	id int PRIMARY KEY,
+	u int UNIQUE,
+	r int4range,
+	v text,
+	EXCLUDE USING gist (r WITH &&)
+) USING orioledb;
+INSERT INTO o_bridge_ioc_excl VALUES (1, 10, '[1,5)', 'first')
+	ON CONFLICT (u) DO NOTHING RETURNING id, u, v;
+INSERT INTO o_bridge_ioc_excl VALUES (2, 10, '[10,15)', 'skip')
+	ON CONFLICT (u) DO NOTHING RETURNING id, u, v;
+INSERT INTO o_bridge_ioc_excl VALUES (2, 10, '[10,15)', 'upd')
+	ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v RETURNING id, u, v;
+INSERT INTO o_bridge_ioc_excl VALUES (3, 20, '[20,25)', 'second')
+	ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v RETURNING id, u, v;
+SELECT id, u, r, v FROM o_bridge_ioc_excl ORDER BY id;
+
 DROP EXTENSION pageinspect;
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA index_bridging CASCADE;

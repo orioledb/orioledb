@@ -1,6 +1,7 @@
 setup
 {
 	CREATE EXTENSION IF NOT EXISTS orioledb;
+	CREATE EXTENSION IF NOT EXISTS pageinspect;
 
 	CREATE TABLE o_bridge_refind (
 		id int NOT NULL PRIMARY KEY,
@@ -21,12 +22,22 @@ setup
 	INSERT INTO o_bridge_conc
 		SELECT i, point(i, i), 'initial' FROM generate_series(1, 10) i;
 	CREATE INDEX ON o_bridge_conc USING gist(pos);
+
+	CREATE TABLE o_bridge_ioc_retry (
+		id int NOT NULL PRIMARY KEY,
+		other_u int UNIQUE,
+		k int,
+		v text
+	) USING orioledb WITH (index_bridging);
+	CREATE INDEX o_bridge_ioc_retry_k ON o_bridge_ioc_retry
+		USING btree (k) WITH (orioledb_index = off);
 }
 
 teardown
 {
 	DROP TABLE o_bridge_refind;
 	DROP TABLE o_bridge_conc;
+	DROP TABLE o_bridge_ioc_retry;
 }
 
 session "s1"
@@ -45,6 +56,29 @@ step "s1_select" {
 	SET enable_bitmapscan = off;
 	SELECT id, pos, val FROM o_bridge_conc
 		WHERE pos <@ box '(0,0),(20,20)' ORDER BY id;
+}
+
+step "s1_ioc_contend" {
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 200, 7, 'contender')
+		ON CONFLICT (other_u) DO NOTHING;
+}
+
+step "s1_ioc_verify" {
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_indexonlyscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	RESET enable_indexonlyscan;
+	SELECT 'ios' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SELECT count(DISTINCT ctid) AS distinct_ctids, count(*) AS total_items
+		FROM bt_page_items('o_bridge_ioc_retry_k', 1);
+	SELECT orioledb_tbl_check('o_bridge_ioc_retry'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
 }
 
 session "s2"
@@ -81,7 +115,17 @@ step "s2_commit" {
 	COMMIT;
 }
 
+step "s2_rollback" {
+	ROLLBACK;
+}
+
+step "s2_ioc_hold" {
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 100, 7, 'holder');
+}
+
 permutation "s1_setup" "s2_arm" "s1_count" "s2_delete_and_release"
 permutation "s2_begin" "s2_update" "s1_select" "s2_commit"
 permutation "s2_begin" "s2_delete" "s1_select" "s2_commit"
 permutation "s2_begin" "s2_insert" "s1_select" "s2_commit"
+permutation "s2_begin" "s2_ioc_hold" "s1_ioc_contend" "s2_rollback" "s1_ioc_verify"
+permutation "s2_begin" "s2_ioc_hold" "s1_ioc_contend" "s2_commit" "s1_ioc_verify"

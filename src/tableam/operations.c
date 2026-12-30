@@ -1272,6 +1272,15 @@ o_tbl_insert_with_arbiter(Relation rel,
 										   bridgeArbiterIndexes))
 #endif
 			{
+				/*
+				 * Roll back any OrioleDB index inserts made in the first loop
+				 * (e.g. the primary key for targetless ON CONFLICT DO
+				 * NOTHING) before locking or returning NULL.
+				 */
+				release_undo_size(UndoLogRegular);
+				apply_undo_stack(UndoLogRegular, oxid, &undoStackLocations, true);
+				oxid_notify_all();
+
 				if (lockedSlot)
 				{
 					TM_Result	test;
@@ -1422,22 +1431,55 @@ o_tbl_insert_with_arbiter(Relation rel,
 					return NULL;
 				}
 			}
+		}
 
+		ioc_arg.copyPrimaryOxid = true;
+		for (i = 0; (i < descr->nIndices) && success; i++)
+		{
+			OBTreeModifyResult result;
+
+			if (arbiterIndexes == NIL ||
+				list_member_oid(arbiterIndexes, descr->indices[i]->oids.reloid))
+				continue;
+
+			if (!o_is_index_predicate_satisfied(descr->indices[i], slot,
+												descr->indices[i]->econtext))
+				continue;
+
+			ioc_arg.conflictIxNum = InvalidIndexNumber;
+			callbackInfo.postUndoRecorded = (i == PrimaryIndexNumber)
+				? set_pending_sk_marker_from_ioc_arg : NULL;
+			result = o_tbl_index_insert(descr, descr->indices[i], NULL, slot,
+										oxid, csn, &callbackInfo,
+										UNIQUE_CHECK_YES);
+			if (i == PrimaryIndexNumber)
+				fire_sk_modify_pending_stopevent(descr, 1, false);
+
+			if (result != OBTreeModifyResultInserted)
+			{
+				success = false;
+				failedIndexNumber = i;
+			}
+		}
+
+		if (descr->bridge && success)
+		{
 			/*
 			 * Insert into the bridged indexes only.
 			 *
+			 * This runs after both OrioleDB index loops above have succeeded:
+			 * bridged indexes have no undo, so writing them before the second
+			 * loop would leave duplicate entries if a concurrent non-arbiter
+			 * PK conflict triggers a wait/retry (issue #1877).
+			 *
 			 * ExecInsertIndexTuples() walks every index of the result
-			 * relation, but OrioleDB's own non-arbiter indexes are none of
-			 * its business here: the loop below writes them itself, and it
-			 * does so with the ON CONFLICT wait callbacks and undo/retry
-			 * handling that a bare index insert lacks.  Handing it the full
-			 * set makes it write those trees a second time through
-			 * orioledb_aminsert(), so the loop below then meets the row we
-			 * just inserted ourselves and reports a false unique violation
-			 * (issue #1275); an arbiter written a second time with
-			 * UNIQUE_CHECK_PARTIAL instead trips a speculative conflict with
-			 * ourselves.  Temporarily narrow the result relation to the
-			 * bridged indexes for the duration of the call.
+			 * relation, but OrioleDB's own indexes were already written above
+			 * with ON CONFLICT wait callbacks and undo/retry handling.
+			 * Handing it the full set would write them a second time through
+			 * orioledb_aminsert(), triggering false unique or speculative
+			 * conflicts with ourselves (issue #1275).  Temporarily narrow the
+			 * result relation to the bridged indexes for the duration of the
+			 * call.
 			 *
 			 * The table stays bridged once its bridged indexes are dropped;
 			 * then there is nothing left for the call to do.  The arrays are
@@ -1552,31 +1594,6 @@ o_tbl_insert_with_arbiter(Relation rel,
 				}
 
 				success = false;
-			}
-		}
-
-		ioc_arg.copyPrimaryOxid = true;
-		for (i = 0; (i < descr->nIndices) && success; i++)
-		{
-			OBTreeModifyResult result;
-
-			if (arbiterIndexes == NIL ||
-				list_member_oid(arbiterIndexes, descr->indices[i]->oids.reloid))
-				continue;
-
-			if (!o_is_index_predicate_satisfied(descr->indices[i], slot,
-												descr->indices[i]->econtext))
-				continue;
-
-			ioc_arg.conflictIxNum = InvalidIndexNumber;
-			result = o_tbl_index_insert(descr, descr->indices[i], NULL, slot,
-										oxid, csn, &callbackInfo,
-										UNIQUE_CHECK_YES);
-
-			if (result != OBTreeModifyResultInserted)
-			{
-				success = false;
-				failedIndexNumber = i;
 			}
 		}
 

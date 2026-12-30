@@ -5578,9 +5578,142 @@ SELECT * FROM o_bridge_ioc_orphan_gin WHERE tags @> '{1}';
 (1 row)
 
 RESET enable_seqscan;
+-- Targetless ON CONFLICT DO NOTHING conflicting on a bridged UNIQUE index
+-- must roll back the primary key and OrioleDB secondary indexes inserted
+-- in the first loop (issue #1876).
+CREATE TABLE o_bridge_ioc_uniq (
+	id text PRIMARY KEY,
+	s int,
+	u int,
+	k int,
+	v text
+) USING orioledb WITH (index_bridging);
+CREATE INDEX o_bridge_ioc_uniq_s ON o_bridge_ioc_uniq (s);
+CREATE UNIQUE INDEX o_bridge_ioc_uniq_u ON o_bridge_ioc_uniq
+	USING btree (u) WITH (orioledb_index = off);
+WARNING:  using bridged btree index for orioledb
+DETAIL:  This feature is intended for testing purposes and is not recommended for normal usage.
+CREATE INDEX o_bridge_ioc_uniq_k ON o_bridge_ioc_uniq
+	USING btree (k) WITH (orioledb_index = off);
+WARNING:  using bridged btree index for orioledb
+DETAIL:  This feature is intended for testing purposes and is not recommended for normal usage.
+INSERT INTO o_bridge_ioc_uniq VALUES ('a', 100, 10, 1, 'orig');
+INSERT INTO o_bridge_ioc_uniq VALUES ('fresh_pk', 200, 10, 2, 'dup')
+	ON CONFLICT DO NOTHING RETURNING *;
+ id | s | u | k | v 
+----+---+---+---+---
+(0 rows)
+
+SET enable_seqscan = on;
+SET enable_indexscan = off;
+SET enable_bitmapscan = off;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq ORDER BY id;
+ id |  s  | u  | k |  v   
+----+-----+----+---+------
+ a  | 100 | 10 | 1 | orig
+(1 row)
+
+SET enable_seqscan = off;
+RESET enable_indexscan;
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE u = 10 ORDER BY id;
+ id |  s  | u  | k |  v   
+----+-----+----+---+------
+ a  | 100 | 10 | 1 | orig
+(1 row)
+
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE s = 200 ORDER BY id;
+ id | s | u | k | v 
+----+---+---+---+---
+(0 rows)
+
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE k = 2 ORDER BY id;
+ id | s | u | k | v 
+----+---+---+---+---
+(0 rows)
+
+SELECT count(*) FROM bt_page_items('o_bridge_ioc_uniq_u', 1);
+ count 
+-------
+     1
+(1 row)
+
+SELECT count(*) FROM bt_page_items('o_bridge_ioc_uniq_k', 1);
+ count 
+-------
+     1
+(1 row)
+
+-- Inserting the same PK later with a non-conflicting unique value succeeds.
+INSERT INTO o_bridge_ioc_uniq VALUES ('fresh_pk', 200, 20, 2, 'real')
+	ON CONFLICT DO NOTHING RETURNING id, u, v;
+    id    | u  |  v   
+----------+----+------
+ fresh_pk | 20 | real
+(1 row)
+
+SELECT id, s, u, k, v FROM o_bridge_ioc_uniq WHERE u = 20 ORDER BY id;
+    id    |  s  | u  | k |  v   
+----------+-----+----+---+------
+ fresh_pk | 200 | 20 | 2 | real
+(1 row)
+
+SELECT orioledb_tbl_check('o_bridge_ioc_uniq'::regclass, true);
+ orioledb_tbl_check 
+--------------------
+ t
+(1 row)
+
+RESET enable_seqscan;
+RESET enable_bitmapscan;
+-- Non-arbiter PK with an OrioleDB unique arbiter and a bridged GiST exclusion
+-- constraint: writing bridged indexes after the second loop must still let
+-- the exclusion check skip our own newly inserted primary-key row.
+CREATE TABLE o_bridge_ioc_excl (
+	id int PRIMARY KEY,
+	u int UNIQUE,
+	r int4range,
+	v text,
+	EXCLUDE USING gist (r WITH &&)
+) USING orioledb;
+NOTICE:  index bridging is enabled for orioledb table 'o_bridge_ioc_excl'
+DETAIL:  index access method 'gist' is supported only via index bridging for OrioleDB table
+INSERT INTO o_bridge_ioc_excl VALUES (1, 10, '[1,5)', 'first')
+	ON CONFLICT (u) DO NOTHING RETURNING id, u, v;
+ id | u  |   v   
+----+----+-------
+  1 | 10 | first
+(1 row)
+
+INSERT INTO o_bridge_ioc_excl VALUES (2, 10, '[10,15)', 'skip')
+	ON CONFLICT (u) DO NOTHING RETURNING id, u, v;
+ id | u | v 
+----+---+---
+(0 rows)
+
+INSERT INTO o_bridge_ioc_excl VALUES (2, 10, '[10,15)', 'upd')
+	ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v RETURNING id, u, v;
+ id | u  |  v  
+----+----+-----
+  1 | 10 | upd
+(1 row)
+
+INSERT INTO o_bridge_ioc_excl VALUES (3, 20, '[20,25)', 'second')
+	ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v RETURNING id, u, v;
+ id | u  |   v    
+----+----+--------
+  3 | 20 | second
+(1 row)
+
+SELECT id, u, r, v FROM o_bridge_ioc_excl ORDER BY id;
+ id | u  |    r    |   v    
+----+----+---------+--------
+  1 | 10 | [1,5)   | upd
+  3 | 20 | [20,25) | second
+(2 rows)
+
 DROP EXTENSION pageinspect;
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to 45 other objects
+NOTICE:  drop cascades to 47 other objects
 DETAIL:  drop cascades to table o_test_ix_ams
 drop cascades to table o_test_bridging_with_regular_no_pkey
 drop cascades to table o_test_bridging_with_regular_pkey
@@ -5626,6 +5759,8 @@ drop cascades to table o_bridge_ioc_plainsk
 drop cascades to table o_bridge_ioc_dropped
 drop cascades to table o_bridge_ioc_orphan
 drop cascades to table o_bridge_ioc_orphan_gin
+drop cascades to table o_bridge_ioc_uniq
+drop cascades to table o_bridge_ioc_excl
 DROP SCHEMA index_bridging CASCADE;
 NOTICE:  drop cascades to 6 other objects
 DETAIL:  drop cascades to function btree_index_content(name)

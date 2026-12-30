@@ -127,3 +127,120 @@ id|pos    |val
 step s2_commit: 
 	COMMIT;
 
+
+starting permutation: s2_begin s2_ioc_hold s1_ioc_contend s2_rollback s1_ioc_verify
+step s2_begin: 
+	BEGIN;
+
+step s2_ioc_hold: 
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 100, 7, 'holder');
+
+step s1_ioc_contend: 
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 200, 7, 'contender')
+		ON CONFLICT (other_u) DO NOTHING;
+ <waiting ...>
+step s2_rollback: 
+	ROLLBACK;
+
+step s1_ioc_contend: <... completed>
+step s1_ioc_verify: 
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_indexonlyscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	RESET enable_indexonlyscan;
+	SELECT 'ios' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SELECT count(DISTINCT ctid) AS distinct_ctids, count(*) AS total_items
+		FROM bt_page_items('o_bridge_ioc_retry_k', 1);
+	SELECT orioledb_tbl_check('o_bridge_ioc_retry'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
+
+scan|id|other_u|k|v        
+----+--+-------+-+---------
+seq | 1|    200|7|contender
+(1 row)
+
+scan|id|other_u|k|v        
+----+--+-------+-+---------
+idx | 1|    200|7|contender
+(1 row)
+
+scan|id|other_u|k|v        
+----+--+-------+-+---------
+ios | 1|    200|7|contender
+(1 row)
+
+distinct_ctids|total_items
+--------------+-----------
+             2|          2
+(1 row)
+
+orioledb_tbl_check
+------------------
+t                 
+(1 row)
+
+
+starting permutation: s2_begin s2_ioc_hold s1_ioc_contend s2_commit s1_ioc_verify
+step s2_begin: 
+	BEGIN;
+
+step s2_ioc_hold: 
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 100, 7, 'holder');
+
+step s1_ioc_contend: 
+	INSERT INTO o_bridge_ioc_retry VALUES (1, 200, 7, 'contender')
+		ON CONFLICT (other_u) DO NOTHING;
+ <waiting ...>
+step s2_commit: 
+	COMMIT;
+
+step s1_ioc_contend: <... completed>
+ERROR:  duplicate key value violates unique constraint "o_bridge_ioc_retry_pkey"
+step s1_ioc_verify: 
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_indexonlyscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	RESET enable_indexonlyscan;
+	SELECT 'ios' AS scan, id, other_u, k, v FROM o_bridge_ioc_retry WHERE k = 7;
+	SELECT count(DISTINCT ctid) AS distinct_ctids, count(*) AS total_items
+		FROM bt_page_items('o_bridge_ioc_retry_k', 1);
+	SELECT orioledb_tbl_check('o_bridge_ioc_retry'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
+
+scan|id|other_u|k|v     
+----+--+-------+-+------
+seq | 1|    100|7|holder
+(1 row)
+
+scan|id|other_u|k|v     
+----+--+-------+-+------
+idx | 1|    100|7|holder
+(1 row)
+
+scan|id|other_u|k|v     
+----+--+-------+-+------
+ios | 1|    100|7|holder
+(1 row)
+
+distinct_ctids|total_items
+--------------+-----------
+             1|          1
+(1 row)
+
+orioledb_tbl_check
+------------------
+t                 
+(1 row)
+
