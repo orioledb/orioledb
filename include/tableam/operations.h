@@ -108,6 +108,8 @@ extern TupleTableSlot *o_tbl_insert_with_arbiter(Relation rel,
 												 ResultRelInfo *resultRelInfo);
 extern void fill_key_bound(TupleTableSlot *slot, OIndexDescr *idx,
 						   OBTreeKeyBound *bound);
+extern bool o_is_keys_eq(OIndexDescr *id, OBTreeKeyBound *k1,
+						 OBTreeKeyBound *k2);
 extern OBTreeModifyResult o_tbl_index_insert(OTableDescr *descr,
 											 OIndexDescr *id,
 											 OTuple *own_tup,

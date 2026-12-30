@@ -321,7 +321,6 @@ static OBTreeModifyCallbackAction o_lock_deleted_callback(BTreeDescr *descr, OTu
 														  RowLockMode *lock_mode, BTreeLocationHint *hint,
 														  void *arg);
 void		fill_key_bound(TupleTableSlot *slot, OIndexDescr *idx, OBTreeKeyBound *bound);
-static inline bool is_keys_eq(OIndexDescr *id, OBTreeKeyBound *k1, OBTreeKeyBound *k2);
 static void o_report_duplicate(Relation rel, OIndexDescr *id,
 							   TupleTableSlot *slot);
 
@@ -1916,7 +1915,7 @@ o_tbl_update(OTableDescr *descr, TupleTableSlot *slot,
 								RelationGetRelationName(rel),
 								false);
 
-	if (is_keys_eq(GET_PRIMARY(descr), oldPkey, &newPkey))
+	if (o_is_keys_eq(GET_PRIMARY(descr), oldPkey, &newPkey))
 	{
 		mres = o_tbl_indices_overwrite(descr, &newPkey, slot, oxid, csn,
 									   hint, arg);
@@ -2216,7 +2215,7 @@ o_update_secondary_index(OIndexDescr *id,
 	fill_key_bound(oldSlot, id, &old_key);
 	fill_key_bound(newSlot, id, &new_key);
 
-	if (is_keys_eq(id, &old_key, &new_key) && (old_valid == new_valid))
+	if (o_is_keys_eq(id, &old_key, &new_key) && (old_valid == new_valid))
 		return res;
 
 	/*
@@ -3281,8 +3280,8 @@ o_lock_deleted_callback(BTreeDescr *descr,
 /*
  * Check if two keys are binary equal.
  */
-static inline bool
-is_keys_eq(OIndexDescr *id, OBTreeKeyBound *k1, OBTreeKeyBound *k2)
+bool
+o_is_keys_eq(OIndexDescr *id, OBTreeKeyBound *k1, OBTreeKeyBound *k2)
 {
 	int			i,
 				n;
