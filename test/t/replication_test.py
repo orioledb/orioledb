@@ -1576,6 +1576,15 @@ class ReplicationTest(BaseTest):
 				INSERT INTO o_test DEFAULT VALUES;
 				ROLLBACK;
 				INSERT INTO o_test DEFAULT VALUES;
+			"""), ("ROLLBACK after RELEASE", """
+				-- RELEASE makes the builtin abort record finish the transaction
+				BEGIN;
+				ALTER TABLE o_test ADD COLUMN c int;
+				SAVEPOINT s;
+				INSERT INTO o_test DEFAULT VALUES;
+				RELEASE s;
+				ROLLBACK;
+				INSERT INTO o_test DEFAULT VALUES;
 			""")):
 			with self.subTest(name):
 				# Only the insert after the rollback has two columns
