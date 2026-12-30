@@ -2357,12 +2357,10 @@ orioledb_usercache_hook(Datum arg, Oid arg1, Oid arg2, Oid arg3)
 	o_invalidate_descrs(arg1, arg2, arg3);
 }
 
-void
-o_invalidate_oids(ORelOids oids)
+static void
+send_descr_invalidation(ORelOids oids)
 {
 	SharedInvalidationMessage msg;
-
-	Assert(ORelOidsIsValid(oids));
 
 	msg.usr.id = SHAREDINVALUSERCACHE_ID;
 	msg.usr.arg1 = oids.datoid;
@@ -2373,6 +2371,25 @@ o_invalidate_oids(ORelOids oids)
 	VALGRIND_MAKE_MEM_DEFINED(&msg, sizeof(msg));
 
 	SendSharedInvalidMessages(&msg, 1);
+}
+
+void
+o_invalidate_oids(ORelOids oids)
+{
+	Assert(ORelOidsIsValid(oids));
+
+	send_descr_invalidation(oids);
+}
+
+/*
+ * Make every process drop all of its cached descriptors.
+ */
+void
+o_invalidate_all_oids(void)
+{
+	ORelOids	oids = {InvalidOid, InvalidOid, InvalidOid};
+
+	send_descr_invalidation(oids);
 }
 
 Datum

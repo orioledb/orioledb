@@ -4671,6 +4671,23 @@ clean_workers_oids(void)
 	}
 }
 
+/*
+ * Drop the descriptors built from system tree changes that were just undone.
+ *
+ * Call it after the undo is applied, otherwise a process can rebuild its
+ * descriptor from the metadata being rolled back.  Recovery workers process
+ * the shared invalidation when they next receive relation oids, so make the
+ * next modify record resend them.
+ */
+static void
+invalidate_descrs_after_undo(bool single)
+{
+	o_invalidate_descrs(InvalidOid, InvalidOid, InvalidOid);
+	o_invalidate_all_oids();
+	if (!single)
+		clean_workers_oids();
+}
+
 static void
 recovery_send_leader_oids(ORelOids oids, OIndexNumber ix_num,
 						  uint32 o_table_version,
@@ -5599,11 +5616,9 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 											 xlogPtr, -1, sync);
 				if (!commit && systree_modified)
 				{
-					o_invalidate_descrs(InvalidOid, InvalidOid, InvalidOid);
+					invalidate_descrs_after_undo(ctx->single);
 					ctx->descr = NULL;
 					ctx->indexDescr = NULL;
-					if (!ctx->single)
-						clean_workers_oids();
 				}
 				elog(DEBUG1, "OrioleDB recovery %s transaction with oxid=" UINT64_FORMAT ". "
 					 "Next WAL record starts at LSN %X/%X",
@@ -5867,11 +5882,9 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				recovery_rollback_to_savepoint(rec->u.rb_to_sp.parentSubid, -1);
 				if (cur_recovery_xid_state->systree_modified)
 				{
-					o_invalidate_descrs(InvalidOid, InvalidOid, InvalidOid);
+					invalidate_descrs_after_undo(ctx->single);
 					ctx->descr = NULL;
 					ctx->indexDescr = NULL;
-					if (!ctx->single)
-						clean_workers_oids();
 				}
 				break;
 			}
@@ -6295,11 +6308,7 @@ o_xact_redo_hook(TransactionId xid, XLogRecPtr lsn, bool commit)
 		recovery_finish_current_oxid(commit ? COMMITSEQNO_MAX_NORMAL - 1 : COMMITSEQNO_ABORTED,
 									 lsn, -1, sync);
 		if (!commit && systree_modified)
-		{
-			o_invalidate_descrs(InvalidOid, InvalidOid, InvalidOid);
-			if (!single && workers_pool != NULL)
-				clean_workers_oids();
-		}
+			invalidate_descrs_after_undo(single || workers_pool == NULL);
 
 		/*
 		 * Keep going: several oxids can ride on one heap xid, and all of them

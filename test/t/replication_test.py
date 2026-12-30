@@ -1406,13 +1406,13 @@ class ReplicationTest(BaseTest):
 		idx_sql = """
 			SET enable_seqscan = off;
 			SELECT count(*) FROM o_test
-			WHERE val LIKE '%late' AND val >= '3' AND val < '4';
+			WHERE val LIKE '%%late' AND val >= '3' AND val < '4';
 		"""
 		seq_sql = """
 			SET enable_indexscan = off;
 			SET enable_indexonlyscan = off;
 			SET enable_bitmapscan = off;
-			SELECT count(*) FROM o_test WHERE val LIKE '%late';
+			SELECT count(*) FROM o_test WHERE val LIKE '%%late';
 		"""
 		with self.node as master:
 			master.start()
@@ -1539,6 +1539,64 @@ class ReplicationTest(BaseTest):
 				self.catchup_orioledb(replica)
 				self.assertEqual(replica.execute(idx_sql)[0][0], 100)
 				self.assertEqual(replica.execute(seq_sql)[0][0], 100)
+
+	def test_replication_ddl_rollback_refreshes_worker_descr(self):
+		"""
+		After a rolled back ALTER TABLE a recovery worker must not replay
+		later rows using the descriptor it cached before the rollback.
+		"""
+		master = self.node
+		# A single worker, so that the same one replays all the rows
+		master.append_conf("orioledb.enable_stopevents = true\n"
+		                   "orioledb.recovery_pool_size = 1\n")
+		master.start()
+		master.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (
+				id serial PRIMARY KEY,
+				val text DEFAULT 'x'
+			) USING orioledb;
+		""")
+		reloid = master.execute("SELECT 'o_test'::regclass::oid::int;")[0][0]
+		replica = self.getReplica()
+		replica.start()
+		self.catchup_orioledb(replica)
+
+		for name, sql in (("ROLLBACK TO SAVEPOINT", """
+				BEGIN;
+				SAVEPOINT s;
+				ALTER TABLE o_test ADD COLUMN c int;
+				INSERT INTO o_test DEFAULT VALUES;
+				ROLLBACK TO s;
+				INSERT INTO o_test DEFAULT VALUES;
+				COMMIT;
+			"""), ("ROLLBACK", """
+				BEGIN;
+				ALTER TABLE o_test ADD COLUMN c int;
+				INSERT INTO o_test DEFAULT VALUES;
+				ROLLBACK;
+				INSERT INTO o_test DEFAULT VALUES;
+			""")):
+			with self.subTest(name):
+				# Only the insert after the rollback has two columns
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('recovery_worker_apply', "
+				    f"'$.reloid == {reloid} && $.natts == 2');")
+				master.safe_psql(sql)
+				try:
+					replica.poll_query_until(
+					    "SELECT coalesce(array_length(waiter_pids, 1), 0) > 0 "
+					    "FROM pg_stopevents() "
+					    "WHERE stopevent = 'recovery_worker_apply'",
+					    sleep_time=0.1,
+					    max_attempts=100)
+				finally:
+					replica.safe_psql(
+					    "SELECT pg_stopevent_reset('recovery_worker_apply');")
+				self.catchup_orioledb(replica)
+				rows_sql = "SELECT * FROM o_test ORDER BY id;"
+				self.assertEqual(replica.execute(rows_sql),
+				                 master.execute(rows_sql))
 
 	def has_only_one_relnode(self, node):
 		orioledb_files = self.get_orioledb_files(node)
