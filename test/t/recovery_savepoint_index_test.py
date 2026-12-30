@@ -94,8 +94,8 @@ class RecoverySavepointIndexTest(BaseTest):
 
 	def test_checkpoint_around_savepoint(self):
 		"""
-		The index entry made before the savepoint comes from the checkpoint
-		image, and the DELETE is the first change its recovery worker gets.
+		The change made before the savepoint comes from the checkpoint image,
+		and the one after it is the first change its recovery worker gets.
 		"""
 		node = self.node
 		node.start()
@@ -104,16 +104,21 @@ class RecoverySavepointIndexTest(BaseTest):
 		update = "UPDATE o_test SET a = 1008 WHERE id = 51;"
 		delete = "DELETE FROM o_test WHERE id = 51;"
 		flush = "SELECT orioledb_flush_local_wal();"
-		for name, steps in (
+		updated = (("a = 1008", [(51, 1008)]), ("a = 51", []))
+		for name, steps, expected in (
 		    ("checkpoint before savepoint",
 		     (update, flush, "CHECKPOINT;", "SAVEPOINT s1;", delete,
-		      "ROLLBACK TO s1;")),
+		      "ROLLBACK TO s1;"), updated),
 		    ("checkpoint after savepoint",
 		     (update, "SAVEPOINT s1;", "CHECKPOINT;", delete,
-		      "ROLLBACK TO s1;")),
+		      "ROLLBACK TO s1;"), updated),
 		    ("nested savepoints",
 		     (update, flush, "CHECKPOINT;", "SAVEPOINT s1;", "SAVEPOINT s2;",
-		      delete, "ROLLBACK TO s1;")),
+		      delete, "ROLLBACK TO s1;"), updated),
+		    ("insert of a deleted row",
+		     (delete, flush, "CHECKPOINT;", "SAVEPOINT s1;",
+		      "INSERT INTO o_test VALUES (51, 51);", "ROLLBACK TO s1;"),
+		     (("a = 51", []), )),
 		):
 			with self.subTest(name):
 				node.safe_psql("""
@@ -136,8 +141,8 @@ class RecoverySavepointIndexTest(BaseTest):
 				node.stop(['-m', 'immediate'])
 				node.start()
 
-				self._check_scans(node, "a = 1008", [(51, 1008)])
-				self._check_scans(node, "a = 51", [])
+				for query_a, rows in expected:
+					self._check_scans(node, query_a, rows)
 				self.assertEqual(
 				    [(True, )],
 				    node.execute(
