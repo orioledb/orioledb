@@ -447,6 +447,7 @@ extern void release_reserved_undo_location(UndoLogType undoType);
 extern void add_new_undo_stack_item(UndoLogType undoType,
 									UndoLocation location);
 extern UndoLocation get_subxact_undo_location(UndoLogType undoType);
+extern List *get_subxact_undo_parent_subids(UndoLogType undoType);
 extern Pointer get_undo_record_after(UndoLogType undoType,
 									 UndoLocation *undoLocation, Size size,
 									 UndoLocation after);

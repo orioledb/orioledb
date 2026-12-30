@@ -92,6 +92,59 @@ class RecoverySavepointIndexTest(BaseTest):
 		        "SELECT orioledb_tbl_check('o_test'::regclass, true);"))
 		node.stop()
 
+	def test_checkpoint_around_savepoint(self):
+		"""
+		The index entry made before the savepoint comes from the checkpoint
+		image, and the DELETE is the first change its recovery worker gets.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
+
+		update = "UPDATE o_test SET a = 1008 WHERE id = 51;"
+		delete = "DELETE FROM o_test WHERE id = 51;"
+		flush = "SELECT orioledb_flush_local_wal();"
+		for name, steps in (
+		    ("checkpoint before savepoint",
+		     (update, flush, "CHECKPOINT;", "SAVEPOINT s1;", delete,
+		      "ROLLBACK TO s1;")),
+		    ("checkpoint after savepoint",
+		     (update, "SAVEPOINT s1;", "CHECKPOINT;", delete,
+		      "ROLLBACK TO s1;")),
+		    ("nested savepoints",
+		     (update, flush, "CHECKPOINT;", "SAVEPOINT s1;", "SAVEPOINT s2;",
+		      delete, "ROLLBACK TO s1;")),
+		):
+			with self.subTest(name):
+				node.safe_psql("""
+					DROP TABLE IF EXISTS o_test;
+					CREATE TABLE o_test (id int PRIMARY KEY, a int)
+						USING orioledb;
+					CREATE INDEX o_test_a_idx ON o_test (a);
+					INSERT INTO o_test SELECT i, i FROM generate_series(1, 300) i;
+					CHECKPOINT;
+				""")
+				with node.connect() as con:
+					con.execute("BEGIN;")
+					for step in steps:
+						if step == "CHECKPOINT;":
+							node.safe_psql(step)
+						else:
+							con.execute(step)
+					con.commit()
+
+				node.stop(['-m', 'immediate'])
+				node.start()
+
+				self._check_scans(node, "a = 1008", [(51, 1008)])
+				self._check_scans(node, "a = 51", [])
+				self.assertEqual(
+				    [(True, )],
+				    node.execute(
+				        "SELECT orioledb_tbl_check('o_test'::regclass, true);")
+				)
+		node.stop()
+
 	def test_standby_savepoint_secondary_index(self):
 		node = self.node
 		node.start()

@@ -4150,6 +4150,36 @@ search_for_undo_sub_location(UndoLogType undoType,
 	}
 }
 
+/*
+ * Returns parent subids of the current transaction's savepoints, the
+ * outermost first.
+ */
+List *
+get_subxact_undo_parent_subids(UndoLogType undoType)
+{
+	UndoLocation location = get_subxact_undo_location(undoType);
+	UndoItemBuf buf;
+	List	   *result = NIL;
+
+	if (!UndoLocationIsValid(location))
+		return NIL;
+
+	init_undo_item_buf(&buf);
+	while (UndoLocationIsValid(location))
+	{
+		SubXactUndoStackItem *item;
+
+		item = (SubXactUndoStackItem *) undo_item_buf_read_item(&buf, undoType,
+																location);
+		/* The chain goes from the innermost savepoint */
+		result = lcons_oid(item->parentSubid, result);
+		location = item->prevSubLocation;
+	}
+	free_undo_item_buf(&buf);
+
+	return result;
+}
+
 static void
 update_subxact_undo_location(UndoLogType undoType, UndoLocation subxactLocation)
 {
