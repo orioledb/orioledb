@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 # coding: utf-8
 
+import os
 import re
 import time
 import unittest
@@ -14,6 +15,20 @@ from .base_test import wait_checkpointer_stopevent
 from .base_test import wait_bgwriter_stopevent
 
 INDEX_NOT_LOADED_TMPLT = "Index {relname}_pkey: not loaded"
+
+# Under Valgrind, tests that fill main_buffers to evict a table use smaller
+# buffers and proportionally less data.
+VALGRIND = os.environ.get('USE_VALGRIND', '') == '1'
+
+# The churn table has to outgrow the pool: 20000 rows against 8MB, or an
+# eighth of that against 1MB, where each pass over it is that much cheaper.
+if VALGRIND:
+	CHURN_ROWS = 2500
+	CHURN_BUFFERS = ("orioledb.debug_disable_pools_limit = true\n"
+	                 "orioledb.main_buffers = 1MB\n")
+else:
+	CHURN_ROWS = 20000
+	CHURN_BUFFERS = "orioledb.main_buffers = 8MB\n"
 
 # 400-byte keys fit ~19 entries to a page, so the index below reaches three
 # levels (leaves, one internal level, root) while the data stays small.  The
@@ -160,8 +175,8 @@ class EvictionTest(BaseTest):
 			while time.time() < deadline:
 				if done():
 					return True
-				con.execute(
-				    "UPDATE o_churn SET v = v || 'x' WHERE id <= 18000;")
+				con.execute("UPDATE o_churn SET v = v || 'x'"
+				            " WHERE id <= %d;" % (CHURN_ROWS * 9 // 10))
 				con.commit()
 			return done()
 		finally:
@@ -177,8 +192,8 @@ class EvictionTest(BaseTest):
 		    "CREATE TABLE o_churn (id int NOT NULL, v text NOT NULL,\n"
 		    "	PRIMARY KEY (id)) USING orioledb;\n"
 		    "INSERT INTO o_churn SELECT g, repeat('c', 400)\n"
-		    "	FROM generate_series(1, 20000) g;\n"
-		    "CHECKPOINT;")
+		    "	FROM generate_series(1, %d) g;\n"
+		    "CHECKPOINT;" % CHURN_ROWS)
 
 	def _victim_resident(self, con):
 		return con.execute(
@@ -217,8 +232,8 @@ class EvictionTest(BaseTest):
 		"""
 		node = self.node
 		node.append_conf(
-		    'postgresql.conf', "orioledb.main_buffers = 8MB\n"
-		    "orioledb.enable_stopevents = true\n"
+		    'postgresql.conf',
+		    CHURN_BUFFERS + "orioledb.enable_stopevents = true\n"
 		    "checkpoint_timeout = 1h\n"
 		    "autovacuum = off\n")
 		node.start()
