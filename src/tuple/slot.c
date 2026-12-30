@@ -358,38 +358,42 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 
 	/*
 	 * The same for a primary leaf tuple read in table order: its attributes
-	 * are the table's one for one when there is no ctid ahead of them.  All
-	 * of them are taken apart at once, as above, so that no later call needs
-	 * the reader this one leaves where it was; that takes a tuple holding
-	 * every column of the table.
+	 * are the table's one for one, after the leading ctid and bridge ctid if
+	 * any.  Those are fixed-width fields that tts_orioledb_init_reader() has
+	 * already read (so the reader stands at field ctid_off), but the offsets
+	 * are computed from field 0.  All the attributes are taken apart at once,
+	 * as above, so that no later call needs the reader this one leaves where
+	 * it was; that takes a tuple holding every column of the table.
 	 */
 	if ((oslot->tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
 		!index_order &&
 		oslot->leafTuple &&
 		oslot->ixnum == PrimaryIndexNumber &&
-		ctid_off == 0 &&
 		slot->tts_nvalid == 0 &&
-		oslot->state.attnum == 0 &&
-		descr->tupdesc->natts == idx->leafSpec.natts &&
-		slot->tts_tupleDescriptor->natts == idx->leafSpec.natts)
+		oslot->state.attnum == ctid_off &&
+		descr->tupdesc->natts + ctid_off == idx->leafSpec.natts &&
+		slot->tts_tupleDescriptor->natts + ctid_off == idx->leafSpec.natts)
 	{
 		TupleDesc	leafTupdesc = idx->leafTupdesc;
 		char	   *tp = oslot->state.tp;
 		uint32		off = 0;
+		int			nfields = idx->leafSpec.natts;
 
-		natts = idx->leafSpec.natts;
-		for (attnum = 0; attnum < natts; attnum++)
+		for (attnum = 0; attnum < nfields; attnum++)
 		{
 			OTupleAttrCompact *att = OTupleDescAttrFast(leafTupdesc, attnum);
 
 			Assert(att->attlen > 0);
 			off = o_att_align_nominal(att, off);
-			values[attnum] = fetchatt(att, tp + off);
-			isnull[attnum] = false;
+			if (attnum >= ctid_off)
+			{
+				values[attnum - ctid_off] = fetchatt(att, tp + off);
+				isnull[attnum - ctid_off] = false;
+			}
 			off += att->attlen;
 		}
 
-		slot->tts_nvalid = natts;
+		slot->tts_nvalid = nfields - ctid_off;
 		return;
 	}
 
@@ -399,12 +403,13 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 	 * the result.  That is the ordinary case, and knowing it up front keeps
 	 * the mapping decisions out of the loop -- and, because every attribute
 	 * from tts_nvalid up is then filled in turn, removes the need to track
-	 * which ones were.
+	 * which ones were.  A leading ctid (and bridge ctid) is not a table
+	 * attribute: tts_orioledb_init_reader() has already read it, so attribute
+	 * i is field i + ctid_off of the tuple.
 	 */
 	directMapping = (oslot->ixnum == PrimaryIndexNumber &&
 					 oslot->leafTuple &&
 					 !index_order &&
-					 ctid_off == 0 &&
 					 idx->duplicates == NIL);
 
 	/*
@@ -415,18 +420,19 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 	 * the rest to the loop below: at a TOAST pointer, which needs the primary
 	 * key to resolve, and past the attributes the tuple holds.
 	 */
-	if (directMapping && oslot->state.attnum == slot->tts_nvalid)
+	if (directMapping && oslot->state.attnum == slot->tts_nvalid + ctid_off)
 	{
 		OTupleReaderState *state = &oslot->state;
-		int			limit = Min(natts, (int) state->natts);
+		int			limit = Min(natts, (int) state->natts - ctid_off);
 
 		for (attnum = slot->tts_nvalid; attnum < limit; attnum++)
 		{
-			OTupleAttrCompact *att = OTupleDescAttrFast(state->desc, attnum);
+			int			field = attnum + ctid_off;
+			OTupleAttrCompact *att = OTupleDescAttrFast(state->desc, field);
 			uint32		off;
 			char	   *p;
 
-			if (state->hasnulls && att_isnull(attnum, state->bp))
+			if (state->hasnulls && att_isnull(field, state->bp))
 			{
 				values[attnum] = (Datum) 0;
 				isnull[attnum] = true;

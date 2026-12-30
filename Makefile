@@ -120,6 +120,7 @@ REGRESSCHECKS = btree_sys_check \
 				btree_compression \
 				btree_print \
 				createas \
+				ctid_deform \
 				database \
 				ddl \
 				exclude \
