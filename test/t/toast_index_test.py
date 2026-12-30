@@ -319,4 +319,37 @@ class ToastIndexTest(BaseTest):
 		    (61, '7f39f831', 'src'),
 		    (62, '44f683a8', 'orig'),
 		])
+
+		# The primary key field isn't always the last one in the index
+		node.safe_psql("""
+			CREATE TABLE t_pk_first (
+				id int PRIMARY KEY,
+				m1 text,
+				m2 text,
+				val text
+			) USING orioledb;
+			ALTER TABLE t_pk_first ALTER m1 SET STORAGE EXTERNAL,
+								   ALTER m2 SET STORAGE EXTERNAL;
+			CREATE INDEX t_pk_first_id_m1 ON t_pk_first (id, m1);
+			INSERT INTO t_pk_first SELECT * FROM t WHERE id IN (50, 61);
+			INSERT INTO t_pk_first VALUES (62, 'short', 'short', 'orig');
+			UPDATE t_pk_first d SET m1 = t.m1 FROM t
+				WHERE t.id = d.id AND d.id = 62;
+			UPDATE t_pk_first SET val = 'new' WHERE id = 61;
+		""")
+		# The index must hold the values, not pointers to the TOAST of t
+		node.safe_psql("DROP TABLE t;")
+		query = "SELECT id, md5(m1) FROM t_pk_first WHERE id > 0 ORDER BY id"
+		with node.connect() as con:
+			con.execute("SET enable_seqscan = off;")
+			con.execute("SET enable_bitmapscan = off;")
+			plan = con.execute(f"EXPLAIN (COSTS OFF) {query};")
+			self.assertIn("t_pk_first_id_m1", str(plan))
+			index_res = con.execute(f"{query};")
+		self.assertEqual(
+		    index_res,
+		    node.execute("""
+			SELECT i, md5(repeat(md5(i::text), 60))
+			FROM unnest(ARRAY[50, 61, 62]) i;
+		"""))
 		node.stop()

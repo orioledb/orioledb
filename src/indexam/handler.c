@@ -629,11 +629,12 @@ static void
 detoast_passed_values(OIndexDescr *index_descr, Datum *values, bool *isnull, bool *vfree)
 {
 	int			i;
-	int			pk_from;
 
-	pk_from = index_descr->nFields - index_descr->nPrimaryFields;
-
-	for (i = 0; i < pk_from; i++)
+	/*
+	 * Check every field: primary key fields aren't necessarily the last ones,
+	 * they can match index fields at any position.
+	 */
+	for (i = 0; i < index_descr->nFields; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(index_descr->nonLeafTupdesc, i);
 		Datum		tmp;
