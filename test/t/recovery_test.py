@@ -1024,6 +1024,37 @@ class RecoveryTest(BaseTest):
 
 		node.stop()  # stop PostgreSQL
 
+	def test_subtrans_rollback_after_release(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY
+			) USING orioledb;
+		""")
+		# ROLLBACK TO s3 must not drop the row of the released s1.
+		node.safe_psql("""
+			BEGIN;
+			SAVEPOINT s1;
+			INSERT INTO o_test VALUES (1);
+			SAVEPOINT s2;
+			RELEASE SAVEPOINT s1;
+			SAVEPOINT s3;
+			INSERT INTO o_test VALUES (2);
+			ROLLBACK TO SAVEPOINT s3;
+			INSERT INTO o_test VALUES (3);
+			COMMIT;
+		""")
+		self.assertEqual(node.execute("SELECT id FROM o_test ORDER BY id;"),
+		                 [(1, ), (3, )])
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(node.execute("SELECT id FROM o_test ORDER BY id;"),
+		                 [(1, ), (3, )])
+		node.stop()
+
 	def test_rollback_after_savepoint_rollback_and_checkpoint(self):
 		node = self.node
 		node.start()
