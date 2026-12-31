@@ -4267,7 +4267,14 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 				parentLogicalXid = get_savepoint_parent_xid();
 				assign_subtransaction_logical_xid(mySubid);
 				add_savepoint_wal_record(parentSubid, parentLogicalXid);
-				if (minParentSubId == InvalidSubTransactionId)
+
+				/*
+				 * Keep the lowest parent. A later subtransaction can have a
+				 * lower one than the first, if the outer subtransactions were
+				 * released.
+				 */
+				if (minParentSubId == InvalidSubTransactionId ||
+					parentSubid < minParentSubId)
 					minParentSubId = parentSubid;
 			}
 
