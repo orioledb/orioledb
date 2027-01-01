@@ -8,6 +8,8 @@ from .base_test import ThreadQueryExecutor
 from .base_test import generate_string as gen_str
 from .base_test import wait_checkpointer_stopevent
 
+from testgres.exceptions import QueryException
+
 
 class ToastIndexTest(BaseTest):
 
@@ -351,5 +353,62 @@ class ToastIndexTest(BaseTest):
 		    node.execute("""
 			SELECT i, md5(repeat(md5(i::text), 60))
 			FROM unnest(ARRAY[50, 61, 62]) i;
+		"""))
+		node.stop()
+
+	def test_external_toast_exclusion_constraint(self):
+		"""
+		The executor checks an exclusion constraint with the same values it
+		passed to the index, so the index must not free or replace them.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE src (
+				id int PRIMARY KEY,
+				m1 text,
+				m2 text
+			) USING orioledb;
+			ALTER TABLE src ALTER m1 SET STORAGE EXTERNAL,
+							ALTER m2 SET STORAGE EXTERNAL;
+			INSERT INTO src
+			SELECT i, repeat(md5(i::text), 60), repeat(md5('x'), 60)
+			FROM generate_series(1, 10) i;
+
+			CREATE TABLE dst (
+				id int PRIMARY KEY,
+				m1 text,
+				m2 text,
+				EXCLUDE USING btree (m1 WITH =)
+			) USING orioledb;
+			ALTER TABLE dst ALTER m1 SET STORAGE EXTERNAL,
+							ALTER m2 SET STORAGE EXTERNAL;
+			INSERT INTO dst SELECT * FROM src WHERE id < 10;
+		""")
+
+		conflicts = [
+		    "INSERT INTO dst SELECT id + 100, m1, m2 FROM src WHERE id = 5;",
+		    """UPDATE dst SET m1 = src.m1 FROM src
+			   WHERE dst.id = 5 AND src.id = 6;""",
+		]
+		for query in conflicts:
+			with self.subTest(query=query):
+				with self.assertRaisesRegex(QueryException,
+				                            "violates exclusion constraint"):
+					node.safe_psql(query)
+
+		# No conflict: the same row, and a value that isn't in dst
+		node.safe_psql("""
+			UPDATE dst SET m2 = 'y' WHERE id = 4;
+			UPDATE dst SET m1 = src.m1 FROM src
+				WHERE dst.id = 5 AND src.id = 10;
+		""")
+		self.assertEqual(
+		    node.execute("SELECT id, md5(m1) FROM dst ORDER BY id;"),
+		    node.execute("""
+			SELECT i, md5(repeat(md5((CASE i WHEN 5 THEN 10 ELSE i END)::text),
+								 60))
+			FROM generate_series(1, 9) i;
 		"""))
 		node.stop()
