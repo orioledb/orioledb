@@ -96,6 +96,9 @@ class RecoverySavepointIndexTest(BaseTest):
 		"""
 		The change made before the savepoint comes from the checkpoint image,
 		and the one after it is the first change its recovery worker gets.
+
+		"Unflushed" means that the SAVEPOINT isn't in WAL yet when the
+		checkpoint starts.  The flushed case is a known bug, see #1887.
 		"""
 		node = self.node
 		node.start()
@@ -109,7 +112,7 @@ class RecoverySavepointIndexTest(BaseTest):
 		    ("checkpoint before savepoint",
 		     (update, flush, "CHECKPOINT;", "SAVEPOINT s1;", delete,
 		      "ROLLBACK TO s1;"), updated),
-		    ("checkpoint after savepoint",
+		    ("checkpoint after unflushed savepoint",
 		     (update, "SAVEPOINT s1;", "CHECKPOINT;", delete,
 		      "ROLLBACK TO s1;"), updated),
 		    ("nested savepoints",
