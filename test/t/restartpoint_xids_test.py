@@ -539,3 +539,172 @@ class RestartpointXidsTest(BaseTest):
 		    "INSERT INTO o_b SELECT generate_series(1, 20000);",
 		], [("SELECT count(*) FROM o_test;", (3000, )),
 		    ("SELECT count(*) FROM o_b;", (20000, ))])
+
+	def test_restartpoint_waits_for_busy_startup_process(self):
+		"""A restartpoint waits for a startup process that is busy replaying.
+
+		After a standby restart, read_xids() gives the open transaction's
+		checkpoint undo stacks to the startup process.  A restartpoint taken
+		while the startup process is stuck on a record must still list them.
+		"""
+		with self.node as master:
+			master.append_conf("orioledb.enable_stopevents = on\n")
+			master.start()
+			with self.getReplica() as replica:
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (id integer PRIMARY KEY, val text)
+						USING orioledb;
+					CREATE TABLE o_nudge (id int PRIMARY KEY) USING orioledb;""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				self.catchup_orioledb(replica)
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.safe_psql("CHECKPOINT;")
+
+				# The startup process now holds the stacks from the xid file.
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+
+				# Hold the startup process on one record across a restartpoint.
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.safe_psql("SELECT pg_stopevent_set("
+				                  "'replay_on_record', 'true');")
+				master.safe_psql("INSERT INTO o_nudge VALUES (1);")
+				while replica.execute("""
+						SELECT coalesce(array_length(waiter_pids, 1), 0)
+						FROM pg_stopevents()
+						WHERE stopevent = 'replay_on_record';""")[0][0] == 0:
+					time.sleep(0.1)
+				t_ckpt = threading.Thread(
+				    target=lambda: replica.safe_psql("CHECKPOINT;"))
+				t_ckpt.start()
+				time.sleep(1)
+				replica.safe_psql("SELECT pg_stopevent_reset("
+				                  "'replay_on_record');")
+				t_ckpt.join()
+				self.catchup_orioledb(replica)
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+				con1.rollback()
+				con1.close()
+				self.catchup_orioledb(replica)
+
+				# Move the standby's xmin past the aborted transaction.
+				for i in range(2):
+					master.safe_psql(f"INSERT INTO o_nudge VALUES ({i + 10});")
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
+				    "rolled-back rows are visible on the standby")
+
+	def crash_restart_to_single_process(self, replica):
+		"""Kill a standby backend: recovery restarts in the startup process
+		alone."""
+		since = os.path.getsize(replica.pg_log_file)
+		with replica.connect() as victim:
+			os.kill(victim.pid, signal.SIGKILL)
+		for _ in range(300):
+			with open(replica.pg_log_file) as f:
+				f.seek(since)
+				if "Unable to make multiprocess recovery" in f.read():
+					break
+			time.sleep(0.1)
+		else:
+			self.fail("single-process recovery never appeared in the log")
+		for _ in range(300):
+			try:
+				replica.execute("SELECT 1;")
+				break
+			except Exception:
+				time.sleep(0.1)
+
+	def check_database_copy_during_restartpoint_wait(self, single):
+		"""The standby replays a database copy from an OrioleDB template.
+
+		The startup process then waits for a restartpoint
+		(o_checkpoint_before_database_copy()), and the restartpoint waits for
+		the startup process's in-progress transactions.  The startup process
+		hands them over in a file instead, and an open transaction's undo
+		stacks must survive in it.
+		"""
+		with self.node as master:
+			master.start()
+			with self.getReplica() as replica:
+				if single:
+					replica.append_conf("restart_after_crash = on\n")
+				replica.start()
+				master.safe_psql("""
+					CREATE EXTENSION orioledb;
+					CREATE TABLE o_test (id int PRIMARY KEY, val text)
+						USING orioledb;""")
+				master.safe_psql("CREATE DATABASE source;")
+				master.safe_psql(
+				    'source', """
+					CREATE EXTENSION orioledb;
+					CREATE TABLE test (id int) USING orioledb;
+					INSERT INTO test VALUES (1);""")
+				self.catchup_orioledb(replica)
+
+				con1 = master.connect()
+				con1.begin()
+				con1.execute("INSERT INTO o_test SELECT id, id || 'val'"
+				             " FROM generate_series(1, 3000) id;")
+				master.safe_psql("CHECKPOINT;")
+				self.catchup_orioledb(replica)
+				replica.safe_psql("CHECKPOINT;")
+
+				# Either way the startup process holds the transaction's
+				# stacks from the xid file.
+				if single:
+					self.crash_restart_to_single_process(replica)
+				else:
+					replica.stop(['-m', 'immediate'])
+					replica.start()
+				self.catchup_orioledb(replica)
+
+				master.safe_psql("CREATE DATABASE copied TEMPLATE source;")
+				target = master.execute("SELECT pg_current_wal_lsn();")[0][0]
+				for _ in range(600):
+					if replica.execute("SELECT pg_last_wal_replay_lsn() >= "
+					                   f"'{target}'::pg_lsn;")[0][0]:
+						break
+					time.sleep(0.1)
+				else:
+					self.fail("the standby didn't replay the database copy")
+				self.assertEqual(
+				    replica.execute('copied', "SELECT * FROM test;"), [(1, )])
+
+				replica.stop(['-m', 'immediate'])
+				replica.start()
+				self.catchup_orioledb(replica)
+				con1.rollback()
+				con1.close()
+				self.catchup_orioledb(replica)
+				for i in range(2):
+					master.safe_psql("CHECKPOINT;")
+					self.catchup_orioledb(replica)
+					replica.safe_psql("CHECKPOINT;")
+
+				self.assertEqual(
+				    replica.execute("SELECT count(*) FROM o_test;")[0][0], 0,
+				    "rolled-back rows are visible on the standby")
+
+	def test_database_copy_in_single_process_recovery(self):
+		self.check_database_copy_during_restartpoint_wait(single=True)
+
+	def test_database_copy_in_multi_process_recovery(self):
+		self.check_database_copy_during_restartpoint_wait(single=False)
