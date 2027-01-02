@@ -359,11 +359,11 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 	/*
 	 * The same for a primary leaf tuple read in table order: its attributes
 	 * are the table's one for one, after the leading ctid and bridge ctid if
-	 * any.  Those are fixed-width fields that tts_orioledb_init_reader() has
-	 * already read (so the reader stands at field ctid_off), but the offsets
-	 * are computed from field 0.  All the attributes are taken apart at once,
-	 * as above, so that no later call needs the reader this one leaves where
-	 * it was; that takes a tuple holding every column of the table.
+	 * any.  tts_orioledb_init_reader() has already read those, so the reader
+	 * stands at field ctid_off and the walk starts from its offset.  All the
+	 * attributes are taken apart at once, as above, so that no later call
+	 * needs the reader this one leaves where it was; that takes a tuple
+	 * holding every column of the table.
 	 */
 	if ((oslot->tuple.formatFlags & O_TUPLE_FLAGS_FIXED_FORMAT) &&
 		!index_order &&
@@ -376,24 +376,22 @@ tts_orioledb_getsomeattrs(TupleTableSlot *slot, int __natts)
 	{
 		TupleDesc	leafTupdesc = idx->leafTupdesc;
 		char	   *tp = oslot->state.tp;
-		uint32		off = 0;
-		int			nfields = idx->leafSpec.natts;
+		uint32		off = oslot->state.off;
 
-		for (attnum = 0; attnum < nfields; attnum++)
+		natts = idx->leafSpec.natts - ctid_off;
+		for (attnum = 0; attnum < natts; attnum++)
 		{
-			OTupleAttrCompact *att = OTupleDescAttrFast(leafTupdesc, attnum);
+			int			field = attnum + ctid_off;
+			OTupleAttrCompact *att = OTupleDescAttrFast(leafTupdesc, field);
 
 			Assert(att->attlen > 0);
 			off = o_att_align_nominal(att, off);
-			if (attnum >= ctid_off)
-			{
-				values[attnum - ctid_off] = fetchatt(att, tp + off);
-				isnull[attnum - ctid_off] = false;
-			}
+			values[attnum] = fetchatt(att, tp + off);
+			isnull[attnum] = false;
 			off += att->attlen;
 		}
 
-		slot->tts_nvalid = nfields - ctid_off;
+		slot->tts_nvalid = natts;
 		return;
 	}
 
