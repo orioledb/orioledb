@@ -321,6 +321,7 @@ TESTGRESCHECKS_PART_2 = test/t/btree_prefetch_test.py \
 						test/t/recovery_item_rollback_test.py \
 						test/t/recovery_livelock_test.py \
 						test/t/recovery_row_lock_test.py \
+						test/t/recovery_savepoint_index_test.py \
 						test/t/oxid_notify_test.py \
 						test/t/recovery_xid_range_test.py \
 						test/t/reindex_test.py \

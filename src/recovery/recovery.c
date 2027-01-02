@@ -3295,6 +3295,35 @@ recovery_delete_primary_callback(BTreeDescr *descr,
 	return OBTreeCallbackActionDelete;
 }
 
+/*
+ * May replay roll back an existing secondary-index item of the same
+ * transaction in place instead of applying the new modification on top of it?
+ *
+ * Without an active savepoint, collapsing our own earlier item avoids
+ * accumulating undo.  Once a savepoint is active, rolling back an item
+ * written before that savepoint would bypass recording undo above the
+ * savepoint, so a later ROLLBACK TO SAVEPOINT could not restore it.
+ *
+ * That holds for an item from a fuzzy checkpoint image too.  Replay of the
+ * savepoint record has already rolled the image back to that savepoint, see
+ * recovery_savepoint(), so what is left there precedes the savepoint.
+ */
+static bool
+recovery_can_undo_overwrite(BTreeDescr *descr, OXid oxid,
+							OTupleXactInfo xactInfo, UndoLocation location)
+{
+	UndoLocation savepointUndoLoc;
+
+	if (!RECOVERY_WRITTEN_BY(xactInfo, oxid))
+		return false;
+
+	savepointUndoLoc = get_subxact_undo_location(descr->undoType);
+	if (!UndoLocationIsValid(savepointUndoLoc))
+		return true;
+
+	return UndoLocationIsValid(location) && location >= savepointUndoLoc;
+}
+
 OBTreeModifyCallbackAction
 recovery_insert_overwrite_callback(BTreeDescr *descr,
 								   OTuple tup, OTuple *newtup, OXid oxid,
@@ -3303,7 +3332,7 @@ recovery_insert_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3317,7 +3346,7 @@ recovery_delete_overwrite_callback(BTreeDescr *descr,
 								   RowLockMode *lock_mode,
 								   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
@@ -3374,7 +3403,7 @@ recovery_insert_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionUpdate;
@@ -3389,7 +3418,7 @@ recovery_delete_deleted_overwrite_callback(BTreeDescr *descr,
 										   RowLockMode *lock_mode,
 										   BTreeLocationHint *hint, void *arg)
 {
-	if (RECOVERY_WRITTEN_BY(xactInfo, oxid))
+	if (recovery_can_undo_overwrite(descr, oxid, xactInfo, location))
 		return OBTreeCallbackActionUndo;
 
 	return OBTreeCallbackActionDelete;
@@ -6390,6 +6419,33 @@ delay_rels_queued_for_idxbuild(ORelOids oids)
 }
 
 /*
+ * workers_send_savepoint() skips the workers the transaction hasn't used yet.
+ * Tell such a worker about the active savepoints before its first change.
+ * Otherwise it would not record undo needed to roll back to them.
+ */
+static void
+worker_send_missed_savepoints(int worker_id)
+{
+	RecoveryMsgSavepoint msg;
+	List	   *parentSubids;
+	ListCell   *lc;
+
+	parentSubids = get_subxact_undo_parent_subids(UndoLogRegular);
+	if (parentSubids == NIL)
+		return;
+
+	msg.header.type = RecoveryMsgTypeSavepoint;
+	msg.oxid = cur_recovery_xid_state->oxid;
+	foreach(lc, parentSubids)
+	{
+		msg.parentSubId = lfirst_oid(lc);
+		worker_send_msg(worker_id, (Pointer) &msg, sizeof(msg));
+	}
+	workers_pool[worker_id].oxid = InvalidOXid;
+	list_free(parentSubids);
+}
+
+/*
  * Sends modify message to a worker.
  */
 static void
@@ -6428,6 +6484,10 @@ worker_send_modify(int worker_id, BTreeDescr *desc,
 	}
 
 	delay_rels_queued_for_idxbuild(oids);
+
+	if (recType != RecoveryMsgTypeBridgeErase &&
+		!cur_recovery_xid_state->used_by[worker_id])
+		worker_send_missed_savepoints(worker_id);
 
 	max_msg_size = MAXALIGN(sizeof(RecoveryMsgHeader) + sizeof(OXid)
 							+ sizeof(ORelOids) + 1
