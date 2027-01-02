@@ -2646,6 +2646,24 @@ prepare_non_leaf_page(Page p)
 }
 
 /*
+ * Take what the search for the parent of a locked page needs.  write_page()
+ * searches after it has unlocked the page, and a pointer into the page is no
+ * good then: a concurrent split moves the hikey.
+ */
+static void
+write_page_parent_key(BTreeDescr *desc, Page p, bool is_root,
+					  OFixedKey *hikey, bool *rightmost, int *level)
+{
+	if (is_root)
+		return;
+
+	*level = PAGE_GET_LEVEL(p);
+	*rightmost = O_PAGE_IS(p, RIGHTMOST);
+	if (!*rightmost)
+		copy_fixed_hikey(desc, hikey, p);
+}
+
+/*
  * Evict the page, assuming target page and its parent are locked.
  */
 static void
@@ -2664,6 +2682,9 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 	uint32		parent_change_count = 0;
 	OrioleDBPageDesc *page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
 	bool		is_root = desc->rootInfo.rootPageBlkno == blkno;
+	OFixedKey	hikey;
+	bool		rightmost = false;
+	int			level = 0;
 
 	/* rootPageBlkno can not be evicted here */
 	Assert(!evict || !is_root);
@@ -2734,6 +2755,7 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 		/* Perform actual IO */
 		if (evict)
 		{
+			write_page_parent_key(desc, p, is_root, &hikey, &rightmost, &level);
 			unlock_page(blkno);
 
 			/*
@@ -2782,6 +2804,7 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 			lock_page(blkno);
 			if (!IS_DIRTY_CONCURRENT(blkno))
 				CLEAN_DIRTY(desc->ppool, blkno);
+			write_page_parent_key(desc, p, is_root, &hikey, &rightmost, &level);
 			unlock_page(blkno);
 
 			if (!DiskDownlinkIsValid(new_downlink))
@@ -2804,23 +2827,18 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 		{
 			OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
 
+			STOPEVENT(STOPEVENT_WRITE_PAGE_REFIND_PARENT, NULL);
+
 			/* Refind parent */
 			BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
-			if (O_PAGE_IS(p, RIGHTMOST))
-			{
+			if (rightmost)
 				result = refind_page(context, NULL, BTreeKeyRightmost,
-									 PAGE_GET_LEVEL(p) + 1,
+									 level + 1,
 									 parent_blkno, parent_change_count);
-			}
 			else
-			{
-				OTuple		hikey;
-
-				BTREE_PAGE_GET_HIKEY(hikey, p);
-				result = refind_page(context, &hikey, BTreeKeyPageHiKey,
-									 PAGE_GET_LEVEL(p) + 1,
+				result = refind_page(context, &hikey.tuple, BTreeKeyPageHiKey,
+									 level + 1,
 									 parent_blkno, parent_change_count);
-			}
 			Assert(result == OFindPageResultSuccess);
 
 			BTREE_PAGE_FIND_UNSET(context, DOWNLINK_LOCATION);
