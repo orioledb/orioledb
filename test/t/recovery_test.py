@@ -2977,7 +2977,25 @@ class RecoveryTest(BaseTest):
 		fires and recovery can lose the SK side of the row.
 		"""
 		node = self._sk_modify_pending_setup()
+		self._sk_modify_pending_on_conflict(node, 'id')
 
+	def test_recovery_sk_modify_pending_on_conflict_sk_arbiter(self):
+		"""
+		Same window with a secondary index as the arbiter: the arbiter loop
+		writes that index only, and the second loop applies the primary key
+		and then the remaining secondary index.  The primary-index call of
+		the second loop has to set the marker too.
+		"""
+		node = self._sk_modify_pending_setup()
+		node.safe_psql(
+		    'postgres', """
+			CREATE INDEX o_sk_pending_token_id_idx
+				ON o_sk_pending (token, id);
+			CHECKPOINT;
+		""")
+		self._sk_modify_pending_on_conflict(node, 'token')
+
+	def _sk_modify_pending_on_conflict(self, node, target):
 		con_ctl = node.connect()
 		con_ctl.execute("SET application_name = 's_ctl';")
 		con_dml = node.connect()
@@ -2994,7 +3012,7 @@ class RecoveryTest(BaseTest):
 		dml_thread = ThreadQueryExecutor(
 		    con_dml, "BEGIN; "
 		    "INSERT INTO o_sk_pending VALUES (100, 100) "
-		    "ON CONFLICT (id) DO NOTHING; COMMIT;")
+		    f"ON CONFLICT ({target}) DO NOTHING; COMMIT;")
 		dml_thread.start()
 
 		# Bounded wait: without the hook the stopevent never fires and an
