@@ -1234,6 +1234,7 @@ find_page(OBTreeFindPageContext *context, void *key, BTreeKeyType keyType,
 				intCxt.haveLock = false;
 			}
 			wait_for_io_completion(ionum);
+			CHECK_FOR_INTERRUPTS();
 			continue;
 		}
 		else

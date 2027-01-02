@@ -6,6 +6,7 @@ import re
 from .base_test import BaseTest
 from .base_test import ThreadQueryExecutor
 from .base_test import wait_checkpointer_stopevent
+from .base_test import wait_stopevent
 
 # A 400-byte filler keeps fewer than 20 rows on a leaf while the int8 keys
 # keep internal pages wide, so these rows give a root over a few internal
@@ -145,3 +146,60 @@ class CheckpointMovedChildTest(BaseTest):
 		""")
 		node.safe_psql("SELECT orioledb_evict_pages('o_moved'::regclass, 1);")
 		self.check_rows(extra_rows=ROWS, extra_sum=1)
+
+	def test_written_leaf_split_before_parent_search(self):
+		"""
+		A leaf written without eviction is unlocked when the write looks for
+		its parent.  Split the leaf right before that search: the search must
+		go by a key taken under the lock, not by what the page holds now.
+		"""
+		node = self.node
+		# Short rows of varying key length: a split changes where the hikey
+		# is, and an array comparison fails loudly on anything else.
+		node.safe_psql(
+		    'postgres', """
+				CREATE TABLE o_split (
+					k text[] NOT NULL,
+					v text NOT NULL,
+					PRIMARY KEY (k)
+				) USING orioledb;
+				INSERT INTO o_split
+					SELECT ARRAY['k' || lpad(i::text, 6, '0'),
+					             repeat('y', i % 40)], 'x'
+					FROM generate_series(1, 3000) i;
+				CHECKPOINT;
+				UPDATE o_split SET v = 'u' WHERE k[1] = 'k001500';
+		""")
+
+		con = node.connect()
+		con.execute(
+		    "SELECT pg_stopevent_set('write_page_refind_parent', 'true');")
+		con.commit()
+
+		write_con = node.connect()
+		write_pid = write_con.pid
+		t = ThreadQueryExecutor(
+		    write_con, "SELECT orioledb_write_pages('o_split'::regclass);")
+		t.start()
+		wait_stopevent(node, write_pid)
+
+		con.execute("""
+			INSERT INTO o_split
+				SELECT ARRAY['k001500', 'zz' || lpad(j::text, 4, '0')], 'z'
+				FROM generate_series(1, 300) j;
+		""")
+		con.commit()
+		con.execute("SELECT pg_stopevent_reset('write_page_refind_parent');")
+		con.commit()
+		t.join()
+		write_con.commit()
+		write_con.close()
+		con.close()
+
+		# the write is over: another pass does not wait for it
+		node.safe_psql("SELECT orioledb_write_pages('o_split'::regclass);")
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_split;")[0][0], 3300)
+		self.assertTrue(
+		    node.execute("SELECT orioledb_tbl_check('o_split'::regclass);")[0]
+		    [0])

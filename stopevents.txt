@@ -26,6 +26,7 @@ relock_page
 before_apply_undo
 scan_disk_page
 load_page_refind
+load_page_fail
 after_ionum_set
 after_evict_ionum_set
 build_index_placeholder_inserted
@@ -74,3 +75,5 @@ before_wal_after_commit
 undo_credit_refill
 undo_chunk_switch_after_bump
 joint_commit_written
+write_page_refind_parent
+write_page_refind_parent_fail

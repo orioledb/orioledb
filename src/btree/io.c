@@ -1870,6 +1870,169 @@ read_image_is_current(BTreeDescr *desc, Pointer img, uint32 chkpNum)
 	return lastChkpNum <= chkpNum;
 }
 
+/*
+ * Find and lock the parent of a page under load again: it was unlocked for
+ * the read, and might have changed due to concurrent operations.  hikey is
+ * the hikey of the page under load, NULL for the rightmost one, and level is
+ * its level.
+ *
+ * That descent is a scratch use of the caller's context: it needs its own
+ * flags, and nothing it does to them may be visible to the caller afterwards
+ * -- find_page() maintains parentImg for a KEEP_PARENT caller, clears the
+ * LOKEY_* results a KEEP_LOKEY caller is about to read, and leaves
+ * refind_page() handing back a parent slot that belongs to neither descent.
+ *
+ * So save the whole flags word and put it back, rather than listing the flags
+ * to preserve one by one: that list is what went wrong here, and a flag added
+ * later would silently join the ones already missing from it.
+ */
+static void
+load_page_refind_parent(OBTreeFindPageContext *context, OTuple *hikey,
+						int level, OInMemoryBlkno parent_blkno,
+						uint32 parent_change_count)
+{
+	uint16		saved_flags = context->flags;
+	CommitSeqNo csn = context->csn;
+	OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
+
+	if (!BTREE_PAGE_FIND_IS(context, MODIFY))
+	{
+		Assert(BTREE_PAGE_FIND_IS(context, FETCH) ||
+			   BTREE_PAGE_FIND_IS(context, IMAGE));
+		BTREE_PAGE_FIND_UNSET(context, FETCH);
+		BTREE_PAGE_FIND_SET(context, MODIFY);
+	}
+	BTREE_PAGE_FIND_UNSET(context, IMAGE);
+	BTREE_PAGE_FIND_UNSET(context, KEEP_LOKEY);
+	BTREE_PAGE_FIND_UNSET(context, KEEP_PARENT);
+	BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
+	context->csn = COMMITSEQNO_INPROGRESS;
+
+	result = refind_page(context, hikey,
+						 hikey ? BTreeKeyPageHiKey : BTreeKeyRightmost,
+						 level + 1, parent_blkno, parent_change_count);
+	Assert(result == OFindPageResultSuccess);
+
+	/* restore context state */
+	context->csn = csn;
+	context->flags = saved_flags;
+}
+
+/*
+ * An error has cut short the IO that the downlink MAKE_IO_DOWNLINK(ionum)
+ * stands for.  Lock the page holding that downlink and return its header, so
+ * that the caller can put there what the others can work with.
+ *
+ * Call it before the IO lock is released: while it is held, the IO downlink
+ * is ours alone.  That lets us find it by value on the page it was put to,
+ * without the key comparisons that might be what has failed.  If it is not
+ * there any more, we are left with the search by key.  hikey is the hikey of
+ * the page under IO, NULL for the rightmost one, and level is its level.
+ *
+ * Without the downlink the tree can't be repaired, and everybody who meets
+ * the downlink would wait for our IO forever.
+ */
+static BTreeNonLeafTuphdr *
+find_failed_io_downlink(OBTreeFindPageContext *context, int ionum,
+						OTuple *hikey, int level,
+						OInMemoryBlkno *parent_blkno,
+						uint32 parent_change_count)
+{
+	Page		parent = O_GET_IN_MEMORY_PAGE(*parent_blkno);
+	BTreePageItemLocator *loc;
+	BTreeNonLeafTuphdr *tuphdr;
+
+	/* The change count tells whether the block is still that page */
+	if (try_lock_page_and_check(*parent_blkno, level + 1, parent_change_count))
+	{
+		BTreePageItemLocator iloc;
+
+		BTREE_PAGE_FOREACH_ITEMS(parent, &iloc)
+		{
+			tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(parent, &iloc);
+			if (tuphdr->downlink == MAKE_IO_DOWNLINK(ionum))
+				return tuphdr;
+		}
+		unlock_page(*parent_blkno);
+	}
+
+	PG_TRY();
+	{
+		load_page_refind_parent(context, hikey, level,
+								*parent_blkno, parent_change_count);
+	}
+	PG_CATCH();
+	{
+		EmitErrorReport();
+		ereport(PANIC,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("could not find the downlink of a page whose IO has failed")));
+	}
+	PG_END_TRY();
+
+	*parent_blkno = context->items[context->index].blkno;
+	loc = &context->items[context->index].locator;
+	parent = O_GET_IN_MEMORY_PAGE(*parent_blkno);
+	tuphdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(parent, loc);
+	if (tuphdr->downlink != MAKE_IO_DOWNLINK(ionum))
+		ereport(PANIC,
+				(errcode(ERRCODE_INTERNAL_ERROR),
+				 errmsg("could not find the downlink of a page whose IO has failed")));
+	return tuphdr;
+}
+
+/*
+ * Take back what load_page() has put into shared memory for a load that an
+ * error has cut short: the parent gets its on-disk downlink again, and the
+ * page taken for the load, if any, returns to the pool.
+ */
+static void
+load_page_abort_io(OBTreeFindPageContext *context, int ionum, uint64 downlink,
+				   OInMemoryBlkno blkno, OTuple *hikey, int level,
+				   OInMemoryBlkno parent_blkno, uint32 parent_change_count)
+{
+	BTreeNonLeafTuphdr *tuphdr;
+
+	/* The IO lock held interrupts, until errfinish() has reset the count */
+	HOLD_INTERRUPTS();
+
+	/* Whatever the error has left locked, the page under load included */
+	release_all_page_locks();
+
+	/* Nothing refers to that page: the downlink is still an IO one */
+	if (OInMemoryBlknoIsValid(blkno))
+		ppool_free_page(context->desc->ppool, blkno, false);
+
+	tuphdr = find_failed_io_downlink(context, ionum, hikey, level,
+									 &parent_blkno, parent_change_count);
+	page_block_reads(parent_blkno);
+	tuphdr->downlink = downlink;
+	PAGE_INC_N_ONDISK(O_GET_IN_MEMORY_PAGE(parent_blkno));
+	unlock_page(parent_blkno);
+
+	unlock_io(ionum);
+}
+
+/*
+ * Params for STOPEVENT_LOAD_PAGE_FAIL: which tree the page is of, and whether
+ * the page has been read already.
+ */
+static Jsonb *
+load_page_fail_stopevent_params(BTreeDescr *desc, bool loaded)
+{
+	JsonbParseState *state = NULL;
+	Jsonb	   *res;
+	MemoryContext mctx = MemoryContextSwitchTo(stopevents_cxt);
+
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	btree_desc_stopevent_params_internal(desc, &state);
+	jsonb_push_bool_key(&state, "loaded", loaded);
+	res = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+	MemoryContextSwitchTo(mctx);
+
+	return res;
+}
+
 static void
 load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 				   uint64 readDownlink, uint32 readChkpNum)
@@ -1879,18 +2042,16 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 	OInMemoryBlkno parent_blkno;
 	Page		parent_page;
 	BTreePageItemLocator *parent_loc;
-	CommitSeqNo csn;
 	uint64		downlink;
 	int			context_index,
 				ionum;
 	uint32		parent_change_count;
 	BTreeNonLeafTuphdr *int_hdr;
-	OInMemoryBlkno blkno;
+	volatile OInMemoryBlkno blkno = OInvalidInMemoryBlkno;
 	OFixedKey	target_hikey;
 	int			target_level;
 	Page		page;
 	char		pg_attribute_aligned(sizeof(uint32)) buf[ORIOLEDB_BLCKSZ];
-	uint16		saved_flags;
 	OReadPageResult read_result;
 	uint32		chkpNum = 0;
 
@@ -1924,197 +2085,176 @@ load_page_internal(OBTreeFindPageContext *context, Pointer readImg,
 
 	unlock_page(parent_blkno);
 
-	/* Prepare new page metaPage-data */
-	ppool_reserve_pages(desc->ppool, PPOOL_RESERVE_FIND, 1);
-	blkno = ppool_alloc_page(desc->ppool, PPOOL_RESERVE_FIND);
-	lock_page(blkno);
-	page_block_reads(blkno);
-
-	Assert(OInMemoryBlknoIsValid(blkno));
-	page = O_GET_IN_MEMORY_PAGE(blkno);
-	page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
-
-	page_desc->flags = 0;
-
-	/* Read page data and put it to the page */
-	if (readImg != NULL && downlink == readDownlink &&
-		read_image_is_current(desc, readImg, readChkpNum))
+	PG_TRY();
 	{
-		page_desc->fileExtent.off = DOWNLINK_GET_DISK_OFF(downlink);
-		page_desc->fileExtent.len = DOWNLINK_GET_DISK_LEN(downlink);
-		read_result = OReadPageResultOk;
-	}
-	else
-	{
-		readImg = buf;
-		read_result = read_page_from_disk(desc, buf, downlink,
-										  &page_desc->fileExtent);
-	}
-	if (read_result != OReadPageResultOk)
-	{
-		/* the cleanup below must not change what %m reports */
-		int			save_errno = errno;
+		if (STOPEVENT_CONDITION(STOPEVENT_LOAD_PAGE_FAIL,
+								load_page_fail_stopevent_params(desc, false)))
+			elog(ERROR, "Debug condition: page load failed before the read.");
 
-		int_hdr->downlink = downlink;
-		PAGE_INC_N_ONDISK(parent_page);
-		unlock_io(ionum);
-		if (orioledb_s3_mode)
-			chkpNum = S3_GET_CHKP_NUM(page_desc->fileExtent.off);
+		/* Prepare new page metaPage-data */
+		ppool_reserve_pages(desc->ppool, PPOOL_RESERVE_FIND, 1);
+		blkno = ppool_alloc_page(desc->ppool, PPOOL_RESERVE_FIND);
+		lock_page(blkno);
+		page_block_reads(blkno);
 
-		/*
-		 * Nothing refers to the page taken for the read, so hand it back.
-		 * Error cleanup would only release its lock: the page would stay at
-		 * UCM_INVALID_LEVEL, which neither the clock sweep nor
-		 * ucm_occupy_free_page() ever picks, and be lost to the pool for
-		 * good.
-		 */
-		ppool_free_page(desc->ppool, blkno, true);
+		Assert(OInMemoryBlknoIsValid(blkno));
+		page = O_GET_IN_MEMORY_PAGE(blkno);
+		page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
 
-		if (read_result == OReadPageResultChecksumFailed)
-			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-							errmsg("invalid page with file offset " UINT64_FORMAT " in %s",
-								   DOWNLINK_GET_DISK_OFF(downlink),
-								   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
-		else if (read_result == OReadPageResultShortRead)
-			ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
-							errmsg("could not read page with file offset " UINT64_FORMAT " from %s: unexpected end of file",
-								   DOWNLINK_GET_DISK_OFF(downlink),
-								   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
+		page_desc->flags = 0;
+
+		/* Read page data and put it to the page */
+		if (readImg != NULL && downlink == readDownlink &&
+			read_image_is_current(desc, readImg, readChkpNum))
+		{
+			page_desc->fileExtent.off = DOWNLINK_GET_DISK_OFF(downlink);
+			page_desc->fileExtent.len = DOWNLINK_GET_DISK_LEN(downlink);
+			read_result = OReadPageResultOk;
+		}
 		else
 		{
-			errno = save_errno;
-			ereport(ERROR, (errcode_for_file_access(),
-							errmsg("could not read page with file offset " UINT64_FORMAT " from %s: %m",
-								   DOWNLINK_GET_DISK_OFF(downlink),
-								   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
+			readImg = buf;
+			read_result = read_page_from_disk(desc, buf, downlink,
+											  &page_desc->fileExtent);
 		}
-	}
+		if (read_result != OReadPageResultOk)
+		{
+			/* the cleanup below must not change what %m reports */
+			int			save_errno = errno;
 
-	put_page_image(blkno, readImg);
-	ppool_ucm_init(desc->ppool, blkno);
+			if (orioledb_s3_mode)
+				chkpNum = S3_GET_CHKP_NUM(page_desc->fileExtent.off);
 
-	/* The merge hint was about siblings this page no longer has in memory */
-	btree_page_clear_merge_hint(O_GET_IN_MEMORY_PAGE(blkno));
+			/*
+			 * Nothing refers to the page taken for the read, so hand it back.
+			 * Error cleanup would only release its lock: the page would stay
+			 * at UCM_INVALID_LEVEL, which neither the clock sweep nor
+			 * ucm_occupy_free_page() ever picks, and be lost to the pool for
+			 * good.
+			 */
+			ppool_free_page(desc->ppool, blkno, true);
 
-	/*
-	 * Stamp the page's identity from the descriptor of the tree we are
-	 * descending, not from the parent's page descriptor: the parent was
-	 * unlocked above and may have been evicted/reused (potentially by the
-	 * reentrant eviction inside ppool_alloc_page() just above), in which case
-	 * its page descriptor's oids would be invalid (0,0,0) or belong to
-	 * another tree.  The loaded page belongs to desc, so use desc's oids/type
-	 * -- which is exactly what init_new_btree_page() does.
-	 */
-	page_desc->type = desc->type;
-	page_desc->oids = desc->oids;
-	page_desc->oids.spcoid = desc->oids.spcoid;
+			blkno = OInvalidInMemoryBlkno;
 
-	Assert(O_PAGE_IS(page, LEAF) ||
-		   (PAGE_GET_N_ONDISK(page) == BTREE_PAGE_ITEMS_COUNT(page)));
+			if (read_result == OReadPageResultChecksumFailed)
+				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+								errmsg("invalid page with file offset " UINT64_FORMAT " in %s",
+									   DOWNLINK_GET_DISK_OFF(downlink),
+									   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
+			else if (read_result == OReadPageResultShortRead)
+				ereport(ERROR, (errcode(ERRCODE_DATA_CORRUPTED),
+								errmsg("could not read page with file offset " UINT64_FORMAT " from %s: unexpected end of file",
+									   DOWNLINK_GET_DISK_OFF(downlink),
+									   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
+			else
+			{
+				errno = save_errno;
+				ereport(ERROR, (errcode_for_file_access(),
+								errmsg("could not read page with file offset " UINT64_FORMAT " from %s: %m",
+									   DOWNLINK_GET_DISK_OFF(downlink),
+									   btree_smgr_filename(desc, DOWNLINK_GET_DISK_OFF(downlink), chkpNum))));
+			}
+		}
 
-	if (orioledb_s3_mode && !O_PAGE_IS(page, LEAF))
-	{
-		BTreePageItemLocator loc;
+		put_page_image(blkno, readImg);
+		ppool_ucm_init(desc->ppool, blkno);
+
+		/* The merge hint was about siblings this page no longer has in memory */
+		btree_page_clear_merge_hint(O_GET_IN_MEMORY_PAGE(blkno));
 
 		/*
-		 * In S3 mode schedule load of all the page children for faster
-		 * warmup.
+		 * Stamp the page's identity from the descriptor of the tree we are
+		 * descending, not from the parent's page descriptor: the parent was
+		 * unlocked above and may have been evicted/reused (potentially by the
+		 * reentrant eviction inside ppool_alloc_page() just above), in which
+		 * case its page descriptor's oids would be invalid (0,0,0) or belong
+		 * to another tree.  The loaded page belongs to desc, so use desc's
+		 * oids/type -- which is exactly what init_new_btree_page() does.
 		 */
-		BTREE_PAGE_FOREACH_ITEMS(page, &loc)
-		{
-			BTreeNonLeafTuphdr *tupHdr;
+		page_desc->type = desc->type;
+		page_desc->oids = desc->oids;
+		page_desc->oids.spcoid = desc->oids.spcoid;
 
-			tupHdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(page, &loc);
-			(void) s3_schedule_downlink_load(desc, tupHdr->downlink);
+		Assert(O_PAGE_IS(page, LEAF) ||
+			   (PAGE_GET_N_ONDISK(page) == BTREE_PAGE_ITEMS_COUNT(page)));
+
+		if (orioledb_s3_mode && !O_PAGE_IS(page, LEAF))
+		{
+			BTreePageItemLocator loc;
+
+			/*
+			 * In S3 mode schedule load of all the page children for faster
+			 * warmup.
+			 */
+			BTREE_PAGE_FOREACH_ITEMS(page, &loc)
+			{
+				BTreeNonLeafTuphdr *tupHdr;
+
+				tupHdr = (BTreeNonLeafTuphdr *) BTREE_PAGE_LOCATOR_GET_ITEM(page, &loc);
+				(void) s3_schedule_downlink_load(desc, tupHdr->downlink);
+			}
+		}
+
+		unlock_page(blkno);
+
+		EA_LOAD_INC(blkno);
+
+		if (STOPEVENTS_ENABLED())
+		{
+			Jsonb	   *params;
+
+			params = btree_page_stopevent_params(desc, page);
+			STOPEVENT(STOPEVENT_LOAD_PAGE_REFIND, params);
+		}
+
+		if (STOPEVENT_CONDITION(STOPEVENT_LOAD_PAGE_FAIL,
+								load_page_fail_stopevent_params(desc, true)))
+			elog(ERROR, "Debug condition: page load failed after the read.");
+
+		if (PAGE_GET_LEVEL(page) != target_level)
+			ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+							errmsg("error reading downlink %X/%X in relfile (%u, %u)",
+								   (uint32) (downlink >> 32), (uint32) (downlink),
+								   desc->oids.datoid, desc->oids.relnode),
+							errdetail("Level mismatch, expected: %d, found: %d",
+									  PAGE_GET_LEVEL(page), target_level)));
+
+		if (O_PAGE_IS(page, RIGHTMOST))
+		{
+			if (!O_TUPLE_IS_NULL(target_hikey.tuple))
+				ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								errmsg("error reading downlink %X/%X in relfile (%u, %u)",
+									   (uint32) (downlink >> 32), (uint32) (downlink),
+									   desc->oids.datoid, desc->oids.relnode),
+								errdetail("Hikeys don't match.")));
+			load_page_refind_parent(context, NULL, PAGE_GET_LEVEL(page),
+									parent_blkno, parent_change_count);
+		}
+		else
+		{
+			OTuple		hikey;
+
+			BTREE_PAGE_GET_HIKEY(hikey, page);
+
+			if (O_TUPLE_IS_NULL(target_hikey.tuple) ||
+				o_btree_cmp(desc, &hikey, BTreeKeyNonLeafKey, &target_hikey, BTreeKeyNonLeafKey) != 0)
+				ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
+								errmsg("error reading downlink %X/%X in relfile (%u, %u)",
+									   (uint32) (downlink >> 32), (uint32) (downlink),
+									   desc->oids.datoid, desc->oids.relnode),
+								errdetail("Hikeys don't match.")));
+			load_page_refind_parent(context, &hikey, PAGE_GET_LEVEL(page),
+									parent_blkno, parent_change_count);
 		}
 	}
-
-	unlock_page(blkno);
-
-	EA_LOAD_INC(blkno);
-
-	if (STOPEVENTS_ENABLED())
+	PG_CATCH();
 	{
-		Jsonb	   *params;
-
-		params = btree_page_stopevent_params(desc, page);
-		STOPEVENT(STOPEVENT_LOAD_PAGE_REFIND, params);
+		load_page_abort_io(context, ionum, downlink, blkno,
+						   O_TUPLE_IS_NULL(target_hikey.tuple) ? NULL : &target_hikey.tuple,
+						   target_level, parent_blkno, parent_change_count);
+		PG_RE_THROW();
 	}
-
-	/*
-	 * Re-find the parent page (it might have changed due to concurrent
-	 * operations).  That descent is a scratch use of the caller's context: it
-	 * needs its own flags, and nothing it does to them may be visible to the
-	 * caller afterwards -- find_page() maintains parentImg for a KEEP_PARENT
-	 * caller, clears the LOKEY_* results a KEEP_LOKEY caller is about to
-	 * read, and leaves refind_page() handing back a parent slot that belongs
-	 * to neither descent.
-	 *
-	 * So save the whole flags word and put it back, rather than listing the
-	 * flags to preserve one by one: that list is what went wrong here, and a
-	 * flag added later would silently join the ones already missing from it.
-	 */
-	saved_flags = context->flags;
-	csn = context->csn;
-
-	if (!BTREE_PAGE_FIND_IS(context, MODIFY))
-	{
-		Assert(BTREE_PAGE_FIND_IS(context, FETCH) ||
-			   BTREE_PAGE_FIND_IS(context, IMAGE));
-		BTREE_PAGE_FIND_UNSET(context, FETCH);
-		BTREE_PAGE_FIND_SET(context, MODIFY);
-	}
-	BTREE_PAGE_FIND_UNSET(context, IMAGE);
-	BTREE_PAGE_FIND_UNSET(context, KEEP_LOKEY);
-	BTREE_PAGE_FIND_UNSET(context, KEEP_PARENT);
-	BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
-	context->csn = COMMITSEQNO_INPROGRESS;
-	if (PAGE_GET_LEVEL(page) != target_level)
-		ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-						errmsg("error reading downlink %X/%X in relfile (%u, %u)",
-							   (uint32) (downlink >> 32), (uint32) (downlink),
-							   desc->oids.datoid, desc->oids.relnode),
-						errdetail("Level mismatch, expected: %d, found: %d",
-								  PAGE_GET_LEVEL(page), target_level)));
-
-	if (O_PAGE_IS(page, RIGHTMOST))
-	{
-		OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
-
-		if (!O_TUPLE_IS_NULL(target_hikey.tuple))
-			ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							errmsg("error reading downlink %X/%X in relfile (%u, %u)",
-								   (uint32) (downlink >> 32), (uint32) (downlink),
-								   desc->oids.datoid, desc->oids.relnode),
-							errdetail("Hikeys don't match.")));
-		result = refind_page(context, NULL, BTreeKeyRightmost,
-							 PAGE_GET_LEVEL(page) + 1,
-							 parent_blkno, parent_change_count);
-		Assert(result == OFindPageResultSuccess);
-	}
-	else
-	{
-		OTuple		hikey;
-		OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
-
-		BTREE_PAGE_GET_HIKEY(hikey, page);
-
-		if (O_TUPLE_IS_NULL(target_hikey.tuple) ||
-			o_btree_cmp(desc, &hikey, BTreeKeyNonLeafKey, &target_hikey, BTreeKeyNonLeafKey) != 0)
-			ereport(PANIC, (errcode(ERRCODE_OBJECT_NOT_IN_PREREQUISITE_STATE),
-							errmsg("error reading downlink %X/%X in relfile (%u, %u)",
-								   (uint32) (downlink >> 32), (uint32) (downlink),
-								   desc->oids.datoid, desc->oids.relnode),
-							errdetail("Hikeys don't match.")));
-		result = refind_page(context, &hikey, BTreeKeyPageHiKey,
-							 PAGE_GET_LEVEL(page) + 1, parent_blkno,
-							 parent_change_count);
-		Assert(result == OFindPageResultSuccess);
-	}
-
-	/* restore context state */
-	context->csn = csn;
-	context->flags = saved_flags;
+	PG_END_TRY();
 
 	context_index = context->index;
 	parent_blkno = context->items[context_index].blkno;
@@ -2646,6 +2786,87 @@ prepare_non_leaf_page(Page p)
 }
 
 /*
+ * Take what the search for the parent of a locked page needs.  write_page()
+ * searches after it has unlocked the page, and a pointer into the page is no
+ * good then: a concurrent split moves the hikey.
+ */
+static void
+write_page_parent_key(BTreeDescr *desc, Page p, bool is_root,
+					  OFixedKey *hikey, bool *rightmost, int *level)
+{
+	if (is_root)
+		return;
+
+	*level = PAGE_GET_LEVEL(p);
+	*rightmost = O_PAGE_IS(p, RIGHTMOST);
+	if (!*rightmost)
+		copy_fixed_hikey(desc, hikey, p);
+}
+
+/*
+ * Take back what write_page() has put into shared memory for a write that an
+ * error has cut short: the parent gets its in-memory downlink again, if we
+ * were evicting the page, and the page stops being under IO.
+ *
+ * The page may have been given a new extent that its parent knows nothing
+ * about.  Forget that the page was written during this checkpoint: the next
+ * write gives it a new extent again and marks the parent dirty.
+ */
+static void
+write_page_abort_io(OBTreeFindPageContext *context, OInMemoryBlkno blkno,
+					int ionum, bool evict, OTuple *hikey, int level,
+					OInMemoryBlkno parent_blkno, uint32 parent_change_count)
+{
+	Page		p = O_GET_IN_MEMORY_PAGE(blkno);
+	OrioleDBPageDesc *page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
+
+	/* The IO lock held interrupts, until errfinish() has reset the count */
+	HOLD_INTERRUPTS();
+
+	/* Whatever the failed search for the parent has left locked */
+	release_all_page_locks();
+
+	if (evict)
+	{
+		BTreeNonLeafTuphdr *tuphdr;
+
+		tuphdr = find_failed_io_downlink(context, ionum, hikey, level,
+										 &parent_blkno, parent_change_count);
+		page_block_reads(parent_blkno);
+		tuphdr->downlink = MAKE_IN_MEMORY_DOWNLINK(blkno, O_PAGE_GET_CHANGE_COUNT(p));
+		unlock_page(parent_blkno);
+	}
+
+	lock_page(blkno);
+	((BTreePageHeader *) p)->o_header.checkpointNum = 0;
+	MARK_DIRTY(context->desc, blkno);
+	page_desc->ionum = -1;
+	unlock_page(blkno);
+
+	unlock_io(ionum);
+}
+
+/*
+ * Params for STOPEVENT_WRITE_PAGE_REFIND_PARENT_FAIL: which tree the page is
+ * of, and whether it is being evicted.
+ */
+static Jsonb *
+write_page_fail_stopevent_params(BTreeDescr *desc, bool evict)
+{
+	JsonbParseState *state = NULL;
+	Jsonb	   *res;
+	MemoryContext mctx = MemoryContextSwitchTo(stopevents_cxt);
+
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	btree_desc_stopevent_params_internal(desc, &state);
+	jsonb_push_bool_key(&state, "evict", evict);
+	res = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+	MemoryContextSwitchTo(mctx);
+
+	return res;
+}
+
+/*
  * Evict the page, assuming target page and its parent are locked.
  */
 static void
@@ -2664,6 +2885,9 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 	uint32		parent_change_count = 0;
 	OrioleDBPageDesc *page_desc = O_GET_IN_MEMORY_PAGEDESC(blkno);
 	bool		is_root = desc->rootInfo.rootPageBlkno == blkno;
+	OFixedKey	hikey;
+	bool		rightmost = false;
+	int			level = 0;
 
 	/* rootPageBlkno can not be evicted here */
 	Assert(!evict || !is_root);
@@ -2734,24 +2958,36 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 		/* Perform actual IO */
 		if (evict)
 		{
+			write_page_parent_key(desc, p, is_root, &hikey, &rightmost, &level);
 			unlock_page(blkno);
 
 			/*
 			 * Unlike after_ionum_set, the parent's downlink is IN_IO here,
 			 * which is what makes the readers wait for us.
 			 */
-			if (STOPEVENTS_ENABLED())
+			PG_TRY();
 			{
-				Jsonb	   *params;
+				if (STOPEVENTS_ENABLED())
+				{
+					Jsonb	   *params;
 
-				params = btree_page_stopevent_params(desc, p);
-				STOPEVENT(STOPEVENT_AFTER_EVICT_IONUM_SET, params);
+					params = btree_page_stopevent_params(desc, p);
+					STOPEVENT(STOPEVENT_AFTER_EVICT_IONUM_SET, params);
+				}
+				new_downlink = perform_page_io(desc, blkno, p,
+											   checkpoint_number, copy_blkno, &dirty_parent);
+
+				if (DiskDownlinkIsValid(new_downlink))
+					writeback_put_extent(&io_writeback, desc, new_downlink);
 			}
-			new_downlink = perform_page_io(desc, blkno, p,
-										   checkpoint_number, copy_blkno, &dirty_parent);
-
-			if (DiskDownlinkIsValid(new_downlink))
-				writeback_put_extent(&io_writeback, desc, new_downlink);
+			PG_CATCH();
+			{
+				write_page_abort_io(context, blkno, ionum, evict,
+									rightmost ? NULL : &hikey.tuple, level,
+									parent_blkno, parent_change_count);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 
 			/* Page is not dirty anymore */
 			CLEAN_DIRTY(desc->ppool, blkno);
@@ -2765,23 +3001,35 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 			CLEAN_DIRTY_CONCURRENT(blkno);
 			unlock_page(blkno);
 
-			if (STOPEVENTS_ENABLED())
+			PG_TRY();
 			{
-				Jsonb	   *params;
+				if (STOPEVENTS_ENABLED())
+				{
+					Jsonb	   *params;
 
-				params = btree_page_stopevent_params(desc, p);
-				STOPEVENT(STOPEVENT_AFTER_IONUM_SET, params);
+					params = btree_page_stopevent_params(desc, p);
+					STOPEVENT(STOPEVENT_AFTER_IONUM_SET, params);
+				}
+				new_downlink = perform_page_io(desc, blkno, img,
+											   checkpoint_number, copy_blkno, &dirty_parent);
+
+				if (DiskDownlinkIsValid(new_downlink))
+					writeback_put_extent(&io_writeback, desc, new_downlink);
 			}
-			new_downlink = perform_page_io(desc, blkno, img,
-										   checkpoint_number, copy_blkno, &dirty_parent);
-
-			if (DiskDownlinkIsValid(new_downlink))
-				writeback_put_extent(&io_writeback, desc, new_downlink);
+			PG_CATCH();
+			{
+				write_page_abort_io(context, blkno, ionum, evict,
+									rightmost ? NULL : &hikey.tuple, level,
+									parent_blkno, parent_change_count);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 
 			/* Clean dirty only if there are no concurrent writes */
 			lock_page(blkno);
 			if (!IS_DIRTY_CONCURRENT(blkno))
 				CLEAN_DIRTY(desc->ppool, blkno);
+			write_page_parent_key(desc, p, is_root, &hikey, &rightmost, &level);
 			unlock_page(blkno);
 
 			if (!DiskDownlinkIsValid(new_downlink))
@@ -2802,25 +3050,35 @@ write_page(OBTreeFindPageContext *context, OInMemoryBlkno blkno, Page img,
 
 		if (!is_root)
 		{
-			OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
+			OFindPageResult result PG_USED_FOR_ASSERTS_ONLY = OFindPageResultFailure;
 
-			/* Refind parent */
-			BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
-			if (O_PAGE_IS(p, RIGHTMOST))
+			PG_TRY();
 			{
-				result = refind_page(context, NULL, BTreeKeyRightmost,
-									 PAGE_GET_LEVEL(p) + 1,
-									 parent_blkno, parent_change_count);
-			}
-			else
-			{
-				OTuple		hikey;
+				STOPEVENT(STOPEVENT_WRITE_PAGE_REFIND_PARENT, NULL);
 
-				BTREE_PAGE_GET_HIKEY(hikey, p);
-				result = refind_page(context, &hikey, BTreeKeyPageHiKey,
-									 PAGE_GET_LEVEL(p) + 1,
-									 parent_blkno, parent_change_count);
+				if (STOPEVENT_CONDITION(STOPEVENT_WRITE_PAGE_REFIND_PARENT_FAIL,
+										write_page_fail_stopevent_params(desc, evict)))
+					elog(ERROR, "Debug condition: the search for the parent of a written page failed.");
+
+				/* Refind parent */
+				BTREE_PAGE_FIND_SET(context, DOWNLINK_LOCATION);
+				if (rightmost)
+					result = refind_page(context, NULL, BTreeKeyRightmost,
+										 level + 1,
+										 parent_blkno, parent_change_count);
+				else
+					result = refind_page(context, &hikey.tuple, BTreeKeyPageHiKey,
+										 level + 1,
+										 parent_blkno, parent_change_count);
 			}
+			PG_CATCH();
+			{
+				write_page_abort_io(context, blkno, ionum, evict,
+									rightmost ? NULL : &hikey.tuple, level,
+									parent_blkno, parent_change_count);
+				PG_RE_THROW();
+			}
+			PG_END_TRY();
 			Assert(result == OFindPageResultSuccess);
 
 			BTREE_PAGE_FIND_UNSET(context, DOWNLINK_LOCATION);
@@ -3626,6 +3884,7 @@ retry:
 	if (checkResult == WalkPageCheckWaitIO)
 	{
 		wait_for_io_completion(ionum);
+		CHECK_FOR_INTERRUPTS();
 		goto retry;
 	}
 	if (checkResult == WalkPageCheckFailed)
