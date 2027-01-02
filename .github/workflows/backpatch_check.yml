@@ -2,8 +2,9 @@ name: Backpatch sanity check
 
 # Either every commit of a pull request says "Backpatch: stable" or
 # "Backpatch: no <reason>", or none does and the pull request has no "bug"
-# label.  When all commits say "Backpatch: stable", the script also adds that
-# line to the pull request description so squash-merge commits carry it.
+# label.  A commit that changes .pgtags needs no declaration: it is never
+# backpatched.  When all commits say "Backpatch: stable", the script also adds
+# that line to the pull request description so squash-merge commits carry it.
 # See ci/backpatch/backpatch_check.sh.
 
 on:

@@ -10,6 +10,10 @@
 # That is, a fix declares the backpatch decision for each of its commits, and
 # anything else declares nothing.
 #
+# A commit that changes .pgtags needs no declaration: stable changes must not
+# need a change to the PostgreSQL fork, so it is never backpatched.  It must
+# not say "Backpatch: stable".
+#
 # When all commits say "Backpatch: stable", the script adds that line to the
 # pull request description so squash-merge commits carry it.  Removes it when
 # commits no longer declare backpatch.
@@ -23,6 +27,7 @@ set -euo pipefail
 . "$(dirname "$0")/backpatch_common.sh"
 
 BUG_LABEL=${BUG_LABEL:-bug}
+PGTAGS=.pgtags
 
 if is_release_branch "$BASE_REF"; then
 	echo "The pull request targets release branch $BASE_REF: nothing to check."
@@ -82,6 +87,20 @@ while read -r sha; do
 	bp_line=$(backpatch_lines <<< "$message")
 	n_bp=$(grep -c . <<< "$bp_line" || true)
 
+	# The API pages the files of a commit past 300.
+	files=$(gh_retry gh api --paginate "repos/$GH_REPO/commits/$sha" --jq '.files[].filename')
+	changes_pgtags=false
+	if grep -qxF "$PGTAGS" <<< "$files"; then
+		changes_pgtags=true
+	fi
+
+	# Never backpatched, so it counts as "Backpatch: no" without saying so.
+	if $changes_pgtags && [ "$n_bp" -eq 0 ]; then
+		n_skip_commits=$((n_skip_commits + 1))
+		summary "| $short $subject | none needed, changes $PGTAGS |"
+		continue
+	fi
+
 	if [ "$n_bp" -gt 1 ]; then
 		fail "$short ($subject) has more than one Backpatch declaration."
 		errors=$((errors + 1))
@@ -94,7 +113,11 @@ while read -r sha; do
 		declared+=("$short")
 		bp=$(has_backpatch <<< "$message")
 		if [ -n "$bp" ]; then
-			if ! $stable_exists; then
+			if $changes_pgtags; then
+				fail "$short ($subject): Backpatch: stable, but it changes $PGTAGS: stable changes must not need a change to the PostgreSQL fork."
+				errors=$((errors + 1))
+				summary "| $short $subject | Backpatch: stable, changes $PGTAGS |"
+			elif ! $stable_exists; then
 				fail "$short ($subject): Backpatch: stable, but release branch ${stable:-'(none)'} does not exist."
 				errors=$((errors + 1))
 				summary "| $short $subject | Backpatch: stable, no release branch |"
@@ -127,13 +150,13 @@ if [ ${#declared[@]} -gt 0 ] && [ ${#undeclared[@]} -gt 0 ]; then
 	errors=$((errors + 1))
 fi
 
-if [ ${#declared[@]} -eq 0 ] && $is_bug; then
+if [ ${#declared[@]} -eq 0 ] && [ ${#undeclared[@]} -gt 0 ] && $is_bug; then
 	fail "The pull request is labeled \"$BUG_LABEL\", so every commit must say \"Backpatch: stable\" or \"Backpatch: no <reason>\"."
 	errors=$((errors + 1))
 fi
 
 if [ "$n_bp_commits" -gt 0 ] && [ "$n_skip_commits" -gt 0 ]; then
-	fail "Contradicting declarations: some commits say \"Backpatch: stable\" and some say \"Backpatch: no\".  All commits in a pull request must agree."
+	fail "Contradicting declarations: some commits say \"Backpatch: stable\" and some say \"Backpatch: no\" or change $PGTAGS.  All commits in a pull request must agree."
 	errors=$((errors + 1))
 fi
 
@@ -178,8 +201,8 @@ if [ "${EVENT_ACTION:-}" != "edited" ]; then
 	fi
 fi
 
-if [ ${#declared[@]} -gt 0 ]; then
-	summary "Every commit declares the backpatch decision."
+if [ ${#undeclared[@]} -eq 0 ]; then
+	summary "Every commit declares the backpatch decision or changes $PGTAGS."
 else
 	summary "No commit declares a backpatch decision, and the pull request is not labeled \"$BUG_LABEL\"."
 fi
