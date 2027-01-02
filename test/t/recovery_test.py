@@ -1233,6 +1233,47 @@ class RecoveryTest(BaseTest):
 		node.stop()
 		# stop PostgreSQL
 
+	def test_wal_toast_eviction(self):
+		node = self.node
+		node.start()  # start PostgreSQL
+		node.safe_psql(
+		    'postgres', "CREATE EXTENSION IF NOT EXISTS orioledb;\n"
+		    "CREATE TABLE IF NOT EXISTS o_test (\n"
+		    "\tid integer NOT NULL,\n"
+		    "\tval text\n"
+		    ") USING orioledb;\n")
+
+		random.seed(0)
+		first_str = generate_string(3235)
+		second_str = generate_string(3235)
+
+		node.safe_psql('postgres',
+		               "INSERT INTO o_test VALUES(18, '%s');" % first_str)
+		node.safe_psql('postgres', 'CHECKPOINT;')
+
+		node.stop(['-m', 'immediate'])  # stop PostgreSQL
+		node.start()  # start PostgreSQL
+
+		node.safe_psql('postgres',
+		               "INSERT INTO o_test VALUES(48, '%s');" % second_str)
+		node.safe_psql(
+		    'postgres',
+		    "SELECT orioledb_evict_pages('o_test'::regclass, -1);")
+
+		node.stop(['-m', 'immediate'])  # stop PostgreSQL
+		node.start()  # start PostgreSQL
+
+		self.assertEqual(
+		    node.execute('postgres',
+		                 'SELECT val FROM o_test WHERE id = 48;')[0][0],
+		    second_str)
+		self.assertEqual(
+		    node.execute('postgres',
+		                 'SELECT val FROM o_test WHERE id = 18;')[0][0],
+		    first_str)
+
+		node.stop()  # stop PostgreSQL
+
 	def test_toast_subtrans(self):
 		node = self.node
 		self.maxDiff = None
