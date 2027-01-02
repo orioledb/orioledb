@@ -391,6 +391,9 @@ static uint32 startup_chkp_num;
 /* is recovery main process has error */
 static bool unexpected_worker_detach = false;
 
+/* The startup process is giving up, the exit of its workers is expected */
+static bool recovery_aborting = false;
+
 /*
  * How long worker_queue_flush() sleeps between asking whether the worker it
  * is waiting for is still alive.  Short enough that a shutdown is not
@@ -1025,6 +1028,12 @@ static bool recheck_workers_commit_ptrs = false;
 pg_atomic_uint32 *worker_finish_count;
 pg_atomic_uint32 *idx_worker_finish_count;
 pg_atomic_uint32 *worker_ptrs_changes;
+
+/*
+ * Id + 1 of the first worker started by the startup process that exited
+ * without being asked to finish, 0 if there is none.
+ */
+static pg_atomic_uint32 *recovery_exited_worker;
 RecoveryWorkerPtrs *worker_ptrs;
 pg_atomic_uint64 *recovery_ptr;
 static pg_atomic_uint64 *recovery_main_retain_ptr;
@@ -1101,6 +1110,7 @@ recovery_shmem_needs(void)
 												  mul_size(applied_ring_entry_size(),
 														   RECOVERY_APPLIED_RING_SIZE))));
 	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint64)));
+	size = add_size(size, CACHELINEALIGN(sizeof(pg_atomic_uint32)));
 
 	return size;
 }
@@ -1174,6 +1184,9 @@ recovery_shmem_init(Pointer ptr, bool found)
 	recovery_rewind_keys_switchpoint = (pg_atomic_uint64 *) ptr;
 	ptr += CACHELINEALIGN(sizeof(pg_atomic_uint64));
 
+	recovery_exited_worker = (pg_atomic_uint32 *) ptr;
+	ptr += CACHELINEALIGN(sizeof(pg_atomic_uint32));
+
 	if (!found)
 	{
 		int			i;
@@ -1188,6 +1201,7 @@ recovery_shmem_init(Pointer ptr, bool found)
 		pg_atomic_init_u32(worker_finish_count, 0);
 		pg_atomic_init_u32(idx_worker_finish_count, 0);
 		pg_atomic_init_u32(worker_ptrs_changes, 0);
+		pg_atomic_init_u32(recovery_exited_worker, 0);
 
 		for (i = 0; i < recovery_pool_size_guc + recovery_idx_pool_size_guc; i++)
 		{
@@ -1503,6 +1517,7 @@ o_recovery_start_hook(void)
 
 	before_shmem_exit(recovery_on_proc_exit, (Datum) -1);
 	pg_atomic_write_u64(recovery_held_ptr, InvalidXLogRecPtr);
+	pg_atomic_write_u32(recovery_exited_worker, 0);
 	*recovery_safe_process = safe_recovery_guc;
 	recovery_single = *recovery_single_process = IsFatalError() || safe_recovery_guc;
 	if (*recovery_safe_process)
@@ -1893,6 +1908,7 @@ o_recovery_finish_hook(bool cleanup)
 			shm_mq_detach(state->queue);
 		}
 		pfree(workers_pool);
+		workers_pool = NULL;
 	}
 
 	/* Release all the locks.  All of them are acquired at statement-level. */
@@ -4357,6 +4373,20 @@ recovery_on_proc_exit(int code, Datum arg)
 
 	elog(LOG, "recovery on exit: %d", worker_id);
 
+	/*
+	 * A worker that leaves on an error has not applied what it was sent, and
+	 * the startup process may be waiting for WAL with nothing to send that
+	 * would make it look at its workers.  Tell it.
+	 */
+	if (code != 0 && worker_id <= index_build_leader)
+	{
+		uint32		expected = 0;
+
+		pg_atomic_compare_exchange_u32(recovery_exited_worker, &expected,
+									   (uint32) worker_id + 1);
+		WakeupRecovery();
+	}
+
 	/* Only a worker that built its xid state has anything to hand over. */
 	if (recovery_xid_state_hash)
 		save_state_to_file(worker_id);
@@ -4374,10 +4404,47 @@ recovery_on_proc_exit(int code, Datum arg)
 	pg_atomic_test_set_flag(&worker_ptrs[worker_id].hasTempFile);
 }
 
+/*
+ * Fail if a recovery worker has exited on its own.  Replay cannot go on
+ * without it: nothing restarts the worker, and what it had not applied is
+ * lost.
+ */
+static void
+check_recovery_workers_exited(void)
+{
+	uint32		exited;
+
+	if (workers_pool == NULL || *recovery_single_process || recovery_aborting)
+		return;
+
+	exited = pg_atomic_read_u32(recovery_exited_worker);
+	if (exited == 0)
+		return;
+
+	recovery_aborting = true;
+
+	/*
+	 * A shutdown stops the workers along with us, which is not a failure. The
+	 * postmaster signals us before it notes the exit of a worker, so once it
+	 * has noted that, a shutdown request is already here.  Our caller looks
+	 * at it only after this hook; ask again to see it first.
+	 */
+	worker_wait_shutdown(&workers_pool[exited - 1]);
+	o_worker_handle_interrupts();
+
+	abort_recovery(workers_pool, false);
+	ereport(FATAL,
+			(errcode(ERRCODE_INTERNAL_ERROR),
+			 errmsg("orioledb recovery worker %u exited unexpectedly",
+					exited - 1)));
+}
+
 static void
 o_handle_startup_proc_interrupts_hook(void)
 {
 	static bool version_file_written = false;
+
+	check_recovery_workers_exited();
 
 	if (is_recovery_in_progress())
 		update_proc_retain_undo_location(-1);
@@ -4399,6 +4466,8 @@ abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_pool)
 	int			i;
 	int			start,
 				finish;
+
+	recovery_aborting = true;
 
 	if (send_to_idx_pool)
 	{
