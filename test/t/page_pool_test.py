@@ -198,3 +198,63 @@ class PagePoolTest(BaseTest):
             """)
 
 		node.stop()
+
+	def test_pool_below_minimum_is_raised(self):
+		"""
+		A shared page pool smaller than the minimum is raised to it with a
+		warning, and the server starts.
+		"""
+		pools = ('orioledb.main_buffers', 'orioledb.free_tree_buffers',
+		         'orioledb.catalog_buffers')
+		query = f"""
+			SELECT name, setting::int, pending_restart FROM pg_settings
+			WHERE name IN {pools} ORDER BY name;
+		"""
+		node = self.node
+		node.append_conf("orioledb.debug_disable_pools_limit = false\n" +
+		                 ''.join(f"{pool} = 1MB\n" for pool in pools))
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (id int PRIMARY KEY) USING orioledb;
+			INSERT INTO o_test SELECT generate_series(1, 1000);
+		""")
+
+		# the default of this pool is the minimum
+		minimum = int(
+		    node.execute("SELECT boot_val FROM pg_settings "
+		                 "WHERE name = 'orioledb.catalog_buffers'")[0][0])
+		procs = sum(
+		    int(node.execute(f"SHOW {name}")[0][0])
+		    for name in ('max_connections', 'max_worker_processes',
+		                 'max_wal_senders'))
+		self.assertGreaterEqual(minimum, 1024 + 14 * procs)
+		self.assertEqual(node.execute(query),
+		                 [(pool, minimum, False) for pool in sorted(pools)])
+
+		# a reload must not see the raised value as a change
+		node.reload()
+		node.safe_psql("SELECT pg_sleep(1);")
+		self.assertEqual(node.execute(query),
+		                 [(pool, minimum, False) for pool in sorted(pools)])
+		self.assertEqual(
+		    node.execute("SELECT count(*) FROM o_test")[0][0], 1000)
+		node.stop()
+		with open(node.pg_log_file) as f:
+			log = f.read()
+		for pool in pools:
+			self.assertEqual(
+			    log.count(f'WARNING:  "{pool}" is raised from 1024 kB to '
+			              f'{minimum * 8} kB'), 1)
+		self.assertNotIn("cannot be changed without restarting", log)
+
+		# the debug setting keeps a pool below the minimum as it is
+		node.append_conf("orioledb.debug_disable_pools_limit = true\n"
+		                 "orioledb.free_tree_buffers = 8MB\n"
+		                 "orioledb.catalog_buffers = 8MB\n")
+		node.start()
+		self.assertEqual(node.execute(query),
+		                 [('orioledb.catalog_buffers', 1024, False),
+		                  ('orioledb.free_tree_buffers', 1024, False),
+		                  ('orioledb.main_buffers', 128, False)])
+		node.stop()

@@ -13,9 +13,11 @@ Most GUC parameters require a postmaster restart. Any user can change `orioledb.
 
 |             |       |
 | ----------- | ----- |
-| **Default** | 64 MB |
+| **Default** | 64 MB or the minimum, whichever is larger |
 
 the size of shared memory, where hot data pages of OrioleDB tables are cached.  This parameter is analog of the built-in `shared_buffers` GUC parameter. A good starting point for this parameter if only OrioleDB tables are used is 1/4 of RAM and setting `shared_buffers` to default value `128 MB`. If OrioleDB and heap tables are used equally, then 1/8 of RAM for this parameter and 1/8 of RAM for `shared_buffers`.
+
+The minimum is 8 MB plus 14 pages for each of `max_procs` processes: what all the processes can reserve at the same time. A smaller value is raised to the minimum with a warning in the server log. The same minimum applies to `orioledb.free_tree_buffers` and `orioledb.catalog_buffers`.
 
 ### `orioledb.undo_buffers`
 
@@ -145,7 +147,7 @@ Read-only. Shows whether OrioleDB page checksums are enabled. OrioleDB always st
 
 |             |      |
 | ----------- | ---- |
-| **Default** | 8 MB |
+| **Default** | the minimum, see `orioledb.main_buffers` |
 
 Shared memory size for metadata of block allocators for compressed tables. We recommend increasing the value of this parameter to work with large compressed tables.
 
@@ -153,7 +155,7 @@ Shared memory size for metadata of block allocators for compressed tables. We re
 
 |             |      |
 | ----------- | ---- |
-| **Default** | 8 MB |
+| **Default** | the minimum, see `orioledb.main_buffers` |
 
 Shared memory size of table metadata. We recommend increasing the value of this parameter to work with a large number of tables.
 
