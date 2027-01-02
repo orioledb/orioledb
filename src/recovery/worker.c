@@ -58,6 +58,7 @@ static bool recovery_initialized = false;
 static bool recovery_needs_feedback = false;
 
 static void recovery_queue_process(shm_mq_handle *queue, int id);
+static Jsonb *worker_apply_stopevent_params(OTableDescr *descr);
 static inline Pointer recovery_queue_read(shm_mq_handle *queue, Size *data_size, int id);
 static void apply_tbl_modify_record(OTableDescr *descr,
 									RecoveryMsgType type,
@@ -497,7 +498,8 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 																  tuple);
 							indexDescr = GET_PRIMARY(descr);
 						}
-						STOPEVENT(STOPEVENT_RECOVERY_WORKER_APPLY, NULL);
+						STOPEVENT(STOPEVENT_RECOVERY_WORKER_APPLY,
+								  worker_apply_stopevent_params(descr));
 						apply_modify_record(descr, indexDescr,
 											type,
 											tuple);
@@ -921,6 +923,29 @@ recovery_partial_update_descr(OTableDescr *descr, OTuple payload)
 				 version, oids.datoid, oids.reloid, oids.relnode);
 	}
 	return descr;
+}
+
+/*
+ * Exposes the table descriptor the worker is about to use.
+ */
+static Jsonb *
+worker_apply_stopevent_params(OTableDescr *descr)
+{
+	JsonbParseState *state = NULL;
+	Jsonb	   *params;
+	MemoryContext mctx;
+
+	if (descr == NULL)
+		return NULL;
+
+	mctx = MemoryContextSwitchTo(stopevents_cxt);
+	pushJsonbValue(&state, WJB_BEGIN_OBJECT, NULL);
+	jsonb_push_int8_key(&state, "reloid", descr->oids.reloid);
+	jsonb_push_int8_key(&state, "natts", descr->tupdesc->natts);
+	params = JsonbValueToJsonb(pushJsonbValue(&state, WJB_END_OBJECT, NULL));
+	MemoryContextSwitchTo(mctx);
+
+	return params;
 }
 
 /*

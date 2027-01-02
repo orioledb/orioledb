@@ -1397,6 +1397,216 @@ class ReplicationTest(BaseTest):
 				while replica.status() == NodeStatus.Running:
 					time.sleep(0.1)
 
+	def test_replication_create_index_same_txn_inserts(self):
+		"""
+		A secondary index created in a transaction on a non-empty table must
+		receive rows inserted after CREATE INDEX in the same transaction on
+		a streaming standby (issue #1842).
+		"""
+		idx_sql = """
+			SET enable_seqscan = off;
+			SELECT count(*) FROM o_test
+			WHERE val LIKE '%%late' AND val >= '3' AND val < '4';
+		"""
+		seq_sql = """
+			SET enable_indexscan = off;
+			SET enable_indexonlyscan = off;
+			SET enable_bitmapscan = off;
+			SELECT count(*) FROM o_test WHERE val LIKE '%%late';
+		"""
+		with self.node as master:
+			master.start()
+			with self.getReplica().start() as replica:
+				master.safe_psql("CREATE EXTENSION orioledb;")
+
+				# 1. Table with PK, early rows in the same transaction
+				master.safe_psql("""
+					CREATE TABLE o_test (
+						id integer NOT NULL PRIMARY KEY,
+						val text
+					) USING orioledb;
+				""")
+				self.catchup_orioledb(replica)
+				master.safe_psql("""
+					BEGIN;
+					INSERT INTO o_test
+						SELECT id, id || 'val' FROM generate_series(1, 3000) id;
+					CREATE INDEX o_test_val ON o_test (val);
+					INSERT INTO o_test
+						SELECT id, id || 'late'
+						FROM generate_series(3001, 3100) id;
+					COMMIT;
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(master.execute(idx_sql)[0][0], 100)
+				self.assertEqual(master.execute(seq_sql)[0][0], 100)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 100)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 100)
+				master.safe_psql("DROP TABLE o_test;")
+
+				# 2. Table without PK, early rows in the same transaction
+				master.safe_psql("""
+					CREATE TABLE o_test (
+						id integer NOT NULL,
+						val text
+					) USING orioledb;
+				""")
+				self.catchup_orioledb(replica)
+				master.safe_psql("""
+					BEGIN;
+					INSERT INTO o_test
+						SELECT id, id || 'val' FROM generate_series(1, 3000) id;
+					CREATE INDEX o_test_val ON o_test (val);
+					INSERT INTO o_test
+						SELECT id, id || 'late'
+						FROM generate_series(3001, 3100) id;
+					COMMIT;
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(master.execute(idx_sql)[0][0], 100)
+				self.assertEqual(master.execute(seq_sql)[0][0], 100)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 100)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 100)
+				master.safe_psql("DROP TABLE o_test;")
+
+				# 3. Table with PK, rows committed by an earlier transaction
+				master.safe_psql("""
+					CREATE TABLE o_test (
+						id integer NOT NULL PRIMARY KEY,
+						val text
+					) USING orioledb;
+					INSERT INTO o_test
+						SELECT id, id || 'val' FROM generate_series(1, 3000) id;
+				""")
+				self.catchup_orioledb(replica)
+				master.safe_psql("""
+					BEGIN;
+					CREATE INDEX o_test_val ON o_test (val);
+					INSERT INTO o_test
+						SELECT id, id || 'late'
+						FROM generate_series(3001, 3100) id;
+					COMMIT;
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(master.execute(idx_sql)[0][0], 100)
+				self.assertEqual(master.execute(seq_sql)[0][0], 100)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 100)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 100)
+
+				# 4. Savepoint rollback of CREATE INDEX in the same transaction
+				master.safe_psql("""
+					BEGIN;
+					SAVEPOINT sp;
+					CREATE INDEX o_test_val2 ON o_test (val);
+					INSERT INTO o_test VALUES (3101, '3101sp');
+					ROLLBACK TO SAVEPOINT sp;
+					INSERT INTO o_test VALUES (3102, '3102late');
+					COMMIT;
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 101)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 101)
+
+				# 5. Full transaction ROLLBACK of CREATE INDEX + INSERT
+				master.safe_psql("""
+					BEGIN;
+					CREATE INDEX o_test_val3 ON o_test (val);
+					INSERT INTO o_test VALUES (3103, '3103aborted');
+					ROLLBACK;
+					INSERT INTO o_test VALUES (3104, '3104late');
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 102)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 102)
+				master.safe_psql("DROP TABLE o_test;")
+
+				# 6. Table with PK, empty at CREATE INDEX
+				master.safe_psql("""
+					CREATE TABLE o_test (
+						id integer NOT NULL PRIMARY KEY,
+						val text
+					) USING orioledb;
+				""")
+				self.catchup_orioledb(replica)
+				master.safe_psql("""
+					BEGIN;
+					CREATE INDEX o_test_val ON o_test (val);
+					INSERT INTO o_test
+						SELECT id, id || 'late'
+						FROM generate_series(3001, 3100) id;
+					COMMIT;
+				""")
+				self.catchup_orioledb(replica)
+				self.assertEqual(replica.execute(idx_sql)[0][0], 100)
+				self.assertEqual(replica.execute(seq_sql)[0][0], 100)
+
+	def test_replication_ddl_rollback_refreshes_worker_descr(self):
+		"""
+		After a rolled back ALTER TABLE a recovery worker must not replay
+		later rows using the descriptor it cached before the rollback.
+		"""
+		master = self.node
+		# A single worker, so that the same one replays all the rows
+		master.append_conf("orioledb.enable_stopevents = true\n"
+		                   "orioledb.recovery_pool_size = 1\n")
+		master.start()
+		master.safe_psql("""
+			CREATE EXTENSION orioledb;
+			CREATE TABLE o_test (
+				id serial PRIMARY KEY,
+				val text DEFAULT 'x'
+			) USING orioledb;
+		""")
+		reloid = master.execute("SELECT 'o_test'::regclass::oid::int;")[0][0]
+		replica = self.getReplica()
+		replica.start()
+		self.catchup_orioledb(replica)
+
+		for name, sql in (("ROLLBACK TO SAVEPOINT", """
+				BEGIN;
+				SAVEPOINT s;
+				ALTER TABLE o_test ADD COLUMN c int;
+				INSERT INTO o_test DEFAULT VALUES;
+				ROLLBACK TO s;
+				INSERT INTO o_test DEFAULT VALUES;
+				COMMIT;
+			"""), ("ROLLBACK", """
+				BEGIN;
+				ALTER TABLE o_test ADD COLUMN c int;
+				INSERT INTO o_test DEFAULT VALUES;
+				ROLLBACK;
+				INSERT INTO o_test DEFAULT VALUES;
+			"""), ("ROLLBACK after RELEASE", """
+				-- RELEASE makes the builtin abort record finish the transaction
+				BEGIN;
+				ALTER TABLE o_test ADD COLUMN c int;
+				SAVEPOINT s;
+				INSERT INTO o_test DEFAULT VALUES;
+				RELEASE s;
+				ROLLBACK;
+				INSERT INTO o_test DEFAULT VALUES;
+			""")):
+			with self.subTest(name):
+				# Only the insert after the rollback has two columns
+				replica.safe_psql(
+				    "SELECT pg_stopevent_set('recovery_worker_apply', "
+				    f"'$.reloid == {reloid} && $.natts == 2');")
+				master.safe_psql(sql)
+				try:
+					replica.poll_query_until(
+					    "SELECT coalesce(array_length(waiter_pids, 1), 0) > 0 "
+					    "FROM pg_stopevents() "
+					    "WHERE stopevent = 'recovery_worker_apply'",
+					    sleep_time=0.1,
+					    max_attempts=100)
+				finally:
+					replica.safe_psql(
+					    "SELECT pg_stopevent_reset('recovery_worker_apply');")
+				self.catchup_orioledb(replica)
+				rows_sql = "SELECT * FROM o_test ORDER BY id;"
+				self.assertEqual(replica.execute(rows_sql),
+				                 master.execute(rows_sql))
+
 	def has_only_one_relnode(self, node):
 		orioledb_files = self.get_orioledb_files(node)
 		oid_list = [

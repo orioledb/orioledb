@@ -580,6 +580,7 @@ typedef struct OBTOptions
 
 extern int16 o_parse_compress(const char *value);
 extern void o_invalidate_oids(ORelOids oids);
+extern void o_invalidate_all_oids(void);
 
 #define EXPR_ATTNUM (FirstLowInvalidHeapAttributeNumber - 1)
 
