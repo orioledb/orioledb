@@ -52,6 +52,7 @@ RUN mkdir /docker-entrypoint-initdb.d /docker-default-initdb.d
 
 RUN install -d -m 3777 -o postgres -g postgres /var/run/postgresql
 
+ARG ORIOLEDB_COMMIT_HASH
 RUN set -eux; \
 	\
 	PGTAG=$(grep "^$PG_MAJOR: " /usr/src/postgresql/contrib/orioledb/.pgtags | cut -d' ' -f2-) ; \

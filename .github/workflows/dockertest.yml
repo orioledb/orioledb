@@ -47,6 +47,7 @@ jobs:
 
     steps:
       - name: Checkout source
+        id: checkout
         uses: actions/checkout@v6
 
       - name: docker build orioletest:${{ matrix.postgres }}-${{ matrix.compiler }}-${{ matrix.distr }}-${{ matrix.distr-version }}
@@ -60,6 +61,7 @@ jobs:
           pull: true
           tags: orioletest:${{ matrix.postgres }}-${{ matrix.compiler }}-${{ matrix.distr }}-${{ matrix.distr-version }}
           build-args: |
+            ORIOLEDB_COMMIT_HASH=${{ steps.checkout.outputs.commit }}
             ALPINE_VERSION=${{ matrix.distr == 'alpine' && matrix.distr-version || '' }}
             UBUNTU_VERSION=${{ matrix.distr == 'ubuntu' && matrix.distr-version || '' }}
             PG_MAJOR=${{ matrix.postgres }}
@@ -72,6 +74,8 @@ jobs:
       # the special orioledb test config is in the ./test/tests/orioledb-config.sh
       # Read more: ./test/README.md
       - name: Run Docker-official-postgres tests + minimal orioledb test
+        env:
+          EXPECTED_ORIOLEDB_COMMIT_HASH: ${{ steps.checkout.outputs.commit }}
         run: |
           OFFIMG_LOCAL_CLONE=./log_docker_build/official-images
           OFFIMG_REPO_URL=https://github.com/docker-library/official-images.git

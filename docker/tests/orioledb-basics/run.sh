@@ -75,6 +75,11 @@ assert_eq() {
     fi
 }
 
+if [ -n "$EXPECTED_ORIOLEDB_COMMIT_HASH" ]; then
+    assert_eq "OrioleDB commit hash" "$EXPECTED_ORIOLEDB_COMMIT_HASH" \
+        "$(psql -c 'SELECT orioledb_commit_hash()')"
+fi
+
 echo ""
 echo "=== Test: Dev functions available (required for regression tests) ==="
 # Verify that IS_DEV=1 build produced all dev-only functions.

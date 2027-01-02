@@ -93,6 +93,7 @@ RUN mkdir /docker-entrypoint-initdb.d /docker-default-initdb.d
 
 RUN mkdir -p /var/run/postgresql && chown -R postgres:postgres /var/run/postgresql && chmod 3777 /var/run/postgresql
 
+ARG ORIOLEDB_COMMIT_HASH
 RUN set -eux; \
 	\
 	PGTAG=$(grep "^$PG_MAJOR: " /usr/src/postgresql/contrib/orioledb/.pgtags | cut -d' ' -f2-) ; \

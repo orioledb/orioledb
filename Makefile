@@ -490,10 +490,9 @@ check:
 endif # IS_DEV
 endif # USE_PGXS
 
-# Retrieve the current commit hash from the Git repository.
-# If the .git environment does not exist (e.g., in a Docker environment or a non-Git setup),
-# fallback to a default "fake" commit hash (all zeros) to avoid errors.
-COMMIT_HASH := $(shell git rev-parse HEAD 2>/dev/null)
+# Docker builds can supply the source revision without copying .git.
+# Use forty zeros when neither the builder nor Git provides a revision.
+COMMIT_HASH := $(or $(ORIOLEDB_COMMIT_HASH),$(shell git rev-parse HEAD 2>/dev/null))
 ifeq ($(strip $(COMMIT_HASH)),)
 	COMMIT_HASH := 0000000000000000000000000000000000000000
 endif
