@@ -629,17 +629,18 @@ static void
 detoast_passed_values(OIndexDescr *index_descr, Datum *values, bool *isnull, bool *vfree)
 {
 	int			i;
-	int			pk_from;
 
-	pk_from = index_descr->nFields - index_descr->nPrimaryFields;
-
-	for (i = 0; i < pk_from; i++)
+	/*
+	 * Check every field: primary key fields aren't necessarily the last ones,
+	 * they can match index fields at any position.
+	 */
+	for (i = 0; i < index_descr->nFields; i++)
 	{
 		Form_pg_attribute att = TupleDescAttr(index_descr->nonLeafTupdesc, i);
 		Datum		tmp;
 
 		if (!isnull[i] && att->attlen == -1 &&
-			VARATT_IS_EXTENDED(values[i]))
+			VARATT_IS_EXTERNAL(values[i]))
 		{
 			tmp = PointerGetDatum(PG_DETOAST_DATUM(values[i]));
 			Assert(values[i] != tmp);
@@ -647,6 +648,36 @@ detoast_passed_values(OIndexDescr *index_descr, Datum *values, bool *isnull, boo
 			vfree[i] = true;
 		}
 	}
+}
+
+/*
+ * Form a leaf tuple with external TOAST values detoasted.
+ *
+ * Detoast into a copy of values[]: the executor uses values[] again after the
+ * index insert or update to check an exclusion constraint.
+ */
+static OTuple
+form_detoasted_leaf_tuple(OIndexDescr *index_descr, uint32 version,
+						  Datum *values, bool *isnull)
+{
+	int			natts = index_descr->leafTupdesc->natts;
+	Datum	   *leafValues = palloc(sizeof(Datum) * natts);
+	bool	   *vfree = palloc0(sizeof(bool) * natts);
+	OTuple		tuple;
+
+	memcpy(leafValues, values, sizeof(Datum) * natts);
+	detoast_passed_values(index_descr, leafValues, isnull, vfree);
+	tuple = o_form_tuple(index_descr->leafTupdesc, &index_descr->leafSpec,
+						 version, leafValues, isnull, NULL);
+
+	for (int i = 0; i < natts; i++)
+	{
+		if (vfree[i])
+			pfree(DatumGetPointer(leafValues[i]));
+	}
+	pfree(vfree);
+	pfree(leafValues);
+	return tuple;
 }
 
 /*
@@ -696,9 +727,7 @@ form_sk_leaf_tuple(OIndexDescr *index_descr, OTableDescr *descr,
 						tupleid, values, isnull,
 						csn, version);
 
-	tuple = o_form_tuple(index_descr->leafTupdesc,
-						 &index_descr->leafSpec,
-						 *version, values, isnull, NULL);
+	tuple = form_detoasted_leaf_tuple(index_descr, *version, values, isnull);
 	tts_orioledb_store_tuple(index_descr->old_leaf_slot, tuple,
 							 descr, *csn, ix_num, false, NULL);
 	return tuple;
@@ -1085,7 +1114,7 @@ orioledb_amupdate(Relation rel, bool new_valid, bool old_valid,
 						&GET_PRIMARY(descr)->nonLeafSpec,
 						tupleid, values, isnull,
 						&csn, &version);
-	new_tuple = o_form_tuple(index_descr->leafTupdesc, &index_descr->leafSpec, version, values, isnull, NULL);
+	new_tuple = form_detoasted_leaf_tuple(index_descr, version, values, isnull);
 	new_slot = index_descr->new_leaf_slot;
 	tts_orioledb_store_non_leaf_tuple(new_slot, new_tuple, descr, csn, ix_num, false, NULL);
 
