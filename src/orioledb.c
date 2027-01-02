@@ -79,6 +79,7 @@
 #include "storage/ipc.h"
 #include "storage/lwlock.h"
 #include "storage/proclist.h"
+#include "tcop/tcopprot.h"
 #include "utils/builtins.h"
 #include "utils/pg_lsn.h"
 #include "utils/inval.h"
@@ -2511,6 +2512,12 @@ static void
 orioledb_error_cleanup_hook(void)
 {
 	int			i;
+
+	/*
+	 * Aborting is how the process goes on after an error, whichever frames
+	 * the error left.
+	 */
+	ASAN_UNPOISON_STACK_BELOW((Size) max_stack_depth * 1024);
 
 	GET_CUR_PROCDATA()->waitingForOxid = false;
 	clear_pending_sk_marker();
