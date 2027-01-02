@@ -200,7 +200,6 @@ o_btree_finish_root_split_internal(BTreeDescr *desc,
 	Page		p = O_GET_IN_MEMORY_PAGE(desc->rootInfo.rootPageBlkno),
 				left_page;
 	FileExtent	root_extent = page_desc->fileExtent;
-	bool		is_leaf = PAGE_GET_LEVEL(p) == 0;
 	BTreePageItemLocator loc;
 
 	left_page = O_GET_IN_MEMORY_PAGE(left_blkno);
@@ -258,9 +257,6 @@ o_btree_finish_root_split_internal(BTreeDescr *desc,
 
 	unlock_page(desc->rootInfo.rootPageBlkno);
 	unlock_page(left_blkno);
-
-	if (is_leaf)
-		pg_atomic_fetch_add_u32(&BTREE_GET_META(desc)->leafPagesNum, 1);
 
 	return left_blkno;
 }
@@ -833,6 +829,8 @@ o_btree_insert_split(BTreeInsertStackItem *insert_item,
 	LocationIndex split_key_len;
 	UndoLocation undoLocation;
 	BTreeNonLeafTuphdr *internal_header;
+	BTreeMetaPage *meta_page = NULL;
+	bool		behind_checkpoint = false;
 	bool		next;
 	Jsonb	   *params = NULL;
 
@@ -900,6 +898,20 @@ o_btree_insert_split(BTreeInsertStackItem *insert_item,
 
 	internal_header = palloc(sizeof(BTreeNonLeafTuphdr));
 
+	if (insert_item->level == 0 &&
+		(desc->storageType == BTreeStoragePersistence ||
+		 desc->storageType == BTreeStorageUnlogged))
+	{
+		/*
+		 * Use the original leaf's high key, which the new right leaf
+		 * inherits.  Keep the live count and delta together against the
+		 * checkpointer's exclusive lock when it takes the header snapshot.
+		 */
+		meta_page = BTREE_GET_META(desc);
+		LWLockAcquire(&meta_page->copyBlknoLock, LW_SHARED);
+		behind_checkpoint = checkpoint_leaf_split_behind(desc, p);
+	}
+
 	START_CRIT_SECTION();
 
 	if (blkno == desc->rootInfo.rootPageBlkno)
@@ -916,6 +928,17 @@ o_btree_insert_split(BTreeInsertStackItem *insert_item,
 	perform_page_split(desc, blkno, right_blkno, items,
 					   left_count, split_key, split_key_len,
 					   csn, undoLocation);
+
+	if (insert_item->level == 0)
+	{
+		pg_atomic_fetch_add_u32(&BTREE_GET_META(desc)->leafPagesNum, 1);
+		if (meta_page != NULL)
+		{
+			if (behind_checkpoint)
+				pg_atomic_fetch_sub_u32(&meta_page->checkpointLeafPagesDelta, 1);
+			LWLockRelease(&meta_page->copyBlknoLock);
+		}
+	}
 
 	o_btree_insert_mark_split_finished_if_needed(insert_item);
 
@@ -946,8 +969,6 @@ o_btree_insert_split(BTreeInsertStackItem *insert_item,
 	{
 		/* node and leafs split */
 		btree_register_inprogress_split(right_blkno);
-		if (insert_item->level == 0)
-			pg_atomic_fetch_add_u32(&BTREE_GET_META(desc)->leafPagesNum, 1);
 
 		unlock_page_after_split(blkno);
 
