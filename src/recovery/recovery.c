@@ -854,21 +854,17 @@ apply_one_pending_sk_fixup(OXid entryOxid, UndoLocation itemLoc,
 		}
 		else					/* UPDATE */
 		{
-			int			cmp;
-
 			tts_orioledb_fill_key_bound(oldSlot, sk, &oldSkKey);
 			tts_orioledb_fill_key_bound(newSlot, sk, &newSkKey);
-			cmp = o_btree_cmp(&sk->desc,
-							  (Pointer) &oldSkKey, BTreeKeyBound,
-							  (Pointer) &newSkKey, BTreeKeyBound);
 
 			/*
-			 * An unchanged key still needs work on a partial index when the
-			 * row crosses the predicate through a non-key column: the
-			 * pre-image entry has to go, or the post-image entry has to
-			 * appear.  The predicate checks below then pick the right one.
+			 * Compare all secondary-index fields (including INCLUDE columns)
+			 * for binary equality rather than using o_btree_cmp(), which
+			 * skips INCLUDE columns.  An unchanged tuple still needs work on
+			 * a partial index when the row crosses the predicate through a
+			 * non-key column.
 			 */
-			if (cmp != 0 ||
+			if (!o_is_keys_eq(sk, &oldSkKey, &newSkKey) ||
 				o_is_index_predicate_satisfied(sk, oldSlot, sk->econtext) !=
 				o_is_index_predicate_satisfied(sk, newSlot, sk->econtext))
 			{

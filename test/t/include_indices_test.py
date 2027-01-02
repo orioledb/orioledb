@@ -2,6 +2,8 @@
 # coding: utf-8
 
 from .base_test import BaseTest
+from .base_test import ThreadQueryExecutor
+from .base_test import wait_stopevent
 
 
 class IncludeIndicesTest(BaseTest):
@@ -292,4 +294,188 @@ class IncludeIndicesTest(BaseTest):
 		                 node.execute("""
 				SELECT * FROM o_test_1 ORDER BY val_1;
 			"""))
+		node.stop()
+
+	def _assert_index_only_matches_seq(self, node, query, index_name):
+		plan = node.execute(f"""
+			SET LOCAL enable_seqscan = off;
+			EXPLAIN (COSTS OFF, FORMAT JSON) {query};
+		""")[0][0][0]["Plan"]
+		if plan["Node Type"] == 'Sort':
+			plan = plan['Plans'][0]
+		self.assertEqual('Custom Scan', plan["Node Type"])
+		self.assertEqual('Index Only Scan', plan["Custom Scan Subtype"])
+		self.assertEqual(index_name, plan['Index Name'])
+
+		via_idx = node.execute(f"""
+			SET LOCAL enable_seqscan = off;
+			SET LOCAL enable_indexonlyscan = on;
+			{query};
+		""")
+		via_seq = node.execute(f"""
+			SET LOCAL enable_seqscan = on;
+			SET LOCAL enable_indexscan = off;
+			SET LOCAL enable_indexonlyscan = off;
+			SET LOCAL enable_bitmapscan = off;
+			{query};
+		""")
+		self.assertEqual(via_seq, via_idx)
+		return via_idx
+
+	def test_include_update_recovery(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test_inc_upd (
+				id int PRIMARY KEY,
+				b text,
+				d text,
+				bx box
+			) USING orioledb;
+			INSERT INTO o_test_inc_upd
+				SELECT i, 'b' || i, 'd' || i,
+					   box(point(i, i), point(i + 1, i + 1))
+				FROM generate_series(1, 200) i;
+			CREATE INDEX o_test_inc_upd_b
+				ON o_test_inc_upd (b) INCLUDE (d, bx);
+			CHECKPOINT;
+		""")
+
+		# Updates modifying only INCLUDE columns (text, NULL, non-btree box,
+		# multiple updates in one tx, and a rolled-back update).
+		node.safe_psql("""
+			UPDATE o_test_inc_upd SET d = 'x' || id WHERE id < 50;
+			UPDATE o_test_inc_upd SET d = NULL WHERE id IN (1, 10);
+			UPDATE o_test_inc_upd
+				SET bx = box(point(id * 10, 0), point(id * 10 + 1, 1))
+				WHERE id IN (2, 11);
+			BEGIN;
+			UPDATE o_test_inc_upd SET d = 'tmp' || id WHERE id = 3;
+			UPDATE o_test_inc_upd SET d = 'final' || id WHERE id = 3;
+			COMMIT;
+			BEGIN;
+			UPDATE o_test_inc_upd SET d = 'aborted' || id WHERE id = 4;
+			ROLLBACK;
+		""")
+
+		query = ("SELECT id, b, d, bx FROM o_test_inc_upd "
+		         "WHERE b < 'b12' ORDER BY 1")
+		before = self._assert_index_only_matches_seq(node, query,
+		                                             'o_test_inc_upd_b')
+
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		after = self._assert_index_only_matches_seq(node, query,
+		                                            'o_test_inc_upd_b')
+		self.assertEqual(before, after)
+		self.assertTrue(
+		    node.execute(
+		        "SELECT orioledb_tbl_check('o_test_inc_upd'::regclass)")[0][0])
+		node.stop()
+
+	def test_include_update_replication(self):
+		with self.node as master:
+			master.start()
+			with self.getReplica().start() as replica:
+				master.safe_psql("""
+					CREATE EXTENSION IF NOT EXISTS orioledb;
+					CREATE TABLE o_test_inc_repl (
+						id int PRIMARY KEY,
+						b text,
+						d text
+					) USING orioledb;
+					INSERT INTO o_test_inc_repl
+						SELECT i, 'b' || i, 'd' || i
+						FROM generate_series(1, 200) i;
+					CREATE INDEX o_test_inc_repl_b
+						ON o_test_inc_repl (b) INCLUDE (d);
+				""")
+				self.catchup_orioledb(replica)
+
+				master.safe_psql("""
+					UPDATE o_test_inc_repl SET d = 'x' || id WHERE id < 100;
+					UPDATE o_test_inc_repl SET d = NULL WHERE id = 1;
+					BEGIN;
+					UPDATE o_test_inc_repl SET d = 'tmp' WHERE id = 10;
+					UPDATE o_test_inc_repl SET d = 'y10' WHERE id = 10;
+					COMMIT;
+					BEGIN;
+					UPDATE o_test_inc_repl SET d = 'aborted' WHERE id = 11;
+					ROLLBACK;
+				""")
+				self.catchup_orioledb(replica)
+
+				query = ("SELECT id, b, d FROM o_test_inc_repl "
+				         "WHERE b < 'b12' ORDER BY 1")
+				on_master = self._assert_index_only_matches_seq(
+				    master, query, 'o_test_inc_repl_b')
+				on_replica = self._assert_index_only_matches_seq(
+				    replica, query, 'o_test_inc_repl_b')
+				self.assertEqual(on_master, on_replica)
+
+	def test_include_update_pending_sk_recovery(self):
+		node = self.node
+		node.append_conf(
+		    'postgresql.conf', "checkpoint_timeout = 1d\n"
+		    "max_wal_size = 4GB\n"
+		    "orioledb.enable_stopevents = true\n")
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test_inc_pending (
+				id int PRIMARY KEY,
+				b text,
+				d text
+			) USING orioledb;
+			INSERT INTO o_test_inc_pending
+				SELECT i, 'b' || i, 'd' || i
+				FROM generate_series(1, 50) i;
+			CREATE INDEX o_test_inc_pending_b
+				ON o_test_inc_pending (b) INCLUDE (d);
+			CHECKPOINT;
+		""")
+
+		con_ctl = node.connect()
+		con_ctl.execute("SET application_name = 's_ctl';")
+		con_upd = node.connect()
+		con_upd.execute("SET application_name = 's_upd';")
+		con_upd.commit()
+		upd_pid = con_upd.execute("SELECT pg_backend_pid();")[0][0]
+		con_upd.commit()
+
+		con_ctl.execute("SELECT pg_stopevent_set('sk_modify_pending', "
+		                "'$applicationName == \"s_upd\"');")
+
+		t = ThreadQueryExecutor(
+		    con_upd,
+		    "BEGIN; UPDATE o_test_inc_pending SET d = 'x1' WHERE id = 1; COMMIT;"
+		)
+		t.start()
+		wait_stopevent(node, upd_pid)
+
+		con_ctl.execute("CHECKPOINT;")
+		con_ctl.execute("SELECT pg_stopevent_reset('sk_modify_pending');")
+		t.join()
+
+		query = ("SELECT id, b, d FROM o_test_inc_pending "
+		         "WHERE b = 'b1' ORDER BY 1")
+		before = self._assert_index_only_matches_seq(node, query,
+		                                             'o_test_inc_pending_b')
+		self.assertEqual([(1, 'b1', 'x1')], before)
+
+		con_ctl.close()
+		con_upd.close()
+
+		node.stop(['-m', 'immediate'])
+		node.start()
+
+		after = self._assert_index_only_matches_seq(node, query,
+		                                            'o_test_inc_pending_b')
+		self.assertEqual(before, after)
+		self.assertTrue(
+		    node.execute(
+		        "SELECT orioledb_tbl_check('o_test_inc_pending'::regclass)")[0]
+		    [0])
 		node.stop()

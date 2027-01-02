@@ -1419,34 +1419,33 @@ apply_tbl_update(OTableDescr *descr, OTuple tuple,
 		}
 		else
 		{
-			int			cmp;
+			bool		old_pred,
+						new_pred;
 
 			tts_orioledb_fill_key_bound(new_slot, tree, &new_key);
 			tts_orioledb_fill_key_bound(old_slot, tree, &old_key);
 
-			cmp = o_btree_cmp(&tree->desc,
-							  (Pointer) &new_key, BTreeKeyBound,
-							  (Pointer) &old_key, BTreeKeyBound);
+			old_pred = o_is_index_predicate_satisfied(tree, old_slot,
+													  tree->econtext);
+			new_pred = o_is_index_predicate_satisfied(tree, new_slot,
+													  tree->econtext);
 
 			/*
-			 * An unchanged key still needs work on a partial index when the
-			 * row crosses the predicate through a non-key column (e.g.
-			 * "deleted = true" under an index on another column WHERE NOT
-			 * deleted): the pre-image entry has to go, or the post-image
-			 * entry has to appear.  The predicate checks below pick which.
+			 * Compare all secondary-index fields (including INCLUDE columns)
+			 * for binary equality rather than using o_btree_cmp(), which
+			 * skips INCLUDE columns.  An unchanged tuple still needs work on
+			 * a partial index when the row crosses the predicate through a
+			 * non-key column.
 			 */
-			if (cmp != 0 ||
-				o_is_index_predicate_satisfied(tree, old_slot, tree->econtext) !=
-				o_is_index_predicate_satisfied(tree, new_slot, tree->econtext))
+			if (!o_is_keys_eq(tree, &old_key, &new_key) ||
+				old_pred != new_pred)
 			{
 				OTuple		nullTup;
 				BTreeModifyCallbackInfo callbackInfo = nullCallbackInfo;
 
 				O_TUPLE_SET_NULL(nullTup);
 
-				if (o_is_index_predicate_satisfied(tree,
-												   old_slot,
-												   tree->econtext))
+				if (old_pred)
 				{
 					callbackInfo.modifyCallback = recovery_delete_overwrite_callback;
 					(void) o_btree_modify(&tree->desc, BTreeOperationDelete,
@@ -1456,9 +1455,7 @@ apply_tbl_update(OTableDescr *descr, OTuple tuple,
 										  NULL, &callbackInfo);
 				}
 
-				if (o_is_index_predicate_satisfied(tree,
-												   new_slot,
-												   tree->econtext))
+				if (new_pred)
 				{
 					callbackInfo.modifyDeletedCallback = recovery_insert_deleted_overwrite_callback;
 					callbackInfo.modifyCallback = recovery_insert_overwrite_callback;
