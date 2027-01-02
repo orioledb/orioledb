@@ -362,7 +362,7 @@ TESTGRESCHECKS_PART_4 = test/t/logical_streaming_test.py \
 # scripts/perf/*_perf.py -- see scripts/perf/README.md.
 PERFCHECKS = $(sort $(wildcard scripts/perf/*_perf.py))
 
-ifdef VALGRIND
+ifneq ($(VALGRIND)$(ASAN_PRELOAD),)
 VALGRIND_BIN = $(CURDIR)/test/valgrind_bin
 VALGRIND_REQUIREMENT = valgrind_bin
 endif
@@ -509,6 +509,16 @@ VALGRIND_CMD = valgrind --vgdb=yes --leak-check=no \
 	--log-file=$(CURDIR)/pid-%p.log --trace-children=yes
 override with_temp_install += USE_VALGRIND=1 \
 	PGCTLTIMEOUT=3000 PG_TEST_TIMEOUT_DEFAULT=500 \
+	PATH="$(VALGRIND_BIN):$$PATH" PG_BIN=$(VALGRIND_BIN) PG_CONFIG=
+else ifdef ASAN_PRELOAD
+# The sanitize job instruments only orioledb.so, so libasan is loaded with the
+# extension, too late to intercept PostgreSQL's error longjmp: the redzones of
+# the frames it skips stay poisoned and a later frame laid over them gets a
+# false stack-buffer-overflow.  Preload libasan (ASAN_PRELOAD is its path)
+# into the server only, as for Valgrind: in make, the Python harness, psql and
+# pg_regress it makes strict_string_checks report bugs of the tools themselves.
+VALGRIND_CMD = env LD_PRELOAD=$(ASAN_PRELOAD)
+override with_temp_install += PGCTLTIMEOUT=900 \
 	PATH="$(VALGRIND_BIN):$$PATH" PG_BIN=$(VALGRIND_BIN) PG_CONFIG=
 else # not VALGRIND
 override with_temp_install += PGCTLTIMEOUT=900
