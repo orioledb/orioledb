@@ -201,21 +201,18 @@ can_fastpath_find_downlink(OBTreeFindPageContext *context,
 	if (!im->built)
 		build_fastpath_index_meta(id, im, BTREE_PAGE_FIND_IS(context, FETCH));
 
+	/*
+	 * Compare the columns o_idx_cmp() compares.  A secondary index appends
+	 * the primary key to its key columns and orders its entries by both, a
+	 * unique index too: there, a key equal to a downlink key in the unique
+	 * columns alone may belong to either side of it.
+	 */
 	if (keyType == BTreeKeyUniqueLowerBound ||
-		keyType == BTreeKeyUniqueUpperBound)
-		numKeys = id->nUniqueFields;
-	else if (id->desc.type != oIndexToast && id->desc.type != oIndexBridge)
-
-		/*
-		 * Compare the whole tuple-identifying key, not just the user key
-		 * fields.  A non-unique index appends the primary key to make every
-		 * downlink/leaf key unique; comparing only the leading nKeyFields
-		 * would treat duplicate user-key values as an ambiguous prefix and
-		 * could descend into the wrong child (skipping earlier duplicates).
-		 */
+		keyType == BTreeKeyUniqueUpperBound ||
+		id->desc.type == oIndexPrimary)
 		numKeys = id->nUniqueFields;
 	else
-		numKeys = id->nonLeafSpec.natts;
+		numKeys = id->nonLeafTupdesc->natts;
 
 	if (numKeys > im->natts)
 		return;
@@ -915,6 +912,12 @@ find_downlink_get_keys(BTreeDescr *desc, void *key, BTreeKeyType keyType,
 		OBTreeKeyBound *bound = (OBTreeKeyBound *) key;
 		int			num = Min(numValues, bound->nkeys);
 		uint8		exclusiveFence = 0;
+
+		/*
+		 * A unique lower bound precedes every key equal to it in the unique
+		 * columns, and a unique upper bound follows them.
+		 */
+		*inclusive = (keyType == BTreeKeyUniqueLowerBound);
 
 		for (i = 0; i < num; i++)
 		{

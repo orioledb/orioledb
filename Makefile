@@ -126,6 +126,7 @@ REGRESSCHECKS = btree_sys_check \
 				explain \
 				fastpath_desc \
 				fastpath_types \
+				fastpath_unique \
 				native_si_scan \
 				fillfactor \
 				fixed_key_len \
@@ -280,6 +281,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/row_lock_rr_test.py \
 						test/t/unique_root_split_test.py
 TESTGRESCHECKS_PART_2 = test/t/btree_prefetch_test.py \
+						test/t/fastpath_unique_test.py \
 						test/t/seq_scan_cache_test.py \
 						test/t/checkpoint_concurrent_test.py \
 						test/t/checkpoint_error_test.py \
