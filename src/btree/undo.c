@@ -51,6 +51,8 @@ static bool get_prev_leaf_header_from_undo_if_exists(UndoLogType undoType,
 static void update_leaf_header_in_undo(UndoLogType undoType,
 									   BTreeLeafTuphdr *tuphdr,
 									   UndoLocation location);
+static LocationIndex get_prev_leaf_tuple_size_from_undo(UndoLogType undoType,
+														UndoLocation undoLocation);
 
 static inline void
 freeze_row_version(BTreeLeafTuphdr *hdr)
@@ -482,11 +484,15 @@ page_add_image_to_undo(BTreeDescr *desc, Pointer p, CommitSeqNo imageCsn,
  *
  * 'nonLockTuphdrPtr' and 'nonLockUndoLocation' are a hint to the first
  * non-lock-only undo record in the chain.
+ *
+ * If 'roomNeeded' is given and the item is too short for the version to put
+ * back, stop there and set *roomNeeded to the item size required.
  */
 bool
 page_item_rollback(BTreeDescr *desc, Page p, BTreePageItemLocator *locator,
 				   bool wholeChain, BTreeLeafTuphdr *nonLockTuphdrPtr,
-				   UndoLocation nonLockUndoLocation)
+				   UndoLocation nonLockUndoLocation,
+				   LocationIndex *roomNeeded)
 {
 	Pointer		item;
 	BTreeLeafTuphdr *tuphdr,
@@ -566,6 +572,20 @@ retry:
 		tuple.formatFlags = BTREE_PAGE_GET_ITEM_FLAGS(p, locator);
 		tuple.data = item + BTreeLeafTuphdrSize;
 		prev_tuplen = o_btree_len(desc, tuple, OTupleLength);
+
+		if (roomNeeded)
+		{
+			LocationIndex itemSize;
+
+			itemSize = BTreeLeafTuphdrSize +
+				MAXALIGN(get_prev_leaf_tuple_size_from_undo(desc->undoType,
+															prev_header.undoLocation));
+			if (itemSize > BTREE_PAGE_GET_ITEM_SIZE(p, locator))
+			{
+				*roomNeeded = itemSize;
+				return true;
+			}
+		}
 
 		tuplen = BTREE_PAGE_GET_ITEM_SIZE(p, locator) - BTreeLeafTuphdrSize;
 		get_prev_leaf_header_and_tuple_from_undo(desc->undoType,
@@ -1324,7 +1344,7 @@ retry:
 		(!UndoLocationIsValid(nonLockTupHdr.undoLocation) && item->action == BTreeOperationInsert))
 	{
 		(void) page_item_rollback(desc, p, loc, false,
-								  &nonLockTupHdr, nonLockUndoLocation);
+								  &nonLockTupHdr, nonLockUndoLocation, NULL);
 	}
 	if (undoReserved)
 		release_undo_size(desc->undoType);
@@ -3290,6 +3310,43 @@ apply_update_diff(BTreeUpdateDiffUndoStackItem *item,
 				 errmsg("corrupted undo record: difference does not rebuild a tuple of %u bytes",
 						(unsigned) item->tupleLen)));
 	memcpy(dest + pos, newTuple.data + newPos, newTupleLen - newPos);
+}
+
+/*
+ * Returns the length of the tuple version stored in the update undo record,
+ * or zero if the record looks invalid.
+ */
+static LocationIndex
+get_prev_leaf_tuple_size_from_undo(UndoLogType undoType,
+								   UndoLocation undoLocation)
+{
+	BTreeUpdateDiffUndoStackItem item;
+	UndoLocation itemLocation;
+	LocationIndex tupleSize;
+
+	if (!UNDO_REC_EXISTS(undoType, undoLocation))
+		return 0;
+
+	itemLocation = undoLocation - offsetof(BTreeModifyUndoStackItem, tuphdr);
+	undo_read(undoType, itemLocation, sizeof(BTreeModifyUndoStackItem),
+			  (Pointer) &item.base);
+
+	if (item.base.header.type != UpdateDiffUndoItemType)
+	{
+		if (item.base.header.itemSize < sizeof(BTreeModifyUndoStackItem))
+			return 0;
+		tupleSize = item.base.header.itemSize - sizeof(BTreeModifyUndoStackItem);
+	}
+	else
+	{
+		if (item.base.header.itemSize < sizeof(BTreeUpdateDiffUndoStackItem))
+			return 0;
+		undo_read(undoType, itemLocation, sizeof(BTreeUpdateDiffUndoStackItem),
+				  (Pointer) &item);
+		tupleSize = item.tupleLen;
+	}
+
+	return (tupleSize <= O_BTREE_MAX_TUPLE_SIZE) ? tupleSize : 0;
 }
 
 /*

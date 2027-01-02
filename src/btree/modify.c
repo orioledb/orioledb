@@ -99,6 +99,9 @@ static void unlock_release(BTreeModifyInternalContext *context, bool unlock);
 static ConflictResolution o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context);
 static OBTreeModifyResult o_btree_modify_handle_tuple_not_found(BTreeModifyInternalContext *context);
 static bool o_btree_modify_item_rollback(BTreeModifyInternalContext *context);
+static void o_btree_modify_make_rollback_room(BTreeModifyInternalContext *context,
+											  LocationIndex itemSize);
+static void reserve_undo_for_modification(UndoLogType undoType);
 static bool reserve_undo_for_lock_dispatch(BTreeModifyInternalContext *context);
 static void o_btree_modify_insert_update(BTreeModifyInternalContext *context);
 static void o_btree_modify_add_undo_record(BTreeModifyInternalContext *context);
@@ -689,6 +692,8 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 
 			if (rollbackConflict)
 			{
+				LocationIndex roomNeeded = 0;
+
 				if (!reserve_undo_for_lock_dispatch(context))
 					return ConflictResolutionRetry;
 
@@ -701,10 +706,17 @@ o_btree_modify_handle_conflicts(BTreeModifyInternalContext *context)
 				page_block_reads(blkno);
 				if (!page_item_rollback(desc, page, loc, true,
 										&context->conflictTupHdr,
-										context->conflictUndoLocation))
+										context->conflictUndoLocation,
+										&roomNeeded))
 					context->cmp = -1;
 				MARK_DIRTY(desc, blkno);
 				END_CRIT_SECTION();
+
+				if (roomNeeded != 0)
+				{
+					o_btree_modify_make_rollback_room(context, roomNeeded);
+					return ConflictResolutionRetry;
+				}
 			}
 			else if (COMMITSEQNO_IS_NORMAL(csn) || COMMITSEQNO_IS_FROZEN(csn))
 			{
@@ -962,6 +974,92 @@ reserve_undo_for_lock_dispatch(BTreeModifyInternalContext *context)
 	return false;
 }
 
+/*
+ * Give the page item of our tuple the size page_item_rollback() has asked
+ * for.  We assume only replay needs this: a checkpoint image might hold an
+ * item which a split or a compaction has shrunk after its update committed.
+ * The page might get unlocked, so the caller must look at the tuple anew.
+ */
+static void
+o_btree_modify_make_rollback_room(BTreeModifyInternalContext *context,
+								  LocationIndex itemSize)
+{
+	OBTreeFindPageContext *pageFindContext = context->pageFindContext;
+	BTreeDescr *desc = pageFindContext->desc;
+	OInMemoryBlkno blkno;
+	uint32		pageChangeCount;
+	BTreePageItemLocator *loc;
+	Page		page;
+	LocationIndex prevItemSize;
+	OFindPageResult result PG_USED_FOR_ASSERTS_ONLY;
+
+	blkno = pageFindContext->items[pageFindContext->index].blkno;
+	pageChangeCount = pageFindContext->items[pageFindContext->index].pageChangeCount;
+	loc = &pageFindContext->items[pageFindContext->index].locator;
+	page = O_GET_IN_MEMORY_PAGE(blkno);
+	prevItemSize = BTREE_PAGE_GET_ITEM_SIZE(page, loc);
+
+	Assert(itemSize == MAXALIGN(itemSize) && itemSize > prevItemSize);
+	Assert(itemSize <= BTreeLeafTuphdrSize + O_BTREE_MAX_TUPLE_SIZE);
+
+	if (BTREE_PAGE_FREE_SPACE(page) >= itemSize - prevItemSize)
+	{
+		START_CRIT_SECTION();
+		page_block_reads(blkno);
+		page_locator_resize_item(page, loc, itemSize);
+		/* What a tuple doesn't use of its item counts as vacated */
+		PAGE_ADD_N_VACATED(page, itemSize - prevItemSize);
+		page_split_chunk_if_needed(desc, page, loc);
+		MARK_DIRTY(desc, blkno);
+		END_CRIT_SECTION();
+
+		/* page_split_chunk_if_needed() moves the locator */
+		btree_page_search(desc, page, context->key, context->keyType,
+						  NULL, loc);
+		return;
+	}
+
+	if (!context->pagesAreReserved)
+	{
+		/* A deletion comes without the pages a split takes */
+		unlock_page(blkno);
+		ppool_reserve_pages(desc->ppool, context->pageReserveKind, 2);
+		context->pagesAreReserved = true;
+	}
+	else
+	{
+		BTreeLeafTuphdr *pageTuphdr,
+					tuphdr;
+		OTuple		pageTuple,
+					tuple;
+		LocationIndex tuplen;
+		char		data[O_BTREE_MAX_TUPLE_SIZE];
+		uint16		flags = pageFindContext->flags;
+
+		BTREE_PAGE_READ_LEAF_ITEM(pageTuphdr, pageTuple, page, loc);
+		tuphdr = *pageTuphdr;
+		tuplen = o_btree_len(desc, pageTuple, OTupleLength);
+		memcpy(data, pageTuple.data, tuplen);
+		memset(data + tuplen, 0, itemSize - BTreeLeafTuphdrSize - tuplen);
+		tuple.formatFlags = pageTuple.formatFlags;
+		tuple.data = data;
+
+		o_btree_insert_tuple_to_leaf(pageFindContext, tuple,
+									 itemSize - BTreeLeafTuphdrSize,
+									 &tuphdr, true,
+									 context->pageReserveKind);
+		pageFindContext->flags = flags;
+
+		/* Replace what that took from the modification's reservation */
+		ppool_reserve_pages(desc->ppool, context->pageReserveKind, 2);
+		reserve_undo_for_modification(desc->undoType);
+	}
+
+	result = refind_page(pageFindContext, context->key, context->keyType, 0,
+						 blkno, pageChangeCount);
+	Assert(result == OFindPageResultSuccess);
+}
+
 static bool
 o_btree_modify_item_rollback(BTreeModifyInternalContext *context)
 {
@@ -971,8 +1069,12 @@ o_btree_modify_item_rollback(BTreeModifyInternalContext *context)
 	BTreePageItemLocator loc;
 	Page		page;
 	bool		applyResult;
+	bool		lookAgain = false;
+	LocationIndex roomNeeded;
 
-	if (!reserve_undo_for_lock_dispatch(context))
+retry:
+
+	if (!reserve_undo_for_lock_dispatch(context) || lookAgain)
 	{
 		/*
 		 * The page was let go while waiting.  The version to roll back is
@@ -992,13 +1094,22 @@ o_btree_modify_item_rollback(BTreeModifyInternalContext *context)
 	loc = pageFindContext->items[pageFindContext->index].locator;
 	page = O_GET_IN_MEMORY_PAGE(blkno);
 
+	roomNeeded = 0;
 	START_CRIT_SECTION();
 	page_block_reads(blkno);
 	applyResult = page_item_rollback(desc, page, &loc, false,
 									 &context->conflictTupHdr,
-									 context->conflictUndoLocation);
+									 context->conflictUndoLocation,
+									 &roomNeeded);
 	MARK_DIRTY(desc, blkno);
 	END_CRIT_SECTION();
+
+	if (roomNeeded != 0)
+	{
+		o_btree_modify_make_rollback_room(context, roomNeeded);
+		lookAgain = true;
+		goto retry;
+	}
 
 	if (!applyResult)
 		btree_page_search(desc, page, context->key,
@@ -1148,6 +1259,11 @@ o_btree_modify_delete(BTreeModifyInternalContext *context)
 		bool		stillExists;
 
 		stillExists = o_btree_modify_item_rollback(context);
+
+		/* The rollback might have re-found the page */
+		blkno = pageFindContext->items[pageFindContext->index].blkno;
+		loc = pageFindContext->items[pageFindContext->index].locator;
+		page = O_GET_IN_MEMORY_PAGE(blkno);
 
 		if (stillExists)
 		{
