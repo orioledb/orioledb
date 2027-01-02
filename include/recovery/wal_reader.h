@@ -81,12 +81,12 @@ typedef struct WalRecord
 		}			truncate;
 		struct
 		{
-			SubTransactionId parentSubid;
+			SubTransactionId subid;
 			TransactionId parentLogicalXid;
 		}			savepoint;
 		struct
 		{
-			SubTransactionId parentSubid;
+			SubTransactionId subid;
 			OXid		xmin;
 			CommitSeqNo csn;
 		}			rb_to_sp;

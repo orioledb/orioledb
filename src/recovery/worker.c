@@ -821,7 +821,7 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 
 				msg = (RecoveryMsgSavepoint *) (data + data_pos);
 				recovery_switch_to_oxid(msg->oxid, id);
-				recovery_savepoint(msg->parentSubId, id);
+				recovery_savepoint(msg->subId, id);
 				data_pos += sizeof(RecoveryMsgSavepoint);
 			}
 			else if (type == RecoveryMsgTypeRollbackToSavepoint)
@@ -830,7 +830,7 @@ recovery_queue_process(shm_mq_handle *queue, int id)
 
 				msg = (RecoveryMsgRollbackToSavepoint *) (data + data_pos);
 				recovery_switch_to_oxid(msg->oxid, id);
-				recovery_rollback_to_savepoint(msg->parentSubId, id);
+				recovery_rollback_to_savepoint(msg->subId, id);
 				update_worker_ptr(id, msg->ptr);
 				data_pos += sizeof(RecoveryMsgRollbackToSavepoint);
 			}

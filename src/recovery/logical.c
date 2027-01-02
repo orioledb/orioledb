@@ -1174,9 +1174,9 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 				}
 
 				elog(DEBUG4,
-					 "RECEIVE record type %d (%s) oxid " UINT64_FORMAT " logicalXId %u heapXid %u parentSubid %u",
+					 "RECEIVE record type %d (%s) oxid " UINT64_FORMAT " logicalXId %u heapXid %u subid %u",
 					 rec->type, recname, rec->oxid, rec->logicalXid,
-					 rec->heapXid, rec->u.rb_to_sp.parentSubid);
+					 rec->heapXid, rec->u.rb_to_sp.subid);
 
 				if (remove_skipped_dml(&skippedDMLHash, rec->oxid))
 				{
@@ -1187,9 +1187,9 @@ decode_on_record(WalReaderState *r, WalRecord *rec)
 					 * consistent.
 					 */
 					elog(DEBUG4,
-						 "SKIPPED DML for record type %d (%s) oxid " UINT64_FORMAT " logicalXId %u heapXid %u parentSubid %u",
+						 "SKIPPED DML for record type %d (%s) oxid " UINT64_FORMAT " logicalXId %u heapXid %u subid %u",
 						 rec->type, recname, rec->oxid, rec->logicalXid,
-						 rec->heapXid, rec->u.rb_to_sp.parentSubid);
+						 rec->heapXid, rec->u.rb_to_sp.subid);
 				}
 
 				if (!TransactionIdIsValid(rec->logicalXid))

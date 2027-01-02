@@ -317,12 +317,17 @@ typedef struct
 
 /*
  * Subxact undo record: memorized undo location for rollback in the future.
+ *
+ * subid is the id of the subtransaction itself.  Older versions stored the id
+ * of its parent instead, both here and in the WAL records replay makes the
+ * items from.  The two kinds never meet in one transaction, and
+ * search_for_undo_sub_location() copes with either.
  */
 typedef struct
 {
 	UndoStackItem header;
 	UndoLocation prevSubLocation;
-	SubTransactionId parentSubid;
+	SubTransactionId subid;
 } SubXactUndoStackItem;
 
 typedef enum
@@ -495,10 +500,10 @@ extern bool undo_write_if_exists(UndoLogType undoType, UndoLocation location,
 extern void undo_snapshot_register_hook(Snapshot snapshot);
 extern void undo_snapshot_deregister_hook(Snapshot snapshot);
 extern void orioledb_snapshot_hook(Snapshot snapshot);
-extern void add_subxact_undo_item(SubTransactionId parentSubid);
+extern void add_subxact_undo_item(SubTransactionId subid);
 extern void rollback_to_savepoint(UndoLogType undoType,
 								  UndoStackKind kind,
-								  SubTransactionId parentSubid,
+								  SubTransactionId subid,
 								  bool changeCountsValid);
 extern bool undo_type_has_retained_location(UndoLogType undoType);
 extern bool have_retained_undo_location(void);

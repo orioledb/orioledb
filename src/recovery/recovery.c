@@ -1057,9 +1057,9 @@ static void abort_recovery(RecoveryWorkerState *workers_pool, bool send_to_idx_p
 static void worker_send_modify(int worker_id, BTreeDescr *desc,
 							   RecoveryMsgType recType,
 							   OTuple tuple, int tuple_len);
-static void workers_send_savepoint(SubTransactionId parentSubId);
+static void workers_send_savepoint(SubTransactionId subId);
 static void workers_send_rollback_to_savepoint(XLogRecPtr ptr,
-											   SubTransactionId parentSubId);
+											   SubTransactionId subId);
 static void workers_notify_toast_consistent(void);
 static void worker_wait_shutdown(RecoveryWorkerState *worker);
 
@@ -2475,7 +2475,7 @@ recovery_init(int worker_id)
 
 static void
 walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
-					   SubTransactionId parentSubid,
+					   SubTransactionId subid,
 					   bool flushUndoPos)
 {
 	dlist_mutable_iter miter;
@@ -2495,17 +2495,16 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 		 * that part must be settled then.
 		 */
 		bool		keepStack = (COMMITSEQNO_IS_ABORTED(csn) &&
-								 parentSubid != InvalidSubTransactionId &&
+								 subid != InvalidSubTransactionId &&
 								 (int) stack->kind < (int) UndoLogsCount);
 
 		/*
 		 * A savepoint record below replayStartPtr was applied before the
 		 * checkpoint captured this stack, at its very end.  Rolling the stack
-		 * back to the savepoint again would reach a later subtransaction with
-		 * the same parent, whose changes below replayStartPtr come from the
-		 * checkpoint images and are never replayed.  That holds for the
-		 * System log too: its abort callbacks delete relation files, which
-		 * replay doesn't restore.
+		 * back to the savepoint again would take back changes below
+		 * replayStartPtr, which come from the checkpoint images and are never
+		 * replayed.  That holds for the System log too: its abort callbacks
+		 * delete relation files, which replay doesn't restore.
 		 */
 		if (keepStack && !replay_start_reached)
 			continue;
@@ -2543,13 +2542,13 @@ walk_checkpoint_stacks(RecoveryXidState *recovery_xid_state, CommitSeqNo csn,
 					flush_current_undo_stack();
 				if (COMMITSEQNO_IS_ABORTED(csn))
 				{
-					if (parentSubid == InvalidSubTransactionId)
+					if (subid == InvalidSubTransactionId)
 						apply_undo_stack(undoType, recovery_oxid,
 										 NULL, false);
 					else
 					{
 						rollback_to_savepoint(undoType, UndoStackHead,
-											  parentSubid, false);
+											  subid, false);
 						get_cur_undo_locations(&stack->undoStack, undoType);
 					}
 				}
@@ -3229,7 +3228,7 @@ recovery_finish_current_oxid(CommitSeqNo csn, XLogRecPtr ptr,
 }
 
 static void
-checkpoint_rollback_to_savepoint(SubTransactionId parentSubid)
+checkpoint_rollback_to_savepoint(SubTransactionId subid)
 {
 	int			i;
 
@@ -3237,32 +3236,32 @@ checkpoint_rollback_to_savepoint(SubTransactionId parentSubid)
 		get_cur_undo_locations(&cur_recovery_xid_state->undo_stacks[i],
 							   (UndoLogType) i);
 	walk_checkpoint_stacks(cur_recovery_xid_state, COMMITSEQNO_ABORTED,
-						   parentSubid, false);
+						   subid, false);
 	for (i = 0; i < (int) UndoLogsCount; i++)
 		set_cur_undo_locations((UndoLogType) i,
 							   cur_recovery_xid_state->undo_stacks[i]);
 }
 
 void
-recovery_savepoint(SubTransactionId parentSubid, int worker_id)
+recovery_savepoint(SubTransactionId subid, int worker_id)
 {
 	if (worker_id == -1)
-		checkpoint_rollback_to_savepoint(parentSubid);
+		checkpoint_rollback_to_savepoint(subid);
 
-	add_subxact_undo_item(parentSubid);
+	add_subxact_undo_item(subid);
 }
 
 void
-recovery_rollback_to_savepoint(SubTransactionId parentSubid, int worker_id)
+recovery_rollback_to_savepoint(SubTransactionId subid, int worker_id)
 {
 	int			i;
 
 	for (i = 0; i < (int) UndoLogsCount; i++)
 		rollback_to_savepoint((UndoLogType) i, UndoStackTail,
-							  parentSubid, true);
+							  subid, true);
 
 	if (worker_id == -1)
-		checkpoint_rollback_to_savepoint(parentSubid);
+		checkpoint_rollback_to_savepoint(subid);
 }
 
 OBTreeModifyCallbackAction
@@ -5819,9 +5818,9 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				elog(LOG, "WAL record %s lacks XID state", wal_type_name(rec->type));
 				return WALPARSE_BAD_TYPE;
 			}
-			recovery_savepoint(rec->u.savepoint.parentSubid, -1);
+			recovery_savepoint(rec->u.savepoint.subid, -1);
 			if (!ctx->single)
-				workers_send_savepoint(rec->u.savepoint.parentSubid);
+				workers_send_savepoint(rec->u.savepoint.subid);
 			break;
 
 		case WAL_REC_ROLLBACK_TO_SAVEPOINT:
@@ -5836,10 +5835,10 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 
 				if (!ctx->single)
 				{
-					workers_send_rollback_to_savepoint(xlogPtr, rec->u.rb_to_sp.parentSubid);
+					workers_send_rollback_to_savepoint(xlogPtr, rec->u.rb_to_sp.subid);
 					workers_synchronize(xlogPtr, false);
 				}
-				recovery_rollback_to_savepoint(rec->u.rb_to_sp.parentSubid, -1);
+				recovery_rollback_to_savepoint(rec->u.rb_to_sp.subid, -1);
 				break;
 			}
 
@@ -6559,7 +6558,7 @@ workers_send_finish(bool send_to_idx_pool)
  * Sends savepoint message to workers with active the oxid in the pool.
  */
 static void
-workers_send_savepoint(SubTransactionId parentSubId)
+workers_send_savepoint(SubTransactionId subId)
 {
 	RecoveryWorkerState *state;
 	RecoveryMsgSavepoint msg;
@@ -6569,7 +6568,7 @@ workers_send_savepoint(SubTransactionId parentSubId)
 
 	msg.header.type = RecoveryMsgTypeSavepoint;
 	msg.oxid = cur_recovery_xid_state->oxid;
-	msg.parentSubId = parentSubId;
+	msg.subId = subId;
 
 	for (i = 0; i < recovery_pool_size_guc; i++)
 	{
@@ -6594,7 +6593,7 @@ workers_send_savepoint(SubTransactionId parentSubId)
  */
 static void
 workers_send_rollback_to_savepoint(XLogRecPtr ptr,
-								   SubTransactionId parentSubId)
+								   SubTransactionId subId)
 {
 	RecoveryWorkerState *state;
 	RecoveryMsgRollbackToSavepoint msg;
@@ -6605,7 +6604,7 @@ workers_send_rollback_to_savepoint(XLogRecPtr ptr,
 	msg.header.type = RecoveryMsgTypeRollbackToSavepoint;
 	msg.oxid = cur_recovery_xid_state->oxid;
 	msg.ptr = ptr;
-	msg.parentSubId = parentSubId;
+	msg.subId = subId;
 
 	for (i = 0; i < recovery_pool_size_guc; i++)
 	{

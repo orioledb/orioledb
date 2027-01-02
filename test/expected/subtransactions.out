@@ -771,6 +771,53 @@ FETCH FROM abc;
 (0 rows)
 
 ROLLBACK;
+-- Rolling back to a savepoint must keep the rows of already released ones
+CREATE TABLE o_subtrans_release
+(
+	id int8 not null,
+	PRIMARY KEY(id)
+) USING orioledb;
+BEGIN;
+SAVEPOINT s1;
+INSERT INTO o_subtrans_release VALUES (1);
+SAVEPOINT s2;
+RELEASE s1;
+SAVEPOINT s3;
+INSERT INTO o_subtrans_release VALUES (2);
+ROLLBACK TO s3;
+INSERT INTO o_subtrans_release VALUES (3);
+COMMIT;
+SELECT * FROM o_subtrans_release ORDER BY id;
+ id 
+----
+  1
+  3
+(2 rows)
+
+-- The same with PL/pgSQL exception blocks
+DO $$
+BEGIN
+	BEGIN
+		INSERT INTO o_subtrans_release VALUES (4);
+		BEGIN
+			INSERT INTO o_subtrans_release VALUES (5);
+		EXCEPTION WHEN division_by_zero THEN END;
+	EXCEPTION WHEN division_by_zero THEN END;
+	BEGIN
+		INSERT INTO o_subtrans_release VALUES (6);
+		RAISE division_by_zero;
+	EXCEPTION WHEN division_by_zero THEN END;
+END;$$;
+SELECT * FROM o_subtrans_release ORDER BY id;
+ id 
+----
+  1
+  3
+  4
+  5
+(4 rows)
+
+DROP TABLE o_subtrans_release;
 -- Check for logical xid assignment
 BEGIN;
 DO $$

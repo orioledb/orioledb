@@ -307,7 +307,7 @@ wal_parse_rec_savepoint(WalReaderState *r, WalRecord *rec)
 	Assert(r);
 	Assert(rec);
 
-	WR_PARSE(r, &rec->u.savepoint.parentSubid);
+	WR_PARSE(r, &rec->u.savepoint.subid);
 	WR_PARSE(r, &rec->logicalXid);
 	WR_PARSE(r, &rec->u.savepoint.parentLogicalXid);
 
@@ -321,7 +321,7 @@ wal_parse_rec_rollback_to_savepoint(WalReaderState *r, WalRecord *rec)
 	Assert(r);
 	Assert(rec);
 
-	WR_PARSE(r, &rec->u.rb_to_sp.parentSubid);
+	WR_PARSE(r, &rec->u.rb_to_sp.subid);
 	if (r->container.version >= 17)
 	{
 		WR_PARSE(r, &rec->u.rb_to_sp.xmin);
