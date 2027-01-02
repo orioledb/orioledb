@@ -3658,6 +3658,19 @@ SELECT * FROM orioledb_index_description(0, 0, 0, NULL);
       | 
 (1 row)
 
+-- An empty string or a prefix of an index type name must not select that type
+SELECT datoid, index_reloid, index_relnode FROM orioledb_index_oids()
+	WHERE table_reloid = 'o_test1'::regclass AND index_type = 'toast' \gset
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, 'toast');
+ name  
+-------
+ toast
+(1 row)
+
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, '');
+ERROR:  unable to find orioledb index description.
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, 'toa');
+ERROR:  unable to find orioledb index description.
 DROP EXTENSION orioledb CASCADE;
 NOTICE:  drop cascades to 3 other objects
 DETAIL:  drop cascades to table o_print_evicted

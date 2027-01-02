@@ -53,6 +53,13 @@ SELECT orioledb_idx_structure('o_test_is_null_assert'::regclass, 'o_test_is_null
 SELECT orioledb_sys_tree_structure(1, NULL);
 SELECT * FROM orioledb_index_description(0, 0, 0, NULL);
 
+-- An empty string or a prefix of an index type name must not select that type
+SELECT datoid, index_reloid, index_relnode FROM orioledb_index_oids()
+	WHERE table_reloid = 'o_test1'::regclass AND index_type = 'toast' \gset
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, 'toast');
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, '');
+SELECT name FROM orioledb_index_description(:datoid, :index_reloid, :index_relnode, 'toa');
+
 DROP EXTENSION orioledb CASCADE;
 DROP SCHEMA btree_print CASCADE;
 RESET search_path;
