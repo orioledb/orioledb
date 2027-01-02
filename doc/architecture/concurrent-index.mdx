@@ -19,10 +19,15 @@ Two paths coexist:
   `WITH(orioledb_index=false)`, or btree on a table whose `index_bridging`
   is enabled): the index is a stock PG index keyed by `bridge_ctid`;
   ambuild lands in `bridged_ambuild` / `btbuild`.  Non-unique CIC uses PG's
-  machinery with no orioledb-specific BUILDING state or spool.  UNIQUE CIC
-  is downgraded to a plain build (or rejected in strict mode) because
-  `orioledb_index_validate_scan` does not yet catch up rows committed during
-  the bridged phase-2 build.
+  machinery with no orioledb-specific BUILDING state or spool: the access
+  method builds the index in phase 2, and `orioledb_index_validate_scan`
+  adds the rows of the reference snapshot the index has no entry for,
+  merging the bridge index with the ctids the index holds.  Phase 2 ends
+  with a `ShareLock` on the table, held until its commit.  `WaitForLockers()`
+  alone is not enough: a transaction with no heap xid gets its CSN after
+  `ProcArrayEndTransaction()` has cleared its `lxid`, so it counts as
+  finished while the reference snapshot does not see it yet.  UNIQUE CIC is
+  downgraded to a plain build (or rejected in strict mode).
 
 The rest of this page describes the native btree path.
 
@@ -305,9 +310,7 @@ existing recovery-finish work.
 ## Limitations
 
 - Bridged UNIQUE CIC is downgraded to a plain `CREATE UNIQUE INDEX` by
-  default, or rejected when `orioledb.strict_mode` is enabled.  A concurrent
-  implementation needs a bridged phase-3 primary-tree walk equivalent to
-  PostgreSQL's heap validation scan.
+  default, or rejected when `orioledb.strict_mode` is enabled.
 - **DEFERRABLE INITIALLY DEFERRED UNIQUE** within a *single*
   transaction that creates and resolves duplicates inside the build
   window is currently not supported: the spool replays every event

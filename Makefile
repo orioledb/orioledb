@@ -258,6 +258,7 @@ TESTGRESCHECKS_PART_1 = test/t/amcheck_test.py \
 						test/t/recovery_partial_drop_test.py \
 						test/t/concurrent_index_test.py \
 						test/t/concurrent_index_stopevents_test.py \
+						test/t/bridged_concurrent_index_test.py \
 						test/t/safe_recovery_test.py \
 						test/t/replication_test.py \
 						test/t/replication_2_test.py \

@@ -1924,3 +1924,104 @@ class IndexBridgingTest(BaseTest):
 		    node.execute("SELECT count(*) FROM o_uniq WHERE val = 10;")[0][0],
 		    1)
 		node.stop()
+
+	def test_bridging_switch_waits_for_writers(self):
+		"""
+		Switching index bridging rewrites the table.  ALTER TABLE SET and
+		RESET and CREATE INDEX CONCURRENTLY hold a lock that lets the writers
+		in.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("CREATE EXTENSION IF NOT EXISTS orioledb;")
+		cases = (("", "ALTER TABLE o_test SET (index_bridging)"),
+		         ("WITH (index_bridging)",
+		          "ALTER TABLE o_test RESET (index_bridging)"),
+		         ("", "CREATE INDEX CONCURRENTLY o_test_tags ON o_test "
+		          "USING gin (tags)"))
+		for options, ddl in cases:
+			for finish in ("commit", "rollback"):
+				node.safe_psql(f"""
+					DROP TABLE IF EXISTS o_test;
+					CREATE TABLE o_test (
+						id int PRIMARY KEY,
+						tags int[]
+					) USING orioledb {options};
+					INSERT INTO o_test
+						SELECT g, ARRAY[g] FROM generate_series(1, 100) g;
+				""")
+				writer = node.connect()
+				writer.execute("INSERT INTO o_test VALUES (101, ARRAY[101])")
+				ddl_con = node.connect(autocommit=True)
+				pid = ddl_con.execute("SELECT pg_backend_pid()")[0][0]
+				t = ThreadQueryExecutor(ddl_con, ddl)
+				t.start()
+				for _ in range(600):
+					if node.execute(
+					    "SELECT count(*) FROM pg_locks "
+					    f"WHERE pid = {pid} AND NOT granted")[0][0]:
+						break
+					time.sleep(0.1)
+				else:
+					self.fail(f"{ddl} does not wait for a lock")
+				writer.execute("INSERT INTO o_test VALUES (102, ARRAY[102])")
+				writer.commit() if finish == "commit" else writer.rollback()
+				t.join()
+				writer.close()
+				ddl_con.close()
+				expected = [(101, ), (102, )] if finish == "commit" else []
+				self.assertEqual(
+				    node.execute(
+				        "SELECT id FROM o_test WHERE id > 100 ORDER BY id"),
+				    expected, f"{ddl}, {finish}")
+				if ddl.startswith("CREATE"):
+					with node.connect() as con:
+						con.execute("SET enable_seqscan = off")
+						query = ("SELECT id FROM o_test "
+						         "WHERE tags && ARRAY[101, 102]")
+						plan = con.execute(f"EXPLAIN (COSTS OFF) {query}")
+						self.assertIn("o_test_tags",
+						              " ".join(row[0] for row in plan))
+						self.assertEqual(sorted(con.execute(query)), expected)
+		node.stop()
+
+	def test_bridge_btree_entry_follows_ctid(self):
+		"""
+		A bridged btree index has one entry for each bridge ctid of a row,
+		whichever index's column has given the row that ctid.
+		"""
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test (
+				id int PRIMARY KEY,
+				a int,
+				b int,
+				note text COLLATE "C"
+			) USING orioledb;
+			CREATE INDEX o_test_a ON o_test (a)
+				WITH (orioledb_index = false);
+			CREATE UNIQUE INDEX o_test_b ON o_test (b)
+				WITH (orioledb_index = false);
+			INSERT INTO o_test VALUES (1, 10, 100, 'x'), (2, 20, 200, 'y');
+		""")
+
+		def index_ids(index, cond):
+			with node.connect() as con:
+				con.execute("SET enable_seqscan = off")
+				con.execute("SET enable_bitmapscan = off")
+				query = f"SELECT id FROM o_test WHERE {cond}"
+				plan = con.execute(f"EXPLAIN (COSTS OFF) {query}")
+				self.assertIn(f"Index Scan using {index}", plan[0][0])
+				return [row[0] for row in con.execute(query)]
+
+		# A new ctid, though b is the same
+		node.safe_psql("UPDATE o_test SET a = 11 WHERE id = 1;")
+		self.assertEqual(index_ids("o_test_b", "b = 100"), [1])
+		# The same ctid, though the columns are assigned
+		node.safe_psql("UPDATE o_test SET b = b WHERE id = 2;")
+		node.safe_psql("UPDATE o_test SET a = a WHERE id = 2;")
+		self.assertEqual(index_ids("o_test_b", "b = 200"), [2])
+		self.assertEqual(index_ids("o_test_a", "a = 20"), [2])
+		node.stop()

@@ -284,6 +284,28 @@ orioledb_amreuse(Relation index)
 }
 
 
+/*
+ * Ends phase 2 of a concurrent build of a bridged index.
+ *
+ * The reference snapshot of phase 3 has to see every writer that does not
+ * maintain the index yet.  WaitForLockers() does not give us that: a
+ * transaction with no heap xid gets its CSN after ProcArrayEndTransaction()
+ * has cleared its lxid, and in between GetLockConflicts() takes it for
+ * finished.  So wait for such writers to release their locks, and keep new
+ * ones out until the commit that sets indisready.
+ */
+static void
+bridged_concurrent_build_done(Relation heap)
+{
+	LOCKTAG		heaplocktag;
+
+	SET_LOCKTAG_RELATION(heaplocktag, MyDatabaseId, RelationGetRelid(heap));
+
+	/* Let the running writers go first: new ones queue behind our request. */
+	WaitForLockers(heaplocktag, ShareLock, false);
+	LockRelationOid(RelationGetRelid(heap), ShareLock);
+}
+
 static IndexBuildResult *
 orioledb_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 {
@@ -324,8 +346,11 @@ orioledb_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 
 			return result;
 		}
-		else
-			return btbuild(heap, index, indexInfo);
+
+		result = btbuild(heap, index, indexInfo);
+		if (indexInfo->ii_Concurrent)
+			bridged_concurrent_build_done(heap);
+		return result;
 	}
 
 	relname = makeString(index->rd_rel->relname.data);
@@ -761,11 +786,17 @@ orioledb_aminsert(Relation rel, Datum *values, bool *isnull,
 		}
 		tupleid = PointerGetDatum(&bridgeData->bridgeCtid);
 
-		if (!indexUnchanged)
+		/*
+		 * A new bridge ctid needs an entry here even if this index's own
+		 * columns are unchanged: another bridged index's column has changed.
+		 * The recheck of a deferrable constraint inserts nothing, and comes
+		 * with the row as it has been read back.
+		 */
+		if (bridgeData->bridgeChanged || checkUnique == UNIQUE_CHECK_EXISTING)
 			result = btinsert(rel, values, isnull, tupleid, heapRel,
 							  checkUnique, indexUnchanged, indexInfo);
 		else
-			result = true;		/* FIXME: Wrong assumption? */
+			result = true;
 
 		return result;
 	}
@@ -2513,7 +2544,10 @@ bridged_ambuild(Relation heap, Relation index, IndexInfo *indexInfo)
 
 		Assert(amroutine != NULL);
 
-		return amroutine->ambuild(heap, index, indexInfo);
+		result = amroutine->ambuild(heap, index, indexInfo);
+		if (indexInfo->ii_Concurrent)
+			bridged_concurrent_build_done(heap);
+		return result;
 	}
 }
 
@@ -2568,6 +2602,34 @@ bridged_aminsert(Relation rel, Datum *values, bool *isnull,
 	return amroutine->aminsert(rel, values, isnull,
 							   DatumGetItemPointer(tupleid), heapRel,
 							   checkUnique, indexUnchanged, indexInfo);
+}
+
+/*
+ * Insert an entry for the row with the given bridge ctid into a bridged
+ * index, whatever the executor would have decided about it.
+ */
+bool
+o_bridged_index_insert(Relation index, Datum *values, bool *isnull,
+					   ItemPointer bridgeCtid, Relation heapRel,
+					   IndexUniqueCheck checkUnique, IndexInfo *indexInfo)
+{
+	Datum		tupleid = ItemPointerGetDatum(bridgeCtid);
+	IndexAmRoutine *amroutine;
+
+	if (index->rd_rel->relam == BTREE_AM_OID)
+		return btinsert(index, values, isnull, tupleid, heapRel,
+						checkUnique, false, indexInfo);
+
+	amroutine = find_bridged_am(index);
+	Assert(amroutine != NULL);
+
+	if (amroutine->aminsertextended)
+		return amroutine->aminsertextended(index, values, isnull, tupleid,
+										   heapRel, checkUnique, false,
+										   indexInfo);
+
+	return amroutine->aminsert(index, values, isnull, bridgeCtid, heapRel,
+							   checkUnique, false, indexInfo);
 }
 
 static IndexScanDesc

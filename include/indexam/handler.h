@@ -18,5 +18,10 @@
 
 extern IndexAmRoutine *orioledb_indexam_routine_hook(Oid tamoid,
 													 Oid amhandler);
+extern bool o_bridged_index_insert(Relation index, Datum *values,
+								   bool *isnull, ItemPointer bridgeCtid,
+								   Relation heapRel,
+								   IndexUniqueCheck checkUnique,
+								   IndexInfo *indexInfo);
 
 #endif

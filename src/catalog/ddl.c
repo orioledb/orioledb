@@ -941,8 +941,8 @@ ReindexPartitions(Oid relid, bool concurrently)
  * full orioledb-native build) or on the *bridged* path (the index is a
  * stock PG index keyed by bridge_ctid, built by btbuild / each AM's own
  * ambuild)?  The BUILDING/spool plumbing only applies to native
- * indexes.  Bridged indexes do not have the phase-3 catch-up scan needed
- * for UNIQUE CIC, so those builds are rejected or downgraded below.
+ * indexes.  UNIQUE CIC of a bridged index is not supported, so those
+ * builds are rejected or downgraded below.
  *
  * Mirrors the resolution that orioledb_indexam_routine_hook +
  * orioledb_ambuild's `options->orioledb_index` branch perform later,
@@ -1819,9 +1819,10 @@ orioledb_utility_command(PlannedStmt *pstmt,
 				 * - *Bridged* (any non-btree AM, or btree with
 				 * WITH(orioledb_index=false), or btree on a table whose
 				 * index_bridging is enabled): the index is a stock-PG index
-				 * keyed by bridge_ctid.  Non-unique CIC can use that path,
-				 * but UNIQUE must be downgraded until validate_scan can catch
-				 * rows committed during the phase-2 build.
+				 * keyed by bridge_ctid.  Non-unique CIC goes PG's way: the AM
+				 * builds the index in phase 2 and validate_scan adds the rows
+				 * that build has missed.  UNIQUE is not supported and is
+				 * downgraded.
 				 */
 				if (stmt->unique && !o_cic_is_native_index(rel, stmt))
 				{
@@ -3323,6 +3324,13 @@ add_bridge_index(Relation tbl, OTable *o_table, bool manually, Oid amoid)
 		ReleaseSysCache(tuple);
 	}
 
+	/*
+	 * What a writer puts into the old trees after rebuild_indices() has read
+	 * them is lost.  CREATE INDEX CONCURRENTLY and ALTER TABLE SET come here
+	 * with a lock that lets the writers in.
+	 */
+	LockRelationOid(RelationGetRelid(tbl), ShareLock);
+
 	old_o_table = o_table;
 	o_table = o_tables_get(o_table->oids);
 	o_table->index_bridging = true;
@@ -3374,6 +3382,9 @@ drop_bridge_index(Relation tbl, OTable *o_table)
 	OTableDescr *descr;
 	OTableDescr *old_descr;
 	int			ix_num = InvalidIndexNumber;
+
+	/* As in add_bridge_index(): no writers during the rewrite. */
+	LockRelationOid(RelationGetRelid(tbl), ShareLock);
 
 	old_o_table = o_table;
 	o_table = o_tables_get(o_table->oids);
