@@ -829,7 +829,8 @@ class PgRewindInProgressTest(PgRewindBase):
 					self.assertEqual(self.table_digest(master, 'o_test'),
 					                 self.table_digest(second, 'o_test'))
 				finally:
-					second.cleanup()
+					# tearDown removes it, keeping the logs of a failed test
+					second.stop()
 
 	def test_pg_rewind_in_progress_joint_commit(self):
 		"""
@@ -1243,7 +1244,8 @@ class PgRewindInProgressTest(PgRewindBase):
                     """
 					self.assertEqual(twin.execute(query), [(1001, 1000)])
 				finally:
-					twin.cleanup()
+					# tearDown removes it, keeping the logs of a failed test
+					twin.stop()
 
 	def test_pg_rewind_keys_capture_fails(self):
 		"""
