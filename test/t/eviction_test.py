@@ -704,10 +704,12 @@ class EvictionTest(BaseTest):
 			n = 250000
 			buffers = "orioledb.main_buffers = 8MB\n"
 		node = self.node
+		# No autovacuum: analyzing an evicted table loads its tree back.
 		node.append_conf(
 		    'postgresql.conf', "shared_preload_libraries = orioledb\n" +
 		    buffers + "checkpoint_timeout = 86400\n"
 		    "max_wal_size = 1GB\n"
+		    "autovacuum = off\n"
 		    "orioledb.debug_disable_bgwriter = true\n")
 		node.start()
 		node.safe_psql(
