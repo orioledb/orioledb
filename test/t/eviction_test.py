@@ -695,6 +695,63 @@ class EvictionTest(BaseTest):
 		    node.execute("SELECT count(*) FROM o_noprimary;")[0][0], 300000)
 		node.stop()
 
+	def test_eviction_other_database_index_expression(self):
+		"""
+		A backend evicts a page of an index of another database, and that
+		index has an expression calling a function of that database.  The
+		function is not in the backend's own catalog, and reading and writing
+		pages does not take it.  SECURITY DEFINER keeps the function from
+		being inlined into the expression.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf', "orioledb.main_buffers = 8MB\n")
+		node.start()
+		node.safe_psql('postgres', "CREATE DATABASE o_other;")
+		node.safe_psql(
+		    'o_other', """
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE FUNCTION o_suffix(t text) RETURNS text
+				LANGUAGE sql IMMUTABLE SECURITY DEFINER AS
+				$$ SELECT t || '_sql' $$;
+			CREATE TABLE o_func_index (
+				id int PRIMARY KEY,
+				val text
+			) USING orioledb;
+			INSERT INTO o_func_index
+				SELECT i, 'v_' || i FROM generate_series(1, 20000) i;
+			CREATE INDEX o_func_index_expr
+				ON o_func_index ((o_suffix(val)));
+		""")
+		node.safe_psql(
+		    'postgres', """
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_big (
+				id int PRIMARY KEY,
+				val text
+			) USING orioledb;
+			INSERT INTO o_big
+				SELECT i, repeat('x', 110) FROM generate_series(1, 150000) i;
+			CHECKPOINT;
+		""")
+
+		for _ in range(3):
+			# put pages of the expression index into memory
+			self.assertEqual(
+			    node.safe_psql(
+			        'o_other', """
+					SET enable_seqscan = off;
+					SELECT count(*) FROM o_func_index WHERE o_suffix(val) >= '';
+				""").decode().strip(), '20000')
+			# a new backend of the other database loads more pages than fit
+			self.assertEqual(
+			    node.safe_psql(
+			        'postgres', """
+					SET enable_seqscan = off;
+					SET enable_bitmapscan = off;
+					SELECT count(val) FROM o_big WHERE id > 0;
+				""").decode().strip(), '150000')
+		node.stop()
+
 	def test_eviction_tree(self):
 		if VALGRIND:
 			n = 31250
