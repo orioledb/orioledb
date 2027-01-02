@@ -357,11 +357,11 @@ wal_desc_on_record(WalReaderState *r, WalRecord *rec)
 			break;
 		case WAL_REC_SAVEPOINT:
 			appendStringInfo(ctx->buf, " (lxid %u parent lxid %u subid %u);",
-							 rec->logicalXid, rec->u.savepoint.parentLogicalXid, rec->u.savepoint.parentSubid);
+							 rec->logicalXid, rec->u.savepoint.parentLogicalXid, rec->u.savepoint.subid);
 			break;
 		case WAL_REC_ROLLBACK_TO_SAVEPOINT:
-			appendStringInfo(ctx->buf, " (lxid %u parent subid %u xmin %lu csn %lu);",
-							 rec->logicalXid, rec->u.rb_to_sp.parentSubid, rec->u.rb_to_sp.xmin, rec->u.rb_to_sp.csn);
+			appendStringInfo(ctx->buf, " (lxid %u subid %u xmin %lu csn %lu);",
+							 rec->logicalXid, rec->u.rb_to_sp.subid, rec->u.rb_to_sp.xmin, rec->u.rb_to_sp.csn);
 			break;
 		case WAL_REC_SUBXACT_ABORT:
 			appendStringInfo(ctx->buf, " (lxid %u);",

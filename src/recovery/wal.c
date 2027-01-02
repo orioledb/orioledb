@@ -821,7 +821,7 @@ add_switch_logical_xid_wal_record(TransactionId logicalXid_top, TransactionId lo
 }
 
 void
-add_savepoint_wal_record(SubTransactionId parentSubid,
+add_savepoint_wal_record(SubTransactionId subid,
 						 TransactionId parentLogicalXid)
 {
 	WALRecSavepoint *rec;
@@ -836,7 +836,7 @@ add_savepoint_wal_record(SubTransactionId parentSubid,
 	rec = (WALRecSavepoint *) (&local_wal.buffer[local_wal.buffer_offset]);
 
 	rec->recType = WAL_REC_SAVEPOINT;
-	memcpy(rec->parentSubid, &parentSubid, sizeof(SubTransactionId));
+	memcpy(rec->subid, &subid, sizeof(SubTransactionId));
 	memcpy(rec->parentLogicalXid, &parentLogicalXid, sizeof(TransactionId));
 	memcpy(rec->logicalXid, &logicalXid, sizeof(TransactionId));
 
@@ -844,7 +844,7 @@ add_savepoint_wal_record(SubTransactionId parentSubid,
 }
 
 void
-add_rollback_to_savepoint_wal_record(SubTransactionId parentSubid)
+add_rollback_to_savepoint_wal_record(SubTransactionId subid)
 {
 	WALRecRollbackToSavepoint *rec;
 	OXid		runXmin;
@@ -868,7 +868,7 @@ add_rollback_to_savepoint_wal_record(SubTransactionId parentSubid)
 	rec = (WALRecRollbackToSavepoint *) (&local_wal.buffer[local_wal.buffer_offset]);
 
 	rec->recType = WAL_REC_ROLLBACK_TO_SAVEPOINT;
-	memcpy(rec->parentSubid, &parentSubid, sizeof(SubTransactionId));
+	memcpy(rec->subid, &subid, sizeof(SubTransactionId));
 
 	runXmin = pg_atomic_read_u64(&xid_meta->runXmin);
 	memcpy(rec->xmin, &runXmin, sizeof(runXmin));

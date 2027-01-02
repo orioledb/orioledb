@@ -4044,7 +4044,7 @@ undo_xact_callback(XactEvent event, void *arg)
 }
 
 void
-add_subxact_undo_item(SubTransactionId parentSubid)
+add_subxact_undo_item(SubTransactionId subid)
 {
 	SubXactUndoStackItem *item;
 	UndoStackSharedLocations *sharedLocations;
@@ -4066,7 +4066,7 @@ add_subxact_undo_item(SubTransactionId parentSubid)
 																   &location,
 																   MAXALIGN(size));
 		item->prevSubLocation = pg_atomic_read_u64(&sharedLocations->subxactLocation);
-		item->parentSubid = parentSubid;
+		item->subid = subid;
 		item->header.type = SubXactUndoItemType;
 		item->header.indexType = oIndexPrimary;
 		item->header.itemSize = size;
@@ -4076,78 +4076,68 @@ add_subxact_undo_item(SubTransactionId parentSubid)
 	}
 }
 
+/*
+ * Find the item of the given subtransaction in the chain of subxact items
+ * starting at "location".
+ *
+ * UndoStackFull is the chain of a backend: the item must be on top of it.
+ *
+ * UndoStackTail and UndoStackHead are the two parts of a chain in recovery:
+ * the one built by replay and the one taken from a checkpoint.  Replay isn't
+ * told about released subtransactions, so their items stay in both.  The ones
+ * above the item we're looking for belong to its released descendants and are
+ * skipped.  If the item isn't there, the tail is rolled back as a whole, and
+ * the head is left alone.
+ */
 static bool
 search_for_undo_sub_location(UndoLogType undoType,
 							 UndoStackKind kind, UndoLocation location,
-							 UndoItemBuf *buf, SubTransactionId parentSubid,
+							 UndoItemBuf *buf, SubTransactionId subid,
 							 UndoLocation *toLoc, UndoLocation *toSubLoc)
 {
 	SubXactUndoStackItem *item;
 
 	Assert(undoType != UndoLogRegularPageLevel);
 
-	if (!UndoLocationIsValid(location))
+	while (UndoLocationIsValid(location))
 	{
-		if (kind == UndoStackFull)
-		{
-			elog(FATAL, "subxact goes out of order");
-		}
-		else if (kind == UndoStackTail)
-		{
-			*toLoc = InvalidUndoLocation;
-			*toSubLoc = InvalidUndoLocation;
-			return true;
-		}
-		else
-		{
-			return false;
-		}
-	}
+		UndoLocation prevSubLocation;
 
-	while (true)
-	{
 		item = (SubXactUndoStackItem *) undo_item_buf_read_item(buf, undoType,
 																location);
-		if (item->parentSubid != parentSubid)
+		prevSubLocation = item->prevSubLocation;
+
+		if (item->subid == subid)
 		{
-			if (kind == UndoStackFull)
-			{
-				elog(FATAL, "subxact goes out of order");
-			}
-			else if (kind == UndoStackTail)
-			{
-				*toLoc = InvalidUndoLocation;
-				*toSubLoc = InvalidUndoLocation;
-				return true;
-			}
-			else if (kind == UndoStackHead)
-			{
-				if (item->parentSubid > parentSubid)
-				{
-					UndoLocation prevSubLocation = item->prevSubLocation;
-
-					/*
-					 * Subxact chains only ever move backwards; a cycle means
-					 * corruption.
-					 */
-					if (UndoLocationIsValid(prevSubLocation) && prevSubLocation >= location)
-						elog(PANIC,
-							 "corrupted undo subxact chain: location " UINT64_FORMAT " links to non-decreasing location " UINT64_FORMAT,
-							 location, prevSubLocation);
-
-					location = prevSubLocation;
-					continue;
-				}
-				else
-				{
-					return false;
-				}
-			}
+			*toLoc = location;
+			*toSubLoc = prevSubLocation;
+			return true;
 		}
-		*toLoc = location;
-		*toSubLoc = item->prevSubLocation;
-		return true;
+
+		/* The item of a live subtransaction is never below a lower id. */
+		if (kind == UndoStackFull || item->subid < subid)
+			break;
+
+		/*
+		 * Subxact chains only ever move backwards; a cycle means corruption.
+		 */
+		if (UndoLocationIsValid(prevSubLocation) && prevSubLocation >= location)
+			elog(PANIC,
+				 "corrupted undo subxact chain: location " UINT64_FORMAT " links to non-decreasing location " UINT64_FORMAT,
+				 location, prevSubLocation);
+
+		location = prevSubLocation;
 	}
+
+	if (kind == UndoStackFull)
+		elog(FATAL, "subxact goes out of order");
+
+	if (kind == UndoStackHead)
+		return false;
+
+	*toLoc = InvalidUndoLocation;
+	*toSubLoc = InvalidUndoLocation;
+	return true;
 }
 
 static void
@@ -4165,7 +4155,7 @@ update_subxact_undo_location(UndoLogType undoType, UndoLocation subxactLocation)
 
 void
 rollback_to_savepoint(UndoLogType undoType, UndoStackKind kind,
-					  SubTransactionId parentSubid, bool changeCountsValid)
+					  SubTransactionId subid, bool changeCountsValid)
 {
 	UndoStackLocations toLoc;
 	UndoLocation location;
@@ -4177,12 +4167,12 @@ rollback_to_savepoint(UndoLogType undoType, UndoStackKind kind,
 	if (undoType == UndoLogRegularPageLevel)
 		return;
 
-	if (parentSubid != InvalidSubTransactionId)
+	if (subid != InvalidSubTransactionId)
 	{
 		sharedLocations = GET_CUR_UNDO_STACK_LOCATIONS(undoType);
 		init_undo_item_buf(&buf);
 		location = pg_atomic_read_u64(&sharedLocations->subxactLocation);
-		applyResult = search_for_undo_sub_location(undoType, kind, location, &buf, parentSubid,
+		applyResult = search_for_undo_sub_location(undoType, kind, location, &buf, subid,
 												   &toLoc.location, &toLoc.subxactLocation);
 		free_undo_item_buf(&buf);
 
@@ -4203,7 +4193,7 @@ rollback_to_savepoint(UndoLogType undoType, UndoStackKind kind,
 }
 
 static void
-update_subxact_undo_location_on_commit(SubTransactionId parentSubid)
+update_subxact_undo_location_on_commit(SubTransactionId subid)
 {
 	UndoStackLocations toLoc;
 	UndoLocation location;
@@ -4222,7 +4212,7 @@ update_subxact_undo_location_on_commit(SubTransactionId parentSubid)
 		init_undo_item_buf(&buf);
 		location = pg_atomic_read_u64(&sharedLocations->subxactLocation);
 		search_for_undo_sub_location(undoType, UndoStackFull, location,
-									 &buf, parentSubid,
+									 &buf, subid,
 									 &toLoc.location, &toLoc.subxactLocation);
 		free_undo_item_buf(&buf);
 		update_subxact_undo_location(undoType, toLoc.subxactLocation);
@@ -4234,6 +4224,7 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 					  SubTransactionId parentSubid, void *arg)
 {
 	TransactionId parentLogicalXid;
+	SubTransactionId rollbackSubid;
 	int			i;
 	LogicalXidCtx logicalXidContext;
 
@@ -4258,7 +4249,7 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 			if (have_retained_undo_location())
 			{
 				(void) get_current_oxid();
-				add_subxact_undo_item(parentSubid);
+				add_subxact_undo_item(mySubid);
 
 				/*
 				 * Name the top-level transaction without assigning it a heap
@@ -4266,7 +4257,7 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 				 */
 				parentLogicalXid = get_savepoint_parent_xid();
 				assign_subtransaction_logical_xid(mySubid);
-				add_savepoint_wal_record(parentSubid, parentLogicalXid);
+				add_savepoint_wal_record(mySubid, parentLogicalXid);
 
 				/*
 				 * Keep the lowest parent. A later subtransaction can have a
@@ -4282,19 +4273,22 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 
 		case SUBXACT_EVENT_COMMIT_SUB:
 			if (parentSubid >= minParentSubId && minParentSubId != InvalidSubTransactionId)
-				update_subxact_undo_location_on_commit(parentSubid);
+				update_subxact_undo_location_on_commit(mySubid);
 			break;
 
 		case SUBXACT_EVENT_ABORT_SUB:
+			/* A subtransaction without an item takes everything back. */
 			if (parentSubid < minParentSubId || minParentSubId == InvalidSubTransactionId)
-				parentSubid = InvalidSubTransactionId;
+				rollbackSubid = InvalidSubTransactionId;
+			else
+				rollbackSubid = mySubid;
 
 			if (have_retained_undo_location())
 			{
 				(void) get_current_oxid();
 				for (i = 0; i < (int) UndoLogsCount; i++)
 					rollback_to_savepoint((UndoLogType) i, UndoStackFull,
-										  parentSubid, true);
+										  rollbackSubid, true);
 
 				get_current_logical_xid_ctx(&logicalXidContext);
 				if (TransactionIdIsValid(logicalXidContext.xid))
@@ -4302,7 +4296,7 @@ undo_subxact_callback(SubXactEvent event, SubTransactionId mySubid,
 					if (!RecoveryInProgress())
 					{
 						log_released_xids_abort(mySubid);
-						add_rollback_to_savepoint_wal_record(parentSubid);
+						add_rollback_to_savepoint_wal_record(rollbackSubid);
 					}
 				}
 

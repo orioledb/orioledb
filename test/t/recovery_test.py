@@ -1055,6 +1055,100 @@ class RecoveryTest(BaseTest):
 		                 [(1, ), (3, )])
 		node.stop()
 
+	def test_subtrans_rollback_after_nested_release(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY
+			) USING orioledb;
+		""")
+		# Replay isn't told that s2 is released and must still find s1.
+		node.safe_psql("""
+			BEGIN;
+			INSERT INTO o_test VALUES (1);
+			SAVEPOINT s1;
+			INSERT INTO o_test VALUES (2);
+			SAVEPOINT s2;
+			INSERT INTO o_test VALUES (3);
+			RELEASE SAVEPOINT s2;
+			ROLLBACK TO SAVEPOINT s1;
+			INSERT INTO o_test VALUES (4);
+			COMMIT;
+		""")
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(node.execute("SELECT id FROM o_test ORDER BY id;"),
+		                 [(1, ), (4, )])
+		node.stop()
+
+	def test_subtrans_checkpoint_before_release(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY
+			) USING orioledb;
+		""")
+		# The checkpoint saves the undo stack with s1 open.  s2 has the same
+		# parent, and replay must not take it for s1.
+		con1 = node.connect()
+		con1.begin()
+		con1.execute("INSERT INTO o_test VALUES (1);")
+		con1.execute("SAVEPOINT s1;")
+		con1.execute("INSERT INTO o_test VALUES (2);")
+		con1.execute("SELECT orioledb_flush_local_wal();")
+		node.safe_psql("CHECKPOINT;")
+		con1.execute("RELEASE SAVEPOINT s1;")
+		con1.execute("SAVEPOINT s2;")
+		con1.execute("INSERT INTO o_test VALUES (3);")
+		con1.execute("ROLLBACK TO SAVEPOINT s2;")
+		con1.execute("INSERT INTO o_test VALUES (4);")
+		con1.commit()
+		con1.close()
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(node.execute("SELECT id FROM o_test ORDER BY id;"),
+		                 [(1, ), (2, ), (4, )])
+		node.stop()
+
+	def test_subtrans_checkpoint_before_outer_release(self):
+		node = self.node
+		node.start()
+		node.safe_psql("""
+			CREATE EXTENSION IF NOT EXISTS orioledb;
+			CREATE TABLE o_test (
+				id integer PRIMARY KEY
+			) USING orioledb;
+		""")
+		# The checkpoint saves the undo stack with only s2 in it: s1 started
+		# before the first change.  Replay of s3 must cope with a stack that
+		# has nothing but an item of a deeper level.
+		con1 = node.connect()
+		con1.begin()
+		con1.execute("SAVEPOINT s1;")
+		con1.execute("INSERT INTO o_test VALUES (1);")
+		con1.execute("SAVEPOINT s2;")
+		con1.execute("SELECT orioledb_flush_local_wal();")
+		node.safe_psql("CHECKPOINT;")
+		con1.execute("RELEASE SAVEPOINT s1;")
+		con1.execute("SAVEPOINT s3;")
+		con1.execute("INSERT INTO o_test VALUES (2);")
+		con1.execute("ROLLBACK TO SAVEPOINT s3;")
+		con1.execute("INSERT INTO o_test VALUES (3);")
+		con1.commit()
+		con1.close()
+		self.crash_with_os_buffer_loss()
+
+		node.start()
+		self.assertEqual(node.execute("SELECT id FROM o_test ORDER BY id;"),
+		                 [(1, ), (3, )])
+		node.stop()
+
 	def test_rollback_after_savepoint_rollback_and_checkpoint(self):
 		node = self.node
 		node.start()

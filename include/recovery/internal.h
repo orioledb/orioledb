@@ -60,8 +60,8 @@ extern void recovery_init(int worker_id);
 extern void recovery_switch_to_oxid(OXid oxid, int worker_id);
 extern void recovery_finish_current_oxid(CommitSeqNo csn, XLogRecPtr ptr,
 										 int worker_id, bool sync);
-extern void recovery_savepoint(SubTransactionId parentSubid, int worker_id);
-extern void recovery_rollback_to_savepoint(SubTransactionId parentSubid, int worker_id);
+extern void recovery_savepoint(SubTransactionId subid, int worker_id);
+extern void recovery_rollback_to_savepoint(SubTransactionId subid, int worker_id);
 extern void recovery_finish(int worker_id);
 extern void update_recovery_undo_loc_flush(bool single, int worker_id);
 extern void recovery_on_proc_exit(int code, Datum arg);
@@ -189,7 +189,7 @@ typedef struct
 {
 	RecoveryMsgHeader header;
 	OXid		oxid;
-	SubTransactionId parentSubId;
+	SubTransactionId subId;
 } RecoveryMsgSavepoint;
 
 typedef struct
@@ -197,7 +197,7 @@ typedef struct
 	RecoveryMsgHeader header;
 	OXid		oxid;
 	XLogRecPtr	ptr;
-	SubTransactionId parentSubId;
+	SubTransactionId subId;
 } RecoveryMsgRollbackToSavepoint;
 
 typedef struct ParallelRecoveryContext

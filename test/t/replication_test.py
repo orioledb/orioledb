@@ -157,6 +157,35 @@ class ReplicationTest(BaseTest):
 				replica.poll_query_until(
 				    "SELECT orioledb_has_retained_undo();", expected=False)
 
+	def test_replication_rollback_after_nested_release(self):
+		with self.node as master:
+			master.start()
+
+			with self.getReplica().start() as replica:
+				master.execute("CREATE EXTENSION orioledb;")
+				master.execute("CREATE TABLE o_test\n"
+				               "    (id integer PRIMARY KEY)\n"
+				               "USING orioledb;")
+				# Replay isn't told that s2 is released and must still find
+				# s1.
+				master.safe_psql("""
+					BEGIN;
+					INSERT INTO o_test VALUES (1);
+					SAVEPOINT s1;
+					INSERT INTO o_test VALUES (2);
+					SAVEPOINT s2;
+					INSERT INTO o_test VALUES (3);
+					RELEASE SAVEPOINT s2;
+					ROLLBACK TO SAVEPOINT s1;
+					INSERT INTO o_test VALUES (4);
+					COMMIT;
+				""")
+
+				self.catchup_orioledb(replica)
+				self.assertEqual(
+				    replica.execute("SELECT id FROM o_test ORDER BY id;"),
+				    [(1, ), (4, )])
+
 	def test_replication_in_progress(self):
 		with self.node as master:
 			master.start()
