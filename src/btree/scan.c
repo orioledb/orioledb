@@ -64,6 +64,8 @@
 #include "utils/sampling.h"
 #include "utils/stopevent.h"
 
+#include "catalog/pg_opclass_d.h"
+#include "catalog/pg_type_d.h"
 #include "miscadmin.h"
 #include "utils/wait_event.h"
 
@@ -215,6 +217,32 @@ struct BTreeSeqScan
 
 	OFixedKey	nextKey;
 
+	/*
+	 * A bitmap scan of a primary index with a single ascending int4, int8 or
+	 * tid key column compares keys as integers instead of through
+	 * o_idx_cmp().  typedKeyOid is InvalidOid when that doesn't apply.
+	 * nextKeyInt is the integer value of nextKey.
+	 */
+	Oid			typedKeyOid;
+	OIndexDescr *typedId;
+	int			typedLeafAttnum;
+	int64		nextKeyInt;
+
+	/*
+	 * A non-parallel bitmap scan finds the next wanted key before it picks
+	 * the next downlink, so it knows the first key wanted from that leaf.
+	 * pendingKey is the first wanted key at or after the low bound of the
+	 * downlink at intLoc, or, with intLoc invalid, of the next internal page.
+	 * entryKey is that key for the downlink get_next_downlink() returned
+	 * last.  leafEntryKey says nextKey holds it for the leaf just loaded, so
+	 * the leaf's walk starts from it without asking the bitmap again.
+	 */
+	bool		havePendingKey;
+	OFixedKey	pendingKey;
+	bool		haveEntryKey;
+	OFixedKey	entryKey;
+	bool		leafEntryKey;
+
 	bool		needSampling;
 	BlockSampler sampler;
 	BlockNumber samplingNumber;
@@ -333,6 +361,15 @@ static void scan_make_iterator(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple ke
 static inline void seq_leaf_locator_start(BTreeSeqScan *scan);
 static bool get_prev_downlink_parallel(BTreeSeqScan *scan, uint64 *downlink,
 									   OFixedKey *keyRangeLow, OFixedKey *keyRangeHigh);
+static void seq_scan_init_typed_key(BTreeSeqScan *scan);
+static inline int seq_scan_cmp_typed(BTreeSeqScan *scan, OTuple tuple,
+									 BTreeKeyType keyType, OTuple key,
+									 bool keyIsInt, int64 keyInt);
+static inline bool seq_scan_key_int(BTreeSeqScan *scan, OTuple key,
+									int64 *keyInt);
+static bool seq_scan_int_page_search(BTreeSeqScan *scan, Page p, OTuple key,
+									 int64 keyInt, PartialPageState *partial,
+									 BTreePageItemLocator *loc);
 static void get_next_key(BTreeSeqScan *scan, BTreePageItemLocator *intLoc, OFixedKey *nextKey, Page page);
 static void ResourceOwnerRememberBTreeSeqScan(ResourceOwner owner, BTreeSeqScan *scan);
 static void ResourceOwnerForgetBTreeSeqScan(ResourceOwner owner, BTreeSeqScan *scan);
@@ -648,6 +685,9 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 
 	CHECK_FOR_INTERRUPTS();
 	elog(DEBUG3, "load_next_internal_page");
+
+	/* intLoc moves: the key that positioned it no longer applies */
+	scan->havePendingKey = false;
 
 	/*
 	 * A non-parallel bitmap (FETCH) scan reads the level-1 internal page
@@ -1173,30 +1213,40 @@ static void
 internal_skip_to_next_key(BTreeSeqScan *scan, Page page,
 						  BTreePageItemLocator *intLoc, OTuple boundary)
 {
-	OFixedKey	probe;
+	OFixedKey  *probe = &scan->pendingKey;
+	int64		probeInt = 0;
+	bool		typed;
+	bool		found;
+
+	scan->havePendingKey = false;
 
 	/* A leftmost gap has no key to probe with; fall back to sequential. */
 	if (O_TUPLE_IS_NULL(boundary))
 		return;
 
-	copy_fixed_key(scan->desc, &probe, boundary);
-	if (!scan->cb->getNextKey(&probe, BTreeKeyNonLeafKey, true, scan->arg))
+	copy_fixed_key(scan->desc, probe, boundary);
+	if (!scan->cb->getNextKey(probe, BTreeKeyNonLeafKey, true, scan->arg))
 	{
 		/* Nothing left in the bitmap anywhere. */
 		BTREE_PAGE_LOCATOR_SET_INVALID(intLoc);
 		return;
 	}
+	typed = seq_scan_key_int(scan, probe->tuple, &probeInt);
 
-	/* Beyond this page: let the caller descend to the covering page. */
+	/*
+	 * Beyond this page: let the caller descend to the covering page.  The key
+	 * is the one it would look up from this page's hikey.
+	 */
 	if (!O_PAGE_IS(page, RIGHTMOST))
 	{
-		OFixedKey	hikey;
+		OTuple		hikey;
 
-		copy_fixed_hikey(scan->desc, &hikey, page);
-		if (o_btree_cmp(scan->desc, &probe.tuple, BTreeKeyNonLeafKey,
-						&hikey.tuple, BTreeKeyNonLeafKey) >= 0)
+		BTREE_PAGE_GET_HIKEY(hikey, page);
+		if (seq_scan_cmp_typed(scan, hikey, BTreeKeyNonLeafKey,
+							   probe->tuple, typed, probeInt) <= 0)
 		{
 			BTREE_PAGE_LOCATOR_SET_INVALID(intLoc);
+			scan->havePendingKey = true;
 			return;
 		}
 	}
@@ -1208,8 +1258,14 @@ internal_skip_to_next_key(BTreeSeqScan *scan, Page page,
 	 * the landed chunk -- exactly as page_find_downlink() does during
 	 * descent.
 	 */
-	if (!btree_page_search(scan->desc, page, (Pointer) &probe.tuple,
-						   BTreeKeyNonLeafKey, &scan->context.partial, intLoc))
+	if (typed)
+		found = seq_scan_int_page_search(scan, page, probe->tuple, probeInt,
+										 &scan->context.partial, intLoc);
+	else
+		found = btree_page_search(scan->desc, page, (Pointer) &probe->tuple,
+								  BTreeKeyNonLeafKey, &scan->context.partial,
+								  intLoc);
+	if (!found)
 	{
 		scan->intPartialFailed = true;
 		return;
@@ -1218,7 +1274,11 @@ internal_skip_to_next_key(BTreeSeqScan *scan, Page page,
 	if (scan->context.partial.isPartial &&
 		!partial_load_chunk(&scan->context.partial, page, intLoc->chunkOffset,
 							NULL))
+	{
 		scan->intPartialFailed = true;
+		return;
+	}
+	scan->havePendingKey = true;
 }
 
 
@@ -1337,8 +1397,15 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 					else
 						clear_fixed_key(&jumpKey);
 
-					if (!scan->cb->getNextKey(&jumpKey, BTreeKeyNonLeafKey,
-											  true, scan->arg))
+					/*
+					 * The within-page skip that ran off this page already
+					 * found the key.
+					 */
+					if (scan->havePendingKey && scan->firstPageIsLoaded)
+						copy_fixed_key(scan->desc, &jumpKey,
+									   scan->pendingKey.tuple);
+					else if (!scan->cb->getNextKey(&jumpKey, BTreeKeyNonLeafKey,
+												   true, scan->arg))
 					{
 						/* Nothing left in the bitmap. */
 						clear_fixed_key(keyRangeLow);
@@ -1362,6 +1429,10 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 
 					/* A jump is a fresh descent; it never builds an iterator. */
 					Assert(!scan->iter);
+
+					/* intLoc is on the downlink covering jumpKey */
+					copy_fixed_key(scan->desc, &scan->pendingKey, jumpKey.tuple);
+					scan->havePendingKey = true;
 				}
 				else
 				{
@@ -1424,6 +1495,14 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 
 			if (BTREE_PAGE_LOCATOR_IS_VALID(scan->context.img, &scan->intLoc))
 			{
+				scan->haveEntryKey = scan->havePendingKey;
+				if (scan->havePendingKey)
+				{
+					copy_fixed_key(scan->desc, &scan->entryKey,
+								   scan->pendingKey.tuple);
+					scan->havePendingKey = false;
+				}
+
 				get_current_downlink_key(scan, &scan->intLoc, scan->intStartOffset,
 										 scan->prevHikey.tuple, keyRangeLow,
 										 downlink, scan->context.img);
@@ -1696,9 +1775,11 @@ check_in_memory_leaf_page(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple keyRang
 	}
 	else
 	{
-		if (o_btree_cmp(scan->desc,
-						&keyRangeHigh, BTreeKeyNonLeafKey,
-						&leafHikey, BTreeKeyNonLeafKey) != 0)
+		int64		highInt = 0;
+		bool		typed = seq_scan_key_int(scan, keyRangeHigh, &highInt);
+
+		if (seq_scan_cmp_typed(scan, leafHikey, BTreeKeyNonLeafKey,
+							   keyRangeHigh, typed, highInt) != 0)
 			result = true;
 	}
 
@@ -2563,6 +2644,7 @@ iterate_internal_page(BTreeSeqScan *scan)
 {
 	uint64		downlink = 0;
 
+	scan->leafEntryKey = false;
 	while (get_next_downlink(scan, &downlink, &scan->keyRangeLow, &scan->keyRangeHigh))
 	{
 		bool		valid_downlink = true;
@@ -2632,7 +2714,10 @@ iterate_internal_page(BTreeSeqScan *scan)
 
 		scan->enteredRange = false;
 
-		if (scan->cb && scan->cb->isRangeValid)
+		/* The downlink was picked for a wanted key, so the range has one */
+		if (scan->haveEntryKey)
+			valid_downlink = true;
+		else if (scan->cb && scan->cb->isRangeValid)
 			valid_downlink = scan->cb->isRangeValid(scan->keyRangeLow.tuple, scan->keyRangeHigh.tuple,
 													scan->arg);
 		else if (scan->needSampling)
@@ -2783,6 +2868,24 @@ iterate_internal_page(BTreeSeqScan *scan)
 					seq_leaf_locator_start(scan);
 					O_TUPLE_SET_NULL(scan->nextKey.tuple);
 					load_first_historical_page(scan);
+
+					/*
+					 * The leaf holds no wanted key below entryKey, so its
+					 * walk can start from there.  Not with a historical
+					 * image, whose walk apply_next_key() merges with the
+					 * leaf's.
+					 */
+					if (scan->haveEntryKey && !scan->haveHistImg &&
+						BTREE_PAGE_LOCATOR_IS_VALID(scan->leafImg, &scan->leafLoc))
+					{
+						copy_fixed_key(scan->desc, &scan->nextKey,
+									   scan->entryKey.tuple);
+						if (scan->typedKeyOid != InvalidOid &&
+							!seq_scan_key_int(scan, scan->nextKey.tuple,
+											  &scan->nextKeyInt))
+							scan->typedKeyOid = InvalidOid;
+						scan->leafEntryKey = true;
+					}
 					return true;
 				}
 				else
@@ -3291,6 +3394,7 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 	 * the comment on BTreeSeqScan.fetch.
 	 */
 	scan->fetch = (cb != NULL && cb->getNextKey != NULL && poscan == NULL);
+	seq_scan_init_typed_key(scan);
 	scan->leafPartial.isPartial = false;
 	scan->leafPartial.src = NULL;
 	scan->leafPartialFailed = false;
@@ -3298,6 +3402,9 @@ make_btree_seq_scan_internal(BTreeDescr *desc, OSnapshot *oSnapshot,
 	scan->iterSkipKey = false;
 	scan->intPartialFailed = false;
 	scan->haveIntResumeKey = false;
+	scan->havePendingKey = false;
+	scan->haveEntryKey = false;
+	scan->leafEntryKey = false;
 
 	scan->firstPageIsLoaded = false;
 	scan->intStartOffset = 0;
@@ -3464,11 +3571,183 @@ btree_seq_scan_get_tuple_from_iterator(BTreeSeqScan *scan,
 	return result;
 }
 
+/*
+ * Enable integer comparison of bitmap keys if the index is a primary one with
+ * a single ascending int4 or int8 key column in the default opclass, or is
+ * the ctid key of a table without a primary key (always in tid_ops).
+ */
+static void
+seq_scan_init_typed_key(BTreeSeqScan *scan)
+{
+	OIndexDescr *id;
+	Oid			typeoid;
+
+	scan->typedKeyOid = InvalidOid;
+	if (scan->cb == NULL || scan->cb->getNextKey == NULL ||
+		scan->desc->type != oIndexPrimary)
+		return;
+
+	id = (OIndexDescr *) scan->desc->arg;
+	if (id == NULL || id->nUniqueFields != 1 || id->bridging ||
+		id->nonLeafTupdesc->natts < 1 || !id->fields[0].ascending)
+		return;
+
+	typeoid = TupleDescAttr(id->nonLeafTupdesc, 0)->atttypid;
+	if (!((typeoid == INT4OID && id->fields[0].opclass == INT4_BTREE_OPS_OID) ||
+		  (typeoid == INT8OID && id->fields[0].opclass == INT8_BTREE_OPS_OID) ||
+		  (typeoid == TIDOID && id->primaryIsCtid)))
+		return;
+
+	scan->typedKeyOid = typeoid;
+	scan->typedId = id;
+	scan->typedLeafAttnum = OIndexKeyAttnumToTupleAttnum(BTreeKeyLeafTuple, id, 1);
+}
+
+/* The key column of a tuple as an integer.  Returns false on NULL. */
+static inline bool
+seq_scan_typed_key_value(BTreeSeqScan *scan, OTuple tuple,
+						 BTreeKeyType keyType, int64 *value)
+{
+	OIndexDescr *id = scan->typedId;
+	Datum		d;
+	bool		isnull;
+
+	if (keyType == BTreeKeyLeafTuple)
+		d = o_fastgetattr(tuple, scan->typedLeafAttnum, id->leafTupdesc,
+						  &id->leafSpec, &isnull);
+	else
+		d = o_fastgetattr(tuple, 1, id->nonLeafTupdesc,
+						  &id->nonLeafSpec, &isnull);
+	if (isnull)
+		return false;
+	if (scan->typedKeyOid == INT4OID)
+		*value = DatumGetInt32(d);
+	else if (scan->typedKeyOid == INT8OID)
+		*value = DatumGetInt64(d);
+	else
+	{
+		/* same order as ItemPointerCompare() */
+		ItemPointer tid = DatumGetItemPointer(d);
+
+		*value = ((int64) ItemPointerGetBlockNumberNoCheck(tid) << 16) |
+			ItemPointerGetOffsetNumberNoCheck(tid);
+	}
+	return true;
+}
+
+/*
+ * Compare a tuple of a page to a key, as integers when keyIsInt says keyInt
+ * is the key's value (see seq_scan_key_int()).
+ */
+static inline int
+seq_scan_cmp_typed(BTreeSeqScan *scan, OTuple tuple, BTreeKeyType keyType,
+				   OTuple key, bool keyIsInt, int64 keyInt)
+{
+	int64		value;
+
+	if (keyIsInt &&
+		seq_scan_typed_key_value(scan, tuple, keyType, &value))
+		return (value > keyInt) - (value < keyInt);
+
+	return o_btree_cmp(scan->desc, &tuple, keyType, &key, BTreeKeyNonLeafKey);
+}
+
+/* Compare a tuple of the page to scan->nextKey. */
+static inline int
+seq_scan_cmp_next_key(BTreeSeqScan *scan, OTuple tuple, BTreeKeyType keyType)
+{
+	return seq_scan_cmp_typed(scan, tuple, keyType, scan->nextKey.tuple,
+							  scan->typedKeyOid != InvalidOid,
+							  scan->nextKeyInt);
+}
+
+/*
+ * The integer value of a non-leaf key for seq_scan_cmp_typed().  Returns false
+ * when the key can't be compared as an integer.
+ */
+static inline bool
+seq_scan_key_int(BTreeSeqScan *scan, OTuple key, int64 *keyInt)
+{
+	return scan->typedKeyOid != InvalidOid &&
+		seq_scan_typed_key_value(scan, key, BTreeKeyNonLeafKey, keyInt);
+}
+
+/*
+ * btree_page_search() of an internal page for a typed scan: lands on the first
+ * downlink whose separator is greater than the key, comparing integers.
+ */
+static bool
+seq_scan_int_page_search(BTreeSeqScan *scan, Page p, OTuple key, int64 keyInt,
+						 PartialPageState *partial, BTreePageItemLocator *loc)
+{
+	BTreePageHeader *header = (BTreePageHeader *) p;
+	OffsetNumber low,
+				high,
+				mid,
+				chunkOffset;
+
+	Assert(!O_PAGE_IS(p, LEAF));
+
+	if (partial && partial->isPartial && !partial->hikeysChunkIsLoaded &&
+		!partial_load_hikeys_chunk(partial, p))
+		return false;
+
+	low = 0;
+	high = header->chunksCount - 1;
+	while (high > low)
+	{
+		OTuple		hikey;
+
+		mid = low + (high - low) / 2;
+		hikey.formatFlags = header->chunkDesc[mid].hikeyFlags;
+		hikey.data = (Pointer) p + SHORT_GET_LOCATION(header->chunkDesc[mid].hikeyShortLocation);
+		if (seq_scan_cmp_typed(scan, hikey, BTreeKeyNonLeafKey, key, true, keyInt) <= 0)
+			low = mid + 1;
+		else
+			high = mid;
+	}
+	chunkOffset = low;
+
+	if (partial && !partial_load_chunk(partial, p, chunkOffset, NULL))
+		return false;
+	page_chunk_fill_locator(p, chunkOffset, loc);
+
+	low = 0;
+	high = loc->chunkItemsCount;
+	while (high > low)
+	{
+		mid = low + (high - low) / 2;
+
+		/* The first downlink of the page has no separator: -infinity */
+		if (mid == 0 && chunkOffset == 0)
+			low = mid + 1;
+		else
+		{
+			OTuple		tuple;
+
+			loc->itemOffset = mid;
+			BTREE_PAGE_READ_TUPLE(tuple, p, loc);
+			if (seq_scan_cmp_typed(scan, tuple, BTreeKeyNonLeafKey,
+								   key, true, keyInt) <= 0)
+				low = mid + 1;
+			else
+				high = mid;
+		}
+	}
+	loc->itemOffset = low;
+	return true;
+}
+
+/*
+ * Move loc forward to the tuple equal to scan->nextKey, or to the first one
+ * above it.  Returns true if the tuple is found.  With skipFirst the tuple at
+ * loc is known to be below nextKey or not to matter, so it isn't read.
+ */
 static bool
 adjust_location_with_next_key(BTreeSeqScan *scan,
-							  Page p, BTreePageItemLocator *loc)
+							  Page p, BTreePageItemLocator *loc,
+							  bool skipFirst)
 {
-	BTreeDescr *desc = scan->desc;
 	BTreePageHeader *header = (BTreePageHeader *) p;
 	int			cmp;
 	OTuple		key;
@@ -3476,16 +3755,35 @@ adjust_location_with_next_key(BTreeSeqScan *scan,
 	if (!BTREE_PAGE_LOCATOR_IS_VALID(p, loc))
 		return false;
 
-	if (!seq_leaf_partial_ensure(scan, p, loc))
-		return false;
-	BTREE_PAGE_READ_LEAF_TUPLE(key, p, loc);
+	if (!skipFirst)
+	{
+		if (!seq_leaf_partial_ensure(scan, p, loc))
+			return false;
+		BTREE_PAGE_READ_LEAF_TUPLE(key, p, loc);
 
-	cmp = o_btree_cmp(desc, &key, BTreeKeyLeafTuple,
-					  &scan->nextKey.tuple, BTreeKeyNonLeafKey);
-	if (cmp == 0)
-		return true;
-	if (cmp > 0)
-		return false;
+		cmp = seq_scan_cmp_next_key(scan, key, BTreeKeyLeafTuple);
+		if (cmp == 0)
+			return true;
+		if (cmp > 0)
+			return false;
+	}
+
+	/*
+	 * The key is past the page when it isn't below the page's high key.  Say
+	 * so with one comparison instead of walking all the chunks to the same
+	 * answer.
+	 */
+	if (!O_PAGE_IS(p, RIGHTMOST))
+	{
+		OTuple		hikey;
+
+		BTREE_PAGE_GET_HIKEY(hikey, p);
+		if (seq_scan_cmp_next_key(scan, hikey, BTreeKeyNonLeafKey) <= 0)
+		{
+			BTREE_PAGE_LOCATOR_SET_INVALID(loc);
+			return false;
+		}
+	}
 
 	while (true)
 	{
@@ -3494,8 +3792,7 @@ adjust_location_with_next_key(BTreeSeqScan *scan,
 
 		key.formatFlags = header->chunkDesc[loc->chunkOffset].hikeyFlags;
 		key.data = (Pointer) p + SHORT_GET_LOCATION(header->chunkDesc[loc->chunkOffset].hikeyShortLocation);
-		cmp = o_btree_cmp(desc, &key, BTreeKeyNonLeafKey,
-						  &scan->nextKey.tuple, BTreeKeyNonLeafKey);
+		cmp = seq_scan_cmp_next_key(scan, key, BTreeKeyNonLeafKey);
 		if (cmp > 0)
 			break;
 		loc->itemOffset = loc->chunkItemsCount;
@@ -3517,9 +3814,7 @@ adjust_location_with_next_key(BTreeSeqScan *scan,
 		if (!seq_leaf_partial_ensure(scan, p, loc))
 			return false;
 		BTREE_PAGE_READ_LEAF_TUPLE(key, p, loc);
-		cmp = o_btree_cmp(desc,
-						  &key, BTreeKeyLeafTuple,
-						  &scan->nextKey.tuple, BTreeKeyNonLeafKey);
+		cmp = seq_scan_cmp_next_key(scan, key, BTreeKeyLeafTuple);
 		if (cmp == 0)
 			return true;
 		if (cmp > 0)
@@ -3537,6 +3832,20 @@ apply_next_key(BTreeSeqScan *scan)
 
 	Assert(BTREE_PAGE_LOCATOR_IS_VALID(scan->leafImg, &scan->leafLoc) ||
 		   (scan->haveHistImg && BTREE_PAGE_LOCATOR_IS_VALID(scan->histImg, &scan->histLoc)));
+
+	/*
+	 * A leaf just entered for a known key: find it without reading the first
+	 * tuple, which would copy the first chunk for nothing.
+	 */
+	if (scan->leafEntryKey)
+	{
+		scan->leafEntryKey = false;
+		Assert(!scan->haveHistImg);
+		if (adjust_location_with_next_key(scan, scan->leafImg, &scan->leafLoc,
+										  true) ||
+			!BTREE_PAGE_LOCATOR_IS_VALID(scan->leafImg, &scan->leafLoc))
+			return;
+	}
 
 	while (true)
 	{
@@ -3581,14 +3890,19 @@ apply_next_key(BTreeSeqScan *scan)
 			return;
 		}
 
+		if (scan->typedKeyOid != InvalidOid &&
+			!seq_scan_typed_key_value(scan, scan->nextKey.tuple,
+									  BTreeKeyNonLeafKey, &scan->nextKeyInt))
+			scan->typedKeyOid = InvalidOid;
+
 		leafResult = adjust_location_with_next_key(scan,
 												   scan->leafImg,
-												   &scan->leafLoc);
+												   &scan->leafLoc, false);
 		if (scan->haveHistImg)
 		{
 			histResult = adjust_location_with_next_key(scan,
 													   scan->histImg,
-													   &scan->histLoc);
+													   &scan->histLoc, false);
 			if (leafResult || histResult)
 				return;
 		}

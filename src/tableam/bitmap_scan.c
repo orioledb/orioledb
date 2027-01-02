@@ -37,6 +37,7 @@ typedef struct BitmapSeqScanArg
 {
 	OTableDescr *tbl_desc;
 	OKeyBitmap *bitmap;
+	bool		fixedMode;		/* o_keybitmap_pk_mode() is FIXED */
 } BitmapSeqScanArg;
 
 typedef struct BridgeIterator
@@ -236,8 +237,8 @@ secondary_tuple_get_pk_data(OTuple tuple, OIndexDescr *ix_descr)
 	 */
 	attnum = ix_descr->primaryFieldsAttnums[0];
 	attr = TupleDescAttr(ix_descr->leafTupdesc, attnum - 1);
-	val = o_toast_nocachegetattr(tuple, attnum, ix_descr->leafTupdesc,
-								 &ix_descr->leafSpec, &is_null);
+	val = o_fastgetattr(tuple, attnum, ix_descr->leafTupdesc,
+						&ix_descr->leafSpec, &is_null);
 	return val_get_uint64(val, attr->atttypid);
 }
 
@@ -258,7 +259,7 @@ primary_tuple_get_data(OTuple tuple, OIndexDescr *primary, bool onlyPkey)
 
 	attnum = OIndexKeyAttnumToTupleAttnum(keyType, primary, 1);
 	attr = TupleDescAttr(tupdesc, attnum - 1);
-	val = o_toast_nocachegetattr(tuple, attnum, tupdesc, spec, &is_null);
+	val = o_fastgetattr(tuple, attnum, tupdesc, spec, &is_null);
 	return val_get_uint64(val, attr->atttypid);
 }
 
@@ -1064,6 +1065,7 @@ add_rbt_to_tbm(OBitmapHeapPlanState *bitmap_state, TIDBitmap *tbm, OKeyBitmap *r
 
 	arg.tbl_desc = bitmap_state->scan->arg.tbl_desc;
 	arg.bitmap = rbt;
+	arg.fixedMode = bitmap_state->scan->arg.fixedMode;
 
 	seq_scan = make_btree_seq_scan_cb(&primary->desc,
 									  &bitmap_state->scan->oSnapshot,
@@ -1698,6 +1700,8 @@ o_make_bitmap_scan(OBitmapHeapPlanState *bitmap_state, ScanState *ss,
 	scan->cxt = cxt;
 	scan->ss = ss;
 	scan->arg.tbl_desc = relation_get_descr(rel);
+	scan->arg.fixedMode = (o_keybitmap_pk_mode(GET_PRIMARY(scan->arg.tbl_desc),
+											   NULL) == O_KEYBITMAP_FIXED);
 	bitmap_state->scan = scan;
 
 	/*
@@ -2018,7 +2022,7 @@ o_bitmap_is_range_valid(OTuple low, OTuple high, void *arg)
 	uint64		lowValue,
 				highValue;
 
-	if (o_keybitmap_pk_mode(primary, NULL) == O_KEYBITMAP_FIXED)
+	if (barg->fixedMode)
 	{
 		uint8		lowKey[OKBM_FIXED_BYTES];
 		uint8		highKey[OKBM_FIXED_BYTES];
@@ -2075,8 +2079,10 @@ o_bitmap_get_next_key(OFixedKey *key, BTreeKeyType keyType, bool inclusive,
 	OIndexDescr *primary = GET_PRIMARY(barg->tbl_desc);
 
 	Assert(keyType == BTreeKeyLeafTuple || keyType == BTreeKeyNonLeafKey);
+	Assert(barg->fixedMode ==
+		   (o_keybitmap_pk_mode(primary, NULL) == O_KEYBITMAP_FIXED));
 
-	if (o_keybitmap_pk_mode(primary, NULL) == O_KEYBITMAP_FIXED)
+	if (barg->fixedMode)
 	{
 		uint8		prevKey[OKBM_FIXED_BYTES];
 		uint8		outKey[OKBM_FIXED_BYTES];

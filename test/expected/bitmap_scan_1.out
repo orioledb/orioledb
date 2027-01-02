@@ -4002,6 +4002,162 @@ DROP FUNCTION qual_once_plan();
 DROP FUNCTION qual_flip();
 DROP SEQUENCE qual_calls;
 DROP TABLE o_qual_once;
+-- Bitmap scans over int4, int8, ctid and composite primary keys must return
+-- what a seq scan returns.  The predicates make the scan jump across leaves,
+-- build the key bitmap out of order (a range of the secondary key), union and
+-- intersect bitmaps, and leave gaps of many bitmap chunks between keys.
+CREATE TABLE o_bm_i4 (id int4 PRIMARY KEY, k int4, v text) USING orioledb;
+CREATE TABLE o_bm_i8 (id int8 PRIMARY KEY, k int4, v text) USING orioledb;
+CREATE TABLE o_bm_np (id int4, k int4, v text) USING orioledb;
+CREATE TABLE o_bm_cp (g int4, id int4, k int4, v text, PRIMARY KEY (g, id))
+	USING orioledb;
+INSERT INTO o_bm_i4 SELECT k, k, repeat('x', 40) || k
+	FROM generate_series(-30000, 69999) k;
+-- int8 keys beyond the int4 range, negative ones included
+INSERT INTO o_bm_i8 SELECT k::int8 * 3000000000, k, repeat('x', 40) || k
+	FROM generate_series(-30000, 69999) k;
+INSERT INTO o_bm_np SELECT k, k, repeat('x', 40) || k
+	FROM generate_series(-30000, 69999) k;
+INSERT INTO o_bm_cp SELECT k / 7, k, k, repeat('x', 40) || k
+	FROM generate_series(-30000, 69999) k;
+DO $$
+DECLARE
+	t text;
+BEGIN
+	FOREACH t IN ARRAY ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp'] LOOP
+		EXECUTE format('CREATE INDEX ON %I ((k %% 500))', t);
+		EXECUTE format('CREATE INDEX ON %I ((k %% 499))', t);
+		EXECUTE format('CREATE INDEX ON %I ((k / 1000))', t);
+		EXECUTE format('CREATE INDEX ON %I ((k %% 10))', t);
+		EXECUTE format('CREATE INDEX ON %I ((k %% 40000))', t);
+	END LOOP;
+END $$;
+ANALYZE o_bm_i4, o_bm_i8, o_bm_np, o_bm_cp;
+CREATE TABLE o_bm_preds (n int, p text);
+INSERT INTO o_bm_preds VALUES
+	(1, '(k % 500) = 7'),
+	(2, '(k % 500) BETWEEN 5 AND 7'),
+	(3, '((k % 500) = 3 OR (k % 499) = 3)'),
+	(4, '((k % 10) = 3 AND (k / 1000) = 42)'),
+	(5, '(k % 40000) = 123'),
+	(6, '(k / 1000) IN (-5, 0, 7, 60)'),
+	(7, '(k / 1000) BETWEEN -2 AND 1');
+CREATE FUNCTION bm_check(tbl text, pred text,
+						 OUT cnt bigint, OUT same bool, OUT bitmap bool)
+LANGUAGE plpgsql AS $$
+DECLARE
+	q text := format('SELECT count(*), md5(string_agg(t::text, %L ORDER BY t::text))'
+					 ' FROM %I t WHERE %s', ',', tbl, pred);
+	l text;
+	bm_hash text;
+	seq_hash text;
+BEGIN
+	PERFORM set_config('enable_seqscan', 'off', true);
+	PERFORM set_config('enable_indexscan', 'off', true);
+	PERFORM set_config('enable_bitmapscan', 'on', true);
+	bitmap := false;
+	FOR l IN EXECUTE 'EXPLAIN (COSTS OFF) ' || q LOOP
+		bitmap := bitmap OR l ILIKE '%bitmap heap scan%';
+	END LOOP;
+	EXECUTE q INTO cnt, bm_hash;
+	PERFORM set_config('enable_seqscan', 'on', true);
+	PERFORM set_config('enable_bitmapscan', 'off', true);
+	EXECUTE q INTO STRICT cnt, seq_hash;
+	same := bm_hash IS NOT DISTINCT FROM seq_hash;
+	PERFORM set_config('enable_seqscan', 'off', true);
+	PERFORM set_config('enable_bitmapscan', 'on', true);
+END $$;
+SELECT t, n, c.*
+	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp']) t, o_bm_preds,
+		LATERAL bm_check(t, p) c
+	ORDER BY t, n;
+    t    | n | cnt  | same | bitmap 
+---------+---+------+------+--------
+ o_bm_cp | 1 |  140 | t    | t
+ o_bm_cp | 2 |  420 | t    | t
+ o_bm_cp | 3 |  280 | t    | t
+ o_bm_cp | 4 |  100 | t    | t
+ o_bm_cp | 5 |    2 | t    | t
+ o_bm_cp | 6 | 4999 | t    | t
+ o_bm_cp | 7 | 4999 | t    | t
+ o_bm_i4 | 1 |  140 | t    | t
+ o_bm_i4 | 2 |  420 | t    | t
+ o_bm_i4 | 3 |  280 | t    | t
+ o_bm_i4 | 4 |  100 | t    | t
+ o_bm_i4 | 5 |    2 | t    | t
+ o_bm_i4 | 6 | 4999 | t    | t
+ o_bm_i4 | 7 | 4999 | t    | t
+ o_bm_i8 | 1 |  140 | t    | t
+ o_bm_i8 | 2 |  420 | t    | t
+ o_bm_i8 | 3 |  280 | t    | t
+ o_bm_i8 | 4 |  100 | t    | t
+ o_bm_i8 | 5 |    2 | t    | t
+ o_bm_i8 | 6 | 4999 | t    | t
+ o_bm_i8 | 7 | 4999 | t    | t
+ o_bm_np | 1 |  140 | t    | t
+ o_bm_np | 2 |  420 | t    | t
+ o_bm_np | 3 |  280 | t    | t
+ o_bm_np | 4 |  100 | t    | t
+ o_bm_np | 5 |    2 | t    | t
+ o_bm_np | 6 | 4999 | t    | t
+ o_bm_np | 7 | 4999 | t    | t
+(28 rows)
+
+-- The same with the transaction's own updates, deletes and inserts
+BEGIN;
+UPDATE o_bm_i4 SET v = v || 'u' WHERE (k % 500) IN (3, 7);
+UPDATE o_bm_i8 SET v = v || 'u' WHERE (k % 500) IN (3, 7);
+UPDATE o_bm_np SET v = v || 'u' WHERE (k % 500) IN (3, 7);
+UPDATE o_bm_cp SET v = v || 'u' WHERE (k % 500) IN (3, 7);
+DELETE FROM o_bm_i4 WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
+DELETE FROM o_bm_i8 WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
+DELETE FROM o_bm_np WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
+DELETE FROM o_bm_cp WHERE (k % 3) = 0 AND k BETWEEN 0 AND 50000;
+INSERT INTO o_bm_i4 SELECT k, k, 'new' FROM generate_series(70000, 71000) k;
+INSERT INTO o_bm_i8 SELECT k::int8 * 3000000000, k, 'new'
+	FROM generate_series(70000, 71000) k;
+INSERT INTO o_bm_np SELECT k, k, 'new' FROM generate_series(70000, 71000) k;
+INSERT INTO o_bm_cp SELECT k / 7, k, k, 'new'
+	FROM generate_series(70000, 71000) k;
+SELECT t, n, c.*
+	FROM unnest(ARRAY['o_bm_i4', 'o_bm_i8', 'o_bm_np', 'o_bm_cp']) t, o_bm_preds,
+		LATERAL bm_check(t, p) c
+	ORDER BY t, n;
+    t    | n | cnt  | same | bitmap 
+---------+---+------+------+--------
+ o_bm_cp | 1 |  109 | t    | t
+ o_bm_cp | 2 |  326 | t    | t
+ o_bm_cp | 3 |  217 | t    | t
+ o_bm_cp | 4 |   66 | t    | t
+ o_bm_cp | 5 |    1 | t    | t
+ o_bm_cp | 6 | 4332 | t    | t
+ o_bm_cp | 7 | 4332 | t    | t
+ o_bm_i4 | 1 |  109 | t    | t
+ o_bm_i4 | 2 |  326 | t    | t
+ o_bm_i4 | 3 |  217 | t    | t
+ o_bm_i4 | 4 |   66 | t    | t
+ o_bm_i4 | 5 |    1 | t    | t
+ o_bm_i4 | 6 | 4332 | t    | t
+ o_bm_i4 | 7 | 4332 | t    | t
+ o_bm_i8 | 1 |  109 | t    | t
+ o_bm_i8 | 2 |  326 | t    | t
+ o_bm_i8 | 3 |  217 | t    | t
+ o_bm_i8 | 4 |   66 | t    | t
+ o_bm_i8 | 5 |    1 | t    | t
+ o_bm_i8 | 6 | 4332 | t    | t
+ o_bm_i8 | 7 | 4332 | t    | t
+ o_bm_np | 1 |  109 | t    | t
+ o_bm_np | 2 |  326 | t    | t
+ o_bm_np | 3 |  217 | t    | t
+ o_bm_np | 4 |   66 | t    | t
+ o_bm_np | 5 |    1 | t    | t
+ o_bm_np | 6 | 4332 | t    | t
+ o_bm_np | 7 | 4332 | t    | t
+(28 rows)
+
+ROLLBACK;
+DROP FUNCTION bm_check;
+DROP TABLE o_bm_preds, o_bm_i4, o_bm_i8, o_bm_np, o_bm_cp;
 DROP EXTENSION orioledb CASCADE;
 NOTICE:  drop cascades to 8 other objects
 DETAIL:  drop cascades to table bitmap_test

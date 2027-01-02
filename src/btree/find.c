@@ -314,7 +314,7 @@ page_find_item(OBTreeFindPageInternalContext *intCxt,
 			{
 				loc->itemOffset = 0;
 			}
-			else if (level > 0 || !fastpath_search_leaf_items(meta, loc))
+			else if (level > 0 || !fastpath_search_leaf_items_any(meta, loc))
 			{
 				btree_page_search_items(desc, intCxt->pagePtr,
 										key, keyType, loc);
@@ -1733,7 +1733,7 @@ refind_leaf_for_item(OBTreeFindPageContext *context, void *key,
 		meta = &localMeta;
 		can_fastpath_find_downlink(context, key, keyType, meta);
 	}
-	if (!meta->enabled || !meta->leafSearch)
+	if (!meta->enabled || !meta->leafItemSearch)
 		return false;
 
 	context->index = 0;
@@ -1752,13 +1752,26 @@ refind_leaf_for_item(OBTreeFindPageContext *context, void *key,
 		OBTreeFastPathFindOK)
 		return false;
 
-	result = fastpath_load_leaf_item(meta, &context->partial, img,
-									 chunkIndex, &loc);
+	if (meta->leafSearch)
+		result = fastpath_load_leaf_item(meta, &context->partial, img,
+										 chunkIndex, &loc);
+	else
+		result = OBTreeFastPathFindSlowpath;
 	if (result == OBTreeFastPathFindSlowpath)
 	{
 		if (!partial_load_chunk(&context->partial, img, chunkIndex, &loc))
 			return false;
-		btree_page_search_items(desc, img, key, keyType, &loc);
+		if (!fastpath_search_leaf_items_any(meta, &loc))
+			btree_page_search_items(desc, img, key, keyType, &loc);
+#ifdef USE_ASSERT_CHECKING
+		else
+		{
+			BTreePageItemLocator check = loc;
+
+			btree_page_search_items(desc, img, key, keyType, &check);
+			Assert(check.itemOffset == loc.itemOffset);
+		}
+#endif
 	}
 	else if (result != OBTreeFastPathFindOK)
 		return false;
