@@ -31,6 +31,16 @@ setup
 	) USING orioledb WITH (index_bridging);
 	CREATE INDEX o_bridge_ioc_retry_k ON o_bridge_ioc_retry
 		USING btree (k) WITH (orioledb_index = off);
+
+	CREATE TABLE o_bridge_ioc_spec (
+		id int NOT NULL PRIMARY KEY,
+		s int,
+		u int,
+		v text
+	) USING orioledb WITH (index_bridging);
+	CREATE INDEX o_bridge_ioc_spec_s ON o_bridge_ioc_spec (s);
+	CREATE UNIQUE INDEX o_bridge_ioc_spec_u ON o_bridge_ioc_spec
+		USING btree (u) WITH (orioledb_index = off);
 }
 
 teardown
@@ -38,6 +48,7 @@ teardown
 	DROP TABLE o_bridge_refind;
 	DROP TABLE o_bridge_conc;
 	DROP TABLE o_bridge_ioc_retry;
+	DROP TABLE o_bridge_ioc_spec;
 }
 
 session "s1"
@@ -77,6 +88,29 @@ step "s1_ioc_verify" {
 	SELECT count(DISTINCT ctid) AS distinct_ctids, count(*) AS total_items
 		FROM bt_page_items('o_bridge_ioc_retry_k', 1);
 	SELECT orioledb_tbl_check('o_bridge_ioc_retry'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
+}
+
+step "s1_ioc_spec_update" {
+	INSERT INTO o_bridge_ioc_spec VALUES (3, 3, 10, 'contender')
+		ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v;
+}
+
+step "s1_ioc_spec_nothing" {
+	INSERT INTO o_bridge_ioc_spec VALUES (3, 3, 10, 'contender')
+		ON CONFLICT (u) DO NOTHING;
+}
+
+step "s1_ioc_spec_verify" {
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, s, u, v FROM o_bridge_ioc_spec ORDER BY id;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, s, u, v FROM o_bridge_ioc_spec WHERE u = 10;
+	SELECT orioledb_tbl_check('o_bridge_ioc_spec'::regclass, true);
 	RESET enable_seqscan;
 	RESET enable_bitmapscan;
 }
@@ -123,9 +157,24 @@ step "s2_ioc_hold" {
 	INSERT INTO o_bridge_ioc_retry VALUES (1, 100, 7, 'holder');
 }
 
+step "s2_arm_sk_pending" {
+	SELECT pg_stopevent_set('sk_modify_pending',
+		'$applicationName == "s1"');
+}
+
+step "s2_ioc_spec_win" {
+	INSERT INTO o_bridge_ioc_spec VALUES (2, 2, 10, 'winner');
+}
+
+step "s2_release_sk_pending" {
+	SELECT pg_stopevent_reset('sk_modify_pending');
+}
+
 permutation "s1_setup" "s2_arm" "s1_count" "s2_delete_and_release"
 permutation "s2_begin" "s2_update" "s1_select" "s2_commit"
 permutation "s2_begin" "s2_delete" "s1_select" "s2_commit"
 permutation "s2_begin" "s2_insert" "s1_select" "s2_commit"
 permutation "s2_begin" "s2_ioc_hold" "s1_ioc_contend" "s2_rollback" "s1_ioc_verify"
 permutation "s2_begin" "s2_ioc_hold" "s1_ioc_contend" "s2_commit" "s1_ioc_verify"
+permutation "s1_setup" "s2_arm_sk_pending" "s1_ioc_spec_update" "s2_ioc_spec_win" "s2_release_sk_pending" "s1_ioc_spec_verify"
+permutation "s1_setup" "s2_arm_sk_pending" "s1_ioc_spec_nothing" "s2_ioc_spec_win" "s2_release_sk_pending" "s1_ioc_spec_verify"

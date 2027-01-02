@@ -244,3 +244,119 @@ orioledb_tbl_check
 t                 
 (1 row)
 
+
+starting permutation: s1_setup s2_arm_sk_pending s1_ioc_spec_update s2_ioc_spec_win s2_release_sk_pending s1_ioc_spec_verify
+step s1_setup: 
+	SET orioledb.enable_stopevents = true;
+	SET application_name = 's1';
+
+step s2_arm_sk_pending: 
+	SELECT pg_stopevent_set('sk_modify_pending',
+		'$applicationName == "s1"');
+
+pg_stopevent_set
+----------------
+                
+(1 row)
+
+step s1_ioc_spec_update: 
+	INSERT INTO o_bridge_ioc_spec VALUES (3, 3, 10, 'contender')
+		ON CONFLICT (u) DO UPDATE SET v = EXCLUDED.v;
+ <waiting ...>
+step s2_ioc_spec_win: 
+	INSERT INTO o_bridge_ioc_spec VALUES (2, 2, 10, 'winner');
+
+step s2_release_sk_pending: 
+	SELECT pg_stopevent_reset('sk_modify_pending');
+
+pg_stopevent_reset
+------------------
+t                 
+(1 row)
+
+step s1_ioc_spec_update: <... completed>
+step s1_ioc_spec_verify: 
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, s, u, v FROM o_bridge_ioc_spec ORDER BY id;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, s, u, v FROM o_bridge_ioc_spec WHERE u = 10;
+	SELECT orioledb_tbl_check('o_bridge_ioc_spec'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
+
+scan|id|s| u|v        
+----+--+-+--+---------
+seq | 2|2|10|contender
+(1 row)
+
+scan|id|s| u|v        
+----+--+-+--+---------
+idx | 2|2|10|contender
+(1 row)
+
+orioledb_tbl_check
+------------------
+t                 
+(1 row)
+
+
+starting permutation: s1_setup s2_arm_sk_pending s1_ioc_spec_nothing s2_ioc_spec_win s2_release_sk_pending s1_ioc_spec_verify
+step s1_setup: 
+	SET orioledb.enable_stopevents = true;
+	SET application_name = 's1';
+
+step s2_arm_sk_pending: 
+	SELECT pg_stopevent_set('sk_modify_pending',
+		'$applicationName == "s1"');
+
+pg_stopevent_set
+----------------
+                
+(1 row)
+
+step s1_ioc_spec_nothing: 
+	INSERT INTO o_bridge_ioc_spec VALUES (3, 3, 10, 'contender')
+		ON CONFLICT (u) DO NOTHING;
+ <waiting ...>
+step s2_ioc_spec_win: 
+	INSERT INTO o_bridge_ioc_spec VALUES (2, 2, 10, 'winner');
+
+step s2_release_sk_pending: 
+	SELECT pg_stopevent_reset('sk_modify_pending');
+
+pg_stopevent_reset
+------------------
+t                 
+(1 row)
+
+step s1_ioc_spec_nothing: <... completed>
+step s1_ioc_spec_verify: 
+	SET enable_seqscan = on;
+	SET enable_indexscan = off;
+	SET enable_bitmapscan = off;
+	SELECT 'seq' AS scan, id, s, u, v FROM o_bridge_ioc_spec ORDER BY id;
+	SET enable_seqscan = off;
+	RESET enable_indexscan;
+	SELECT 'idx' AS scan, id, s, u, v FROM o_bridge_ioc_spec WHERE u = 10;
+	SELECT orioledb_tbl_check('o_bridge_ioc_spec'::regclass, true);
+	RESET enable_seqscan;
+	RESET enable_bitmapscan;
+
+scan|id|s| u|v     
+----+--+-+--+------
+seq | 2|2|10|winner
+(1 row)
+
+scan|id|s| u|v     
+----+--+-+--+------
+idx | 2|2|10|winner
+(1 row)
+
+orioledb_tbl_check
+------------------
+t                 
+(1 row)
+

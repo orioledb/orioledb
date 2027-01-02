@@ -867,42 +867,6 @@ fill_pkey_bound(TupleTableSlot *slot, OIndexDescr *idx, OBTreeKeyBound *pkey)
 	}
 }
 
-static void
-bridged_index_fill_pkey_bound(TupleTableSlot *slot, OIndexDescr *primary, OBTreeKeyBound *pkey)
-{
-	if (primary->primaryIsCtid)
-	{
-		Datum		value;
-
-		pkey->nkeys = 1;
-		value = PointerGetDatum(&slot->tts_tid);
-
-		pkey->keys[0].value = value;
-		pkey->keys[0].type = TIDOID;
-		pkey->keys[0].flags = O_VALUE_BOUND_PLAIN_VALUE;
-		pkey->keys[0].comparator = primary->fields[0].comparator;
-		pkey->keys[0].exclusion_fn = NULL;
-	}
-	else
-	{
-		int			i;
-
-		pkey->nkeys = primary->nKeyFields;
-		for (i = 0; i < primary->nKeyFields; i++)
-		{
-			int			attnum = primary->tableAttnums[i];
-
-			pkey->keys[i].value = slot->tts_values[attnum - 1];
-			pkey->keys[i].type = TupleDescAttr(primary->leafTupdesc, attnum - 1)->atttypid;
-			pkey->keys[i].flags = O_VALUE_BOUND_PLAIN_VALUE;
-			if (slot->tts_isnull[attnum - 1])
-				pkey->keys[i].flags |= O_VALUE_BOUND_NULL;
-			pkey->keys[i].comparator = primary->fields[attnum - 1].comparator;
-			pkey->keys[i].exclusion_fn = NULL;
-		}
-	}
-}
-
 static int
 o_exclusion_cmp(OIndexDescr *id, OBTreeKeyBound *key1, OTuple *tuple2)
 {
@@ -1541,60 +1505,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 			}
 
 			if (specConflict)
-			{
-				if (lockedSlot)
-				{
-					bytea	   *rowid;
-					Pointer		p;
-					OIndexDescr *primary = GET_PRIMARY(descr);
-
-					ExecCopySlot(lockedSlot, slot);
-
-					rowid = DatumGetByteaP(conflictRowid);
-					p = (Pointer) rowid + MAXALIGN(VARHDRSZ);
-
-					if (!primary->primaryIsCtid)
-					{
-						ORowIdAddendumNonCtid *add;
-						ORowIdAddendumNonCtid addbuf;
-						OTuple		tuple;
-
-						/*
-						 * The rowid varlena may be only 4-byte aligned, so
-						 * decode the addendum through an aligned copy rather
-						 * than a misaligned typed pointer (8-byte csn -> UB).
-						 */
-						memcpy(&addbuf, p, sizeof(addbuf));
-						add = &addbuf;
-						p += MAXALIGN(sizeof(ORowIdAddendumNonCtid));
-
-						if (primary->bridging)
-							p += MAXALIGN(sizeof(ORowIdBridgeData));
-
-						tuple.data = p;
-						tuple.formatFlags = add->flags;
-
-						for (i = 0; i < primary->nKeyFields; i++)
-						{
-							int			attnum;
-
-							attnum = primary->tableAttnums[i];
-
-							lockedSlot->tts_values[attnum - 1] = o_fastgetattr(tuple, attnum,
-																			   primary->leafTupdesc,
-																			   &primary->leafSpec,
-																			   &lockedSlot->tts_isnull[i]);
-						}
-					}
-					else
-					{
-						p += MAXALIGN(sizeof(ORowIdAddendumCtid));
-						lockedSlot->tts_tid = *(ItemPointer) p;
-					}
-				}
-
 				success = false;
-			}
 		}
 
 		/* Successful insert case */
@@ -1653,6 +1564,20 @@ o_tbl_insert_with_arbiter(Relation rel,
 		apply_undo_stack(UndoLogRegular, oxid, &undoStackLocations, true);
 		oxid_notify_all();
 
+		/*
+		 * A bridged arbiter met a row that appeared after the pre-check.  Our
+		 * entries in the bridged indexes carry this row's bridge ctid and
+		 * have no undo, so the insert cannot be retried from here.  Report a
+		 * conflict with no row locked: DO UPDATE then starts over from the
+		 * executor, with a new bridge ctid, and the pre-check finds the row.
+		 */
+		if (specConflict)
+		{
+			if (lockedSlot)
+				ExecClearTuple(lockedSlot);
+			return NULL;
+		}
+
 		/* Conflict with running oxid case */
 		if (OXidIsValid(ioc_arg.conflictOxid))
 		{
@@ -1665,8 +1590,7 @@ o_tbl_insert_with_arbiter(Relation rel,
 
 		if (lockedSlot)
 		{
-			OIndexDescr *primary_td = GET_PRIMARY(descr),
-					   *conflict_td = descr->indices[failedIndexNumber];
+			OIndexDescr *conflict_td = descr->indices[failedIndexNumber];
 			OBTreeKeyBound key,
 						key2;
 			BTreeLocationHint hint = {OInvalidInMemoryBlkno, 0};
@@ -1674,25 +1598,20 @@ o_tbl_insert_with_arbiter(Relation rel,
 			OBTreeModifyResult lockResult;
 			TupleDesc	saved_td;
 
-			Assert(failedIndexNumber >= 0 || specConflict);
+			Assert(failedIndexNumber >= 0);
 			Assert(!TTS_EMPTY(lockedSlot));
 
 			STOPEVENT(STOPEVENT_IOC_BEFORE_UPDATE, NULL);
 
-			if (!specConflict)
-			{
-				/*
-				 * HACK: we save index tuple to slot during
-				 * o_insert_with_arbiter_modify_callback, but lockedSlot is
-				 * for table tuple here
-				 */
-				saved_td = lockedSlot->tts_tupleDescriptor;
-				lockedSlot->tts_tupleDescriptor = conflict_td->leafTupdesc;
-				fill_pkey_bound(lockedSlot, conflict_td, &key);
-				lockedSlot->tts_tupleDescriptor = saved_td;
-			}
-			else
-				bridged_index_fill_pkey_bound(lockedSlot, primary_td, &key);
+			/*
+			 * HACK: we save index tuple to slot during
+			 * o_insert_with_arbiter_modify_callback, but lockedSlot is for
+			 * table tuple here
+			 */
+			saved_td = lockedSlot->tts_tupleDescriptor;
+			lockedSlot->tts_tupleDescriptor = conflict_td->leafTupdesc;
+			fill_pkey_bound(lockedSlot, conflict_td, &key);
+			lockedSlot->tts_tupleDescriptor = saved_td;
 
 			larg.rel = rel;
 			larg.descr = descr;
@@ -1726,28 +1645,25 @@ o_tbl_insert_with_arbiter(Relation rel,
 				continue;
 			}
 
-			if (!specConflict)
+			Assert(!TTS_EMPTY(lockedSlot));
+
+			tts_orioledb_fill_key_bound(slot,
+										conflict_td,
+										&key);
+			tts_orioledb_fill_key_bound(lockedSlot,
+										conflict_td,
+										&key2);
+
+			if (o_idx_cmp(&conflict_td->desc,
+						  (Pointer) &key, BTreeKeyUniqueLowerBound,
+						  (Pointer) &key2, BTreeKeyUniqueLowerBound) != 0)
 			{
-				Assert(!TTS_EMPTY(lockedSlot));
-
-				tts_orioledb_fill_key_bound(slot,
-											conflict_td,
-											&key);
-				tts_orioledb_fill_key_bound(lockedSlot,
-											conflict_td,
-											&key2);
-
-				if (o_idx_cmp(&conflict_td->desc,
-							  (Pointer) &key, BTreeKeyUniqueLowerBound,
-							  (Pointer) &key2, BTreeKeyUniqueLowerBound) != 0)
-				{
-					/* secondary key on primary tuple has been updated */
-					release_undo_size(UndoLogRegular);
-					apply_undo_stack(UndoLogRegular, oxid, &undoStackLocations, true);
-					oxid_notify_all();
-					csn = save_csn;
-					continue;
-				}
+				/* secondary key on primary tuple has been updated */
+				release_undo_size(UndoLogRegular);
+				apply_undo_stack(UndoLogRegular, oxid, &undoStackLocations, true);
+				oxid_notify_all();
+				csn = save_csn;
+				continue;
 			}
 		}
 		return NULL;
