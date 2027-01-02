@@ -457,6 +457,8 @@ class TempLocalPoolTest(BaseTest):
 		try:
 			con2.execute("SELECT count(*) FROM o_temp_ckpt;")
 			self.fail("temp table should not be visible to another backend")
+		except AssertionError:
+			raise
 		except Exception:
 			pass
 		con2.close()
@@ -510,6 +512,8 @@ class TempLocalPoolTest(BaseTest):
 		try:
 			node.execute("SELECT 1 FROM o_temp_rw;")
 			self.fail("temp table should not exist after backend exit")
+		except AssertionError:
+			raise
 		except Exception:
 			pass
 		node.stop()

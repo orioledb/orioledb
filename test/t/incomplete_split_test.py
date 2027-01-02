@@ -344,7 +344,9 @@ class SplitTest(BaseTest):
 		try:
 			t3.join()
 			self.assertTrue(False)
-		except:
+		except AssertionError:
+			raise
+		except Exception:
 			self.assertTrue(True)
 
 	def test_rightlink_traverse(self):
