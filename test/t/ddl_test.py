@@ -278,3 +278,111 @@ class DDLTest(BaseTest):
 			dropper.close()
 
 		node.stop()
+
+	def test_rewrite_keeps_index_order(self):
+		"""
+		A rewriting ALTER TABLE keeps the order of the table's indices, on the
+		primary and on a replica.  PostgreSQL re-creates the indices of the
+		altered column in the physical order of their pg_depend rows, so the
+		OIDs it gives them must not matter.
+		"""
+		node = self.node
+		node.append_conf('postgresql.conf', "autovacuum = off\n")
+		node.start()
+		node.safe_psql("CREATE EXTENSION orioledb;")
+		replica = self.getReplica()
+		replica.start()
+
+		def index_names(n, table):
+			out = n.execute(
+			    f"SELECT orioledb_tbl_indices('{table}'::regclass);")[0][0]
+			return [
+			    line.split()[1] for line in out.split('\n')
+			    if line.startswith('Index ')
+			]
+
+		def by_depend(con, table):
+			# the order PostgreSQL finds the indices that depend on val_4
+			return [
+			    row[0] for row in con.execute(f"""
+				SELECT objid::regclass::text FROM pg_depend
+				WHERE classid = 'pg_class'::regclass AND
+					  refobjid = '{table}'::regclass AND refobjsubid = 4
+				ORDER BY ctid;
+			""")
+			]
+
+		def by_oid(con, table):
+			return [
+			    row[0] for row in con.execute(f"""
+				SELECT indexrelid::regclass::text AS name FROM pg_index
+				WHERE indrelid = '{table}'::regclass AND NOT indisprimary
+				ORDER BY indexrelid;
+			""")
+			]
+
+		for move in (False, True):
+			table = f"o_test_order_{int(move)}"
+			ix1, ix2, ix3 = (f"{table}_ix{i}" for i in (1, 2, 3))
+			con = node.connect(autocommit=True)
+			con.execute(f"""
+				CREATE TABLE {table} (
+					val_1 int PRIMARY KEY,
+					val_2 int,
+					val_3 int,
+					val_4 int
+				) USING orioledb;
+				CREATE INDEX {ix1} ON {table}(val_4);
+				CREATE INDEX {ix2} ON {table}(val_3, val_4);
+				CREATE INDEX {ix3} ON {table}(val_2);
+				INSERT INTO {table}
+					SELECT v, v * 10, v * 100, v * 1000
+					FROM generate_series(1, 5) v;
+			""")
+			self.assertEqual([ix1, ix2], by_depend(con, table))
+			if move:
+				# put the pg_depend rows of ix1 behind those of ix2
+				con.execute("SET allow_system_table_mods = on;")
+				for _ in range(20):
+					con.execute(f"""
+						CREATE TEMP TABLE d AS SELECT * FROM pg_depend
+							WHERE objid = '{ix1}'::regclass;
+						DELETE FROM pg_depend
+							WHERE objid = '{ix1}'::regclass;
+						INSERT INTO pg_depend SELECT * FROM d;
+						DROP TABLE d;
+					""")
+					if by_depend(con, table) == [ix2, ix1]:
+						break
+				self.assertEqual([ix2, ix1], by_depend(con, table))
+			recreated = by_depend(con, table)
+
+			con.execute(f"ALTER TABLE {table} ALTER val_4 TYPE bigint;")
+
+			# the OIDs follow pg_depend, the indices of the table do not
+			self.assertEqual([ix3] + recreated, by_oid(con, table))
+			expected = [f"{table}_pkey", ix1, ix2, ix3]
+			self.assertEqual(expected, index_names(node, table))
+			con.close()
+
+			self.catchup_orioledb(replica)
+			self.assertEqual(expected, index_names(replica, table))
+			for n in (node, replica):
+				with n.connect() as c:
+					c.execute("SET enable_seqscan = off;")
+					self.assertEqual([(v * 1000, ) for v in range(1, 6)],
+					                 c.execute(f"""
+						SELECT val_4 FROM {table} ORDER BY val_4;
+					"""))
+					self.assertEqual([(v * 100, v * 1000)
+					                  for v in range(1, 6)],
+					                 c.execute(f"""
+						SELECT val_3, val_4 FROM {table} ORDER BY val_3;
+					"""))
+					self.assertEqual([(v * 10, ) for v in range(1, 6)],
+					                 c.execute(f"""
+						SELECT val_2 FROM {table} ORDER BY val_2;
+					"""))
+
+		replica.stop()
+		node.stop()

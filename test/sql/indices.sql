@@ -1398,6 +1398,44 @@ SELECT orioledb_tbl_structure('o_test_reuse_multiple_indices'::regclass, 'nue');
 
 RESET enable_seqscan;
 
+-- A rewrite keeps the order of the indices, whichever OIDs PostgreSQL gives
+-- to the ones it re-creates
+CREATE TABLE o_test_rewrite_ix_order (
+	val_1 int PRIMARY KEY,
+	val_2 int,
+	val_3 int,
+	val_4 int
+) USING orioledb;
+CREATE INDEX o_test_rewrite_ix_order_ix1 ON o_test_rewrite_ix_order(val_3);
+CREATE INDEX o_test_rewrite_ix_order_ix2 ON o_test_rewrite_ix_order(val_2);
+CREATE INDEX o_test_rewrite_ix_order_ix3 ON o_test_rewrite_ix_order(val_4);
+INSERT INTO o_test_rewrite_ix_order
+	SELECT v, v * 10, v * 100, v * 1000 FROM generate_series(1, 5) v;
+
+-- ix2 is re-created before ix1
+ALTER TABLE o_test_rewrite_ix_order
+	ALTER val_2 TYPE bigint, ALTER val_3 TYPE bigint;
+SELECT relname FROM pg_class
+	WHERE relname LIKE 'o_test_rewrite_ix_order_ix%' ORDER BY oid;
+SELECT orioledb_tbl_indices('o_test_rewrite_ix_order'::regclass);
+
+-- ix1 is re-created before ix2
+ALTER TABLE o_test_rewrite_ix_order
+	ALTER val_3 TYPE int, ALTER val_2 TYPE int;
+SELECT relname FROM pg_class
+	WHERE relname LIKE 'o_test_rewrite_ix_order_ix%' ORDER BY oid;
+SELECT orioledb_tbl_indices('o_test_rewrite_ix_order'::regclass);
+
+BEGIN;
+SET LOCAL enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+	SELECT val_3 FROM o_test_rewrite_ix_order ORDER BY val_3;
+SELECT val_3 FROM o_test_rewrite_ix_order ORDER BY val_3;
+EXPLAIN (COSTS OFF)
+	SELECT val_2 FROM o_test_rewrite_ix_order ORDER BY val_2;
+SELECT val_2 FROM o_test_rewrite_ix_order ORDER BY val_2;
+COMMIT;
+
 -- Test that fields added when we create table with include indices
 CREATE TABLE o_test_include_like
 (

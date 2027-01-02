@@ -6577,16 +6577,6 @@ SELECT orioledb_tbl_indices('o_test_reuse_multiple_indices'::regclass);
      Leaf tuple size: 5, non-leaf tuple size: 1          +
      Non-leaf tuple fields: val_1                        +
      Leaf tuple fields: val_1, val_2, val_3, val_4, val_5+
- Index o_test_reuse_multiple_indices_ix1                 +
-     Index type: secondary                               +
-     Leaf tuple size: 2, non-leaf tuple size: 2          +
-     Non-leaf tuple fields: val_2, val_1                 +
-     Leaf tuple fields: val_2, val_1                     +
- Index o_test_reuse_multiple_indices_ix2                 +
-     Index type: secondary                               +
-     Leaf tuple size: 3, non-leaf tuple size: 3          +
-     Non-leaf tuple fields: val_3, val_2, val_1          +
-     Leaf tuple fields: val_3, val_2, val_1              +
  Index o_test_reuse_multiple_indices_ix3                 +
      Index type: secondary                               +
      Leaf tuple size: 3, non-leaf tuple size: 3          +
@@ -6597,6 +6587,16 @@ SELECT orioledb_tbl_indices('o_test_reuse_multiple_indices'::regclass);
      Leaf tuple size: 3, non-leaf tuple size: 3          +
      Non-leaf tuple fields: val_5, val_1, val_2          +
      Leaf tuple fields: val_5, val_1, val_2              +
+ Index o_test_reuse_multiple_indices_ix1                 +
+     Index type: secondary                               +
+     Leaf tuple size: 2, non-leaf tuple size: 2          +
+     Non-leaf tuple fields: val_2, val_1                 +
+     Leaf tuple fields: val_2, val_1                     +
+ Index o_test_reuse_multiple_indices_ix2                 +
+     Index type: secondary                               +
+     Leaf tuple size: 3, non-leaf tuple size: 3          +
+     Non-leaf tuple fields: val_3, val_2, val_1          +
+     Leaf tuple fields: val_3, val_2, val_1              +
  
 (1 row)
 
@@ -6756,36 +6756,6 @@ SELECT orioledb_tbl_structure('o_test_reuse_multiple_indices'::regclass, 'nue');
      Item 3: offset = 416, tuple = ('4', 'XXX4', '40', '400', 'e')                        +
      Item 4: offset = 464, tuple = ('5', 'XXX5', '50', '500', 'f')                        +
                                                                                           +
- Index o_test_reuse_multiple_indices_ix1 contents                                         +
- Page 0: level = 0, maxKeyLen = 20, nVacatedBytes = 0                                     +
- state = free, datoid equal, relnode equal, ix_type = regular, clean                      +
-     Leftmost, Rightmost                                                                  +
-   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('XXX2', '2')        +
-     Item 0: offset = 264, tuple = ('XXX1', '1')                                          +
-   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('XXX3', '3')       +
-     Item 1: offset = 312, tuple = ('XXX2', '2')                                          +
-   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('XXX4', '4')       +
-     Item 2: offset = 360, tuple = ('XXX3', '3')                                          +
-   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('XXX5', '5')       +
-     Item 3: offset = 408, tuple = ('XXX4', '4')                                          +
-   Chunk 4: offset = 4, location = 448, hikey location = 176                              +
-     Item 4: offset = 456, tuple = ('XXX5', '5')                                          +
-                                                                                          +
- Index o_test_reuse_multiple_indices_ix2 contents                                         +
- Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                     +
- state = free, datoid equal, relnode equal, ix_type = regular, clean                      +
-     Leftmost, Rightmost                                                                  +
-   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('40', 'XXX4', '4')  +
-     Item 0: offset = 264, tuple = ('50', 'XXX5', '5')                                    +
-   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('30', 'XXX3', '3') +
-     Item 1: offset = 312, tuple = ('40', 'XXX4', '4')                                    +
-   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('20', 'XXX2', '2') +
-     Item 2: offset = 360, tuple = ('30', 'XXX3', '3')                                    +
-   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('10', 'XXX1', '1') +
-     Item 3: offset = 408, tuple = ('20', 'XXX2', '2')                                    +
-   Chunk 4: offset = 4, location = 448, hikey location = 176                              +
-     Item 4: offset = 456, tuple = ('10', 'XXX1', '1')                                    +
-                                                                                          +
  Index o_test_reuse_multiple_indices_ix3 contents                                         +
  Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                     +
  state = free, datoid equal, relnode equal, ix_type = regular, clean                      +
@@ -6816,6 +6786,36 @@ SELECT orioledb_tbl_structure('o_test_reuse_multiple_indices'::regclass, 'nue');
    Chunk 4: offset = 4, location = 448, hikey location = 176                              +
      Item 4: offset = 456, tuple = ('f', '5', 'XXX5')                                     +
                                                                                           +
+ Index o_test_reuse_multiple_indices_ix1 contents                                         +
+ Page 0: level = 0, maxKeyLen = 20, nVacatedBytes = 0                                     +
+ state = free, datoid equal, relnode equal, ix_type = regular, clean                      +
+     Leftmost, Rightmost                                                                  +
+   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('XXX2', '2')        +
+     Item 0: offset = 264, tuple = ('XXX1', '1')                                          +
+   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('XXX3', '3')       +
+     Item 1: offset = 312, tuple = ('XXX2', '2')                                          +
+   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('XXX4', '4')       +
+     Item 2: offset = 360, tuple = ('XXX3', '3')                                          +
+   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('XXX5', '5')       +
+     Item 3: offset = 408, tuple = ('XXX4', '4')                                          +
+   Chunk 4: offset = 4, location = 448, hikey location = 176                              +
+     Item 4: offset = 456, tuple = ('XXX5', '5')                                          +
+                                                                                          +
+ Index o_test_reuse_multiple_indices_ix2 contents                                         +
+ Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                     +
+ state = free, datoid equal, relnode equal, ix_type = regular, clean                      +
+     Leftmost, Rightmost                                                                  +
+   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('40', 'XXX4', '4')  +
+     Item 0: offset = 264, tuple = ('50', 'XXX5', '5')                                    +
+   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('30', 'XXX3', '3') +
+     Item 1: offset = 312, tuple = ('40', 'XXX4', '4')                                    +
+   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('20', 'XXX2', '2') +
+     Item 2: offset = 360, tuple = ('30', 'XXX3', '3')                                    +
+   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('10', 'XXX1', '1') +
+     Item 3: offset = 408, tuple = ('20', 'XXX2', '2')                                    +
+   Chunk 4: offset = 4, location = 448, hikey location = 176                              +
+     Item 4: offset = 456, tuple = ('10', 'XXX1', '1')                                    +
+                                                                                          +
  Index toast: not loaded                                                                  +
  
 (1 row)
@@ -6843,16 +6843,6 @@ SELECT orioledb_tbl_indices('o_test_reuse_multiple_indices'::regclass);
      Leaf tuple size: 6, non-leaf tuple size: 1                +
      Non-leaf tuple fields: ctid                               +
      Leaf tuple fields: ctid, val_1, val_2, val_3, val_4, val_5+
- Index o_test_reuse_multiple_indices_ix1                       +
-     Index type: secondary                                     +
-     Leaf tuple size: 2, non-leaf tuple size: 2                +
-     Non-leaf tuple fields: val_2, ctid                        +
-     Leaf tuple fields: val_2, ctid                            +
- Index o_test_reuse_multiple_indices_ix2                       +
-     Index type: secondary                                     +
-     Leaf tuple size: 3, non-leaf tuple size: 3                +
-     Non-leaf tuple fields: val_3, val_2, ctid                 +
-     Leaf tuple fields: val_3, val_2, ctid                     +
  Index o_test_reuse_multiple_indices_ix3                       +
      Index type: secondary                                     +
      Leaf tuple size: 3, non-leaf tuple size: 3                +
@@ -6863,6 +6853,16 @@ SELECT orioledb_tbl_indices('o_test_reuse_multiple_indices'::regclass);
      Leaf tuple size: 4, non-leaf tuple size: 4                +
      Non-leaf tuple fields: val_5, val_1, val_2, ctid          +
      Leaf tuple fields: val_5, val_1, val_2, ctid              +
+ Index o_test_reuse_multiple_indices_ix1                       +
+     Index type: secondary                                     +
+     Leaf tuple size: 2, non-leaf tuple size: 2                +
+     Non-leaf tuple fields: val_2, ctid                        +
+     Leaf tuple fields: val_2, ctid                            +
+ Index o_test_reuse_multiple_indices_ix2                       +
+     Index type: secondary                                     +
+     Leaf tuple size: 3, non-leaf tuple size: 3                +
+     Non-leaf tuple fields: val_3, val_2, ctid                 +
+     Leaf tuple fields: val_3, val_2, ctid                     +
  
 (1 row)
 
@@ -6960,36 +6960,6 @@ SELECT orioledb_tbl_structure('o_test_reuse_multiple_indices'::regclass, 'nue');
    Chunk 4: offset = 4, location = 512, hikey location = 112                                     +
      Item 4: offset = 520, tuple = ('(0,5)', '5', 'XXX5', '50', '500', 'f')                      +
                                                                                                  +
- Index o_test_reuse_multiple_indices_ix1 contents                                                +
- Page 0: level = 0, maxKeyLen = 20, nVacatedBytes = 0                                            +
- state = free, datoid equal, relnode equal, ix_type = regular, clean                             +
-     Leftmost, Rightmost                                                                         +
-   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('XXX2', '(0,2)')           +
-     Item 0: offset = 264, tuple = ('XXX1', '(0,1)')                                             +
-   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('XXX3', '(0,3)')          +
-     Item 1: offset = 312, tuple = ('XXX2', '(0,2)')                                             +
-   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('XXX4', '(0,4)')          +
-     Item 2: offset = 360, tuple = ('XXX3', '(0,3)')                                             +
-   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('XXX5', '(0,5)')          +
-     Item 3: offset = 408, tuple = ('XXX4', '(0,4)')                                             +
-   Chunk 4: offset = 4, location = 448, hikey location = 176                                     +
-     Item 4: offset = 456, tuple = ('XXX5', '(0,5)')                                             +
-                                                                                                 +
- Index o_test_reuse_multiple_indices_ix2 contents                                                +
- Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                            +
- state = free, datoid equal, relnode equal, ix_type = regular, clean                             +
-     Leftmost, Rightmost                                                                         +
-   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('40', 'XXX4', '(0,4)')     +
-     Item 0: offset = 264, tuple = ('50', 'XXX5', '(0,5)')                                       +
-   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('30', 'XXX3', '(0,3)')    +
-     Item 1: offset = 312, tuple = ('40', 'XXX4', '(0,4)')                                       +
-   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('20', 'XXX2', '(0,2)')    +
-     Item 2: offset = 360, tuple = ('30', 'XXX3', '(0,3)')                                       +
-   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('10', 'XXX1', '(0,1)')    +
-     Item 3: offset = 408, tuple = ('20', 'XXX2', '(0,2)')                                       +
-   Chunk 4: offset = 4, location = 448, hikey location = 176                                     +
-     Item 4: offset = 456, tuple = ('10', 'XXX1', '(0,1)')                                       +
-                                                                                                 +
  Index o_test_reuse_multiple_indices_ix3 contents                                                +
  Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                            +
  state = free, datoid equal, relnode equal, ix_type = regular, clean                             +
@@ -7019,6 +6989,36 @@ SELECT orioledb_tbl_structure('o_test_reuse_multiple_indices'::regclass, 'nue');
      Item 3: offset = 432, tuple = ('e', '4', 'XXX4', '(0,4)')                                   +
    Chunk 4: offset = 4, location = 480, hikey location = 208                                     +
      Item 4: offset = 488, tuple = ('f', '5', 'XXX5', '(0,5)')                                   +
+                                                                                                 +
+ Index o_test_reuse_multiple_indices_ix1 contents                                                +
+ Page 0: level = 0, maxKeyLen = 20, nVacatedBytes = 0                                            +
+ state = free, datoid equal, relnode equal, ix_type = regular, clean                             +
+     Leftmost, Rightmost                                                                         +
+   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('XXX2', '(0,2)')           +
+     Item 0: offset = 264, tuple = ('XXX1', '(0,1)')                                             +
+   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('XXX3', '(0,3)')          +
+     Item 1: offset = 312, tuple = ('XXX2', '(0,2)')                                             +
+   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('XXX4', '(0,4)')          +
+     Item 2: offset = 360, tuple = ('XXX3', '(0,3)')                                             +
+   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('XXX5', '(0,5)')          +
+     Item 3: offset = 408, tuple = ('XXX4', '(0,4)')                                             +
+   Chunk 4: offset = 4, location = 448, hikey location = 176                                     +
+     Item 4: offset = 456, tuple = ('XXX5', '(0,5)')                                             +
+                                                                                                 +
+ Index o_test_reuse_multiple_indices_ix2 contents                                                +
+ Page 0: level = 0, maxKeyLen = 24, nVacatedBytes = 0                                            +
+ state = free, datoid equal, relnode equal, ix_type = regular, clean                             +
+     Leftmost, Rightmost                                                                         +
+   Chunk 0: offset = 0, location = 256, hikey location = 80, hikey = ('40', 'XXX4', '(0,4)')     +
+     Item 0: offset = 264, tuple = ('50', 'XXX5', '(0,5)')                                       +
+   Chunk 1: offset = 1, location = 304, hikey location = 104, hikey = ('30', 'XXX3', '(0,3)')    +
+     Item 1: offset = 312, tuple = ('40', 'XXX4', '(0,4)')                                       +
+   Chunk 2: offset = 2, location = 352, hikey location = 128, hikey = ('20', 'XXX2', '(0,2)')    +
+     Item 2: offset = 360, tuple = ('30', 'XXX3', '(0,3)')                                       +
+   Chunk 3: offset = 3, location = 400, hikey location = 152, hikey = ('10', 'XXX1', '(0,1)')    +
+     Item 3: offset = 408, tuple = ('20', 'XXX2', '(0,2)')                                       +
+   Chunk 4: offset = 4, location = 448, hikey location = 176                                     +
+     Item 4: offset = 456, tuple = ('10', 'XXX1', '(0,1)')                                       +
                                                                                                  +
  Index toast: not loaded                                                                         +
  
@@ -7072,6 +7072,134 @@ btree, for table "indices.o_test_reuse_multiple_indices"
 btree, for table "indices.o_test_reuse_multiple_indices"
 
 RESET enable_seqscan;
+-- A rewrite keeps the order of the indices, whichever OIDs PostgreSQL gives
+-- to the ones it re-creates
+CREATE TABLE o_test_rewrite_ix_order (
+	val_1 int PRIMARY KEY,
+	val_2 int,
+	val_3 int,
+	val_4 int
+) USING orioledb;
+CREATE INDEX o_test_rewrite_ix_order_ix1 ON o_test_rewrite_ix_order(val_3);
+CREATE INDEX o_test_rewrite_ix_order_ix2 ON o_test_rewrite_ix_order(val_2);
+CREATE INDEX o_test_rewrite_ix_order_ix3 ON o_test_rewrite_ix_order(val_4);
+INSERT INTO o_test_rewrite_ix_order
+	SELECT v, v * 10, v * 100, v * 1000 FROM generate_series(1, 5) v;
+-- ix2 is re-created before ix1
+ALTER TABLE o_test_rewrite_ix_order
+	ALTER val_2 TYPE bigint, ALTER val_3 TYPE bigint;
+SELECT relname FROM pg_class
+	WHERE relname LIKE 'o_test_rewrite_ix_order_ix%' ORDER BY oid;
+           relname           
+-----------------------------
+ o_test_rewrite_ix_order_ix3
+ o_test_rewrite_ix_order_ix2
+ o_test_rewrite_ix_order_ix1
+(3 rows)
+
+SELECT orioledb_tbl_indices('o_test_rewrite_ix_order'::regclass);
+               orioledb_tbl_indices                
+---------------------------------------------------
+ Index o_test_rewrite_ix_order_pkey               +
+     Index type: primary, unique                  +
+     Leaf tuple size: 4, non-leaf tuple size: 1   +
+     Non-leaf tuple fields: val_1                 +
+     Leaf tuple fields: val_1, val_2, val_3, val_4+
+ Index o_test_rewrite_ix_order_ix1                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_3, val_1          +
+     Leaf tuple fields: val_3, val_1              +
+ Index o_test_rewrite_ix_order_ix2                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_2, val_1          +
+     Leaf tuple fields: val_2, val_1              +
+ Index o_test_rewrite_ix_order_ix3                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_4, val_1          +
+     Leaf tuple fields: val_4, val_1              +
+ 
+(1 row)
+
+-- ix1 is re-created before ix2
+ALTER TABLE o_test_rewrite_ix_order
+	ALTER val_3 TYPE int, ALTER val_2 TYPE int;
+SELECT relname FROM pg_class
+	WHERE relname LIKE 'o_test_rewrite_ix_order_ix%' ORDER BY oid;
+           relname           
+-----------------------------
+ o_test_rewrite_ix_order_ix3
+ o_test_rewrite_ix_order_ix1
+ o_test_rewrite_ix_order_ix2
+(3 rows)
+
+SELECT orioledb_tbl_indices('o_test_rewrite_ix_order'::regclass);
+               orioledb_tbl_indices                
+---------------------------------------------------
+ Index o_test_rewrite_ix_order_pkey               +
+     Index type: primary, unique                  +
+     Leaf tuple size: 4, non-leaf tuple size: 1   +
+     Non-leaf tuple fields: val_1                 +
+     Leaf tuple fields: val_1, val_2, val_3, val_4+
+ Index o_test_rewrite_ix_order_ix1                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_3, val_1          +
+     Leaf tuple fields: val_3, val_1              +
+ Index o_test_rewrite_ix_order_ix2                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_2, val_1          +
+     Leaf tuple fields: val_2, val_1              +
+ Index o_test_rewrite_ix_order_ix3                +
+     Index type: secondary                        +
+     Leaf tuple size: 2, non-leaf tuple size: 2   +
+     Non-leaf tuple fields: val_4, val_1          +
+     Leaf tuple fields: val_4, val_1              +
+ 
+(1 row)
+
+BEGIN;
+SET LOCAL enable_seqscan = off;
+EXPLAIN (COSTS OFF)
+	SELECT val_3 FROM o_test_rewrite_ix_order ORDER BY val_3;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Custom Scan (o_scan) on o_test_rewrite_ix_order
+   Forward index only scan of: o_test_rewrite_ix_order_ix1
+(2 rows)
+
+SELECT val_3 FROM o_test_rewrite_ix_order ORDER BY val_3;
+ val_3 
+-------
+   100
+   200
+   300
+   400
+   500
+(5 rows)
+
+EXPLAIN (COSTS OFF)
+	SELECT val_2 FROM o_test_rewrite_ix_order ORDER BY val_2;
+                        QUERY PLAN                         
+-----------------------------------------------------------
+ Custom Scan (o_scan) on o_test_rewrite_ix_order
+   Forward index only scan of: o_test_rewrite_ix_order_ix2
+(2 rows)
+
+SELECT val_2 FROM o_test_rewrite_ix_order ORDER BY val_2;
+ val_2 
+-------
+    10
+    20
+    30
+    40
+    50
+(5 rows)
+
+COMMIT;
 -- Test that fields added when we create table with include indices
 CREATE TABLE o_test_include_like
 (
@@ -9798,7 +9926,7 @@ SELECT orioledb_parallel_debug_stop();
 (1 row)
 
 DROP EXTENSION orioledb CASCADE;
-NOTICE:  drop cascades to 58 other objects
+NOTICE:  drop cascades to 59 other objects
 DETAIL:  drop cascades to table o_test50
 drop cascades to table o_test51
 drop cascades to table o_test52
@@ -9832,6 +9960,7 @@ drop cascades to table o_test_unique_as_pkey
 drop cascades to table o_test_renames_as_ix
 drop cascades to table o_test_subexpr_collate
 drop cascades to table o_test_reuse_multiple_indices
+drop cascades to table o_test_rewrite_ix_order
 drop cascades to table o_test_include_like
 drop cascades to table o_test_partial_unique
 drop cascades to table o_test_unique_expr
