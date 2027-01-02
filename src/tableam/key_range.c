@@ -37,7 +37,7 @@ static void o_fill_key_bounds(Datum v, Oid type,
 
 static OBTreeValueBound *
 o_fill_row_key_bound(OBTreeKeyBound *bound,
-					 bool first_subkey, bool last_subkey,
+					 bool first_subkey,
 					 AttrNumber subattnum, uint8 flags)
 {
 	OBtreeRowKeyBound *rowkey;
@@ -73,8 +73,6 @@ o_fill_row_key_bound(OBTreeKeyBound *bound,
 	result = &rowkey->keys[rowkey->nkeys - 1];
 	rowkey->keynums[rowkey->nkeys - 1] = subattnum;
 	result->flags = flags;
-	if (!last_subkey)
-		result->flags |= O_VALUE_BOUND_INCLUSIVE;
 
 	return result;
 }
@@ -118,6 +116,8 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 	res->empty = false;
 	res->low.nkeys = resultNKeys;
 	res->high.nkeys = resultNKeys;
+	res->low.n_row_keys = 0;
+	res->high.n_row_keys = 0;
 
 	for (i = 0; i < resultNKeys; i++)
 	{
@@ -368,35 +368,51 @@ o_key_data_to_key_range(OBTreeKeyRange *res, ScanKeyData *keyData,
 			ScanKeyData *subkey;
 			bool		first_subkey = true;
 			bool		last_subkey = false;
+			OBTreeKeyBound *bound;
+
+			/* The key range itself doesn't imply the row comparison */
+			exact = false;
+
+			bound = (key->sk_strategy == BTGreaterStrategyNumber ||
+					 key->sk_strategy == BTGreaterEqualStrategyNumber) ?
+				&res->low : &res->high;
 
 			subkey = (ScanKey) DatumGetPointer(key->sk_argument);
 
 			while (!last_subkey)
 			{
 				AttrNumber	subattnum;
-				OIndexField *subfield;
-				OBTreeValueBound *sublow = NULL;
-				OBTreeValueBound *subhigh = NULL;
+				OBTreeValueBound *subbound;
+				bool		lower;
+				uint8		flags;
 
 				last_subkey = subkey->sk_flags & SK_ROW_END;
 
 				Assert(subkey->sk_flags & SK_ROW_MEMBER);
 
+				/*
+				 * Columns of different sort order have different strategies
+				 * in the same row comparison.
+				 */
+				lower = (subkey->sk_strategy == BTGreaterStrategyNumber ||
+						 subkey->sk_strategy == BTGreaterEqualStrategyNumber);
+				flags = lower ? O_VALUE_BOUND_LOWER : O_VALUE_BOUND_UPPER;
+				if (subkey->sk_flags & SK_ISNULL)
+					flags |= O_VALUE_BOUND_NULL;
+				else if (!last_subkey ||
+						 subkey->sk_strategy == BTLessEqualStrategyNumber ||
+						 subkey->sk_strategy == BTGreaterEqualStrategyNumber)
+					flags |= O_VALUE_BOUND_INCLUSIVE;
+
 				subattnum = subkey->sk_attno - 1;
-				subfield = &fields[subattnum];
+				subbound = o_fill_row_key_bound(bound, first_subkey,
+												subattnum, flags);
 
-				if (setLow)
-					sublow = o_fill_row_key_bound(&res->low,
-												  first_subkey, last_subkey,
-												  subattnum, low.flags);
-				if (setHigh)
-					subhigh = o_fill_row_key_bound(&res->high,
-												   first_subkey, last_subkey,
-												   subattnum, high.flags);
-
-				o_fill_key_bounds(subkey->sk_argument, subkey->sk_subtype,
-								  sublow, subhigh,
-								  subfield, datoid);
+				if (!(subkey->sk_flags & SK_ISNULL))
+					o_fill_key_bounds(subkey->sk_argument, subkey->sk_subtype,
+									  lower ? subbound : NULL,
+									  lower ? NULL : subbound,
+									  &fields[subattnum], datoid);
 				first_subkey = false;
 				if (!last_subkey)
 					subkey++;

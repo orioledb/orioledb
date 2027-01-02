@@ -107,6 +107,10 @@ typedef struct BridgeData
 /*
  * Works with orioledb table tuples in primary index. It can fetch
  * TOAST pointers from table tuple.
+ *
+ * A tuple stored before ALTER TABLE ... ADD COLUMN lacks the new attributes.
+ * That must be checked before attcacheoff, which only tells the offset a longer
+ * tuple would have.
  */
 #define o_fastgetattr(tup, attnum, tupleDesc, spec, isnull)			\
 (																	\
@@ -126,11 +130,11 @@ typedef struct BridgeData
 				o_toast_nocachegetattr((tup), (attnum), (tupleDesc), (spec), (isnull)) \
 		)															\
 		:															\
-		(															\
-			(*(isnull) = true),										\
-			(Datum) NULL											\
-		)															\
+			o_tuple_get_missing_attr((tupleDesc), (attnum), (isnull))	\
 	)																\
+	:																\
+	((attnum) > ((OTupleHeader) (tup).data)->natts) ?				\
+		o_tuple_get_missing_attr((tupleDesc), (attnum), (isnull))	\
 	:																\
 	(																\
 		(!(((OTupleHeader) (tup).data)->hasnulls)) ?				\
@@ -241,6 +245,8 @@ extern uint32 o_tuple_next_field_offset(OTupleReaderState *state,
 extern ItemPointer o_tuple_get_last_iptr(TupleDesc desc,
 										 OTupleFixedFormatSpec *spec,
 										 OTuple tuple, bool *isnull);
+extern Datum o_tuple_get_missing_attr(TupleDesc tupleDesc, int attnum,
+									  bool *isnull);
 extern Datum o_toast_nocachegetattr(OTuple tuple, int attnum,
 									TupleDesc tupleDesc,
 									OTupleFixedFormatSpec *spec,

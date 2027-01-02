@@ -226,6 +226,8 @@ typedef struct
 	bool		systree_modified;
 	/* is typecache invalidation needed after this transaction */
 	bool		invalidate_typcache;
+	/* classes whose class cache entries it modified */
+	List	   *modified_classes;
 
 	/*
 	 * meta window open: this xid replayed WAL_REC_O_TABLES_META_LOCK and not
@@ -1325,6 +1327,7 @@ read_xids(int checkpointnum, bool recovery_single, int worker_id)
 
 			state->systree_modified = false;
 			state->invalidate_typcache = false;
+			state->modified_classes = NIL;
 			state->o_tables_meta_locked = false;
 			state->checkpoint_xid = true;
 			state->wal_xid = false;
@@ -3011,6 +3014,7 @@ recovery_switch_to_oxid(OXid oxid, int worker_id)
 				pairingheap_add(xmin_queue, &cur_state->xmin_ph_node);
 			cur_state->systree_modified = false;
 			cur_state->invalidate_typcache = false;
+			cur_state->modified_classes = NIL;
 			cur_state->o_tables_meta_locked = false;
 			cur_state->checkpoint_xid = false;
 			cur_state->settled_xid = false;
@@ -5379,6 +5383,15 @@ invalidate_typcache(void)
 	SendSharedInvalidMessages(&msg, 1);
 }
 
+static void
+invalidate_classes(List *classes)
+{
+	ListCell   *lc;
+
+	foreach(lc, classes)
+		o_class_cache_invalidate(lfirst_oid(lc));
+}
+
 WalParseResult
 replay_check_version(const WalReaderState *r)
 {
@@ -5517,6 +5530,7 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				bool		commit,
 							sync = false,
 							needsFeedback;
+				List	   *modified_classes;
 
 				XLogRecPtr	xlogPtr = ctx->xlogRecPtr + rec->offset;
 
@@ -5577,9 +5591,13 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 				}
 
 				needsFeedback = ctx->single && cur_recovery_xid_state->needs_feedback;
+				modified_classes = cur_recovery_xid_state->modified_classes;
 
 				recovery_finish_current_oxid(commit ? COMMITSEQNO_MAX_NORMAL - 1 : COMMITSEQNO_ABORTED,
 											 xlogPtr, -1, sync);
+				if (!commit)
+					invalidate_classes(modified_classes);
+				list_free(modified_classes);
 				elog(DEBUG1, "OrioleDB recovery %s transaction with oxid=" UINT64_FORMAT ". "
 					 "Next WAL record starts at LSN %X/%X",
 					 commit ? "committed" : "aborted", rec->oxid,
@@ -5840,6 +5858,7 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 					workers_synchronize(xlogPtr, false);
 				}
 				recovery_rollback_to_savepoint(rec->u.rb_to_sp.parentSubid, -1);
+				invalidate_classes(cur_recovery_xid_state->modified_classes);
 				break;
 			}
 
@@ -5946,6 +5965,19 @@ replay_on_record(WalReaderState *r, WalRecord *rec)
 												  rec->u.modify.len1,
 												  rec->oxid,
 												  xlogPtr, ctx->single);
+
+					if (ctx->sys_tree_num == SYS_TREES_CLASS_CACHE)
+					{
+						OSysCacheToastChunkKey1 *key = (OSysCacheToastChunkKey1 *) tuple1.tuple.data;
+						Oid			classoid = DatumGetObjectId(key->sys_cache_key.keys[0]);
+						MemoryContext oldcxt = MemoryContextSwitchTo(TopMemoryContext);
+
+						cur_recovery_xid_state->modified_classes =
+							list_append_unique_oid(cur_recovery_xid_state->modified_classes,
+												   classoid);
+						MemoryContextSwitchTo(oldcxt);
+						o_class_cache_invalidate(classoid);
+					}
 				}
 
 				if (ctx->sys_tree_num > 0 || ctx->indexDescr == NULL)
@@ -6224,6 +6256,7 @@ o_xact_redo_hook(TransactionId xid, XLogRecPtr lsn, bool commit)
 	{
 		RecoveryXidState *state;
 		bool		sync = false;
+		List	   *modified_classes;
 
 		state = dlist_container(RecoveryXidState, joint_commit_list_node, miter.cur);
 		Assert(state->in_joint_commit_list);
@@ -6256,9 +6289,14 @@ o_xact_redo_hook(TransactionId xid, XLogRecPtr lsn, bool commit)
 				invalidate_typcache();
 		}
 
+		modified_classes = cur_recovery_xid_state->modified_classes;
+
 		/* unlinks the entry from joint_commit_list */
 		recovery_finish_current_oxid(commit ? COMMITSEQNO_MAX_NORMAL - 1 : COMMITSEQNO_ABORTED,
 									 lsn, -1, sync);
+		if (!commit)
+			invalidate_classes(modified_classes);
+		list_free(modified_classes);
 
 		/*
 		 * Keep going: several oxids can ride on one heap xid, and all of them
