@@ -632,6 +632,9 @@ btree_lokey_stopevent_params(BTreeDescr *desc, OTuple lokey,
 /*
  * Loads next internal page and. Outputs page, start locator and offset.
  *
+ * isBitmapJump is a descent to the downlink covering prevHikey, with
+ * everything before scannedUpTo already scanned (NULL if nothing is).
+ *
  * In case of parallel scan the caller should hold a lock preventing the other workers from modifying
  * a page in a shared state and updating prevHikey.
  */
@@ -641,13 +644,16 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 						BTreePageItemLocator *intLoc,
 						OffsetNumber *startOffset,
 						const bool prevIsLeftmostOrNone,
-						bool isBitmapJump)
+						bool isBitmapJump,
+						OTuple scannedUpTo)
 {
 	bool		has_next = false;
 	OFindPageResult findResult PG_USED_FOR_ASSERTS_ONLY;
 
 	CHECK_FOR_INTERRUPTS();
 	elog(DEBUG3, "load_next_internal_page");
+
+retry:
 
 	/*
 	 * A non-parallel bitmap (FETCH) scan reads the level-1 internal page
@@ -758,17 +764,64 @@ load_next_internal_page(BTreeSeqScan *scan, OTuple prevHikey,
 		{
 			/*
 			 * A bitmap page skip is a fresh descent straight to the wanted
-			 * key, so there is no continuity with a previous page to verify
-			 * (and hence no iterator to build).  find_page() landed on the
-			 * downlink covering the key; record the page's low key as
-			 * prevHikey so get_current_downlink_key() derives the first
-			 * downlink's low bound from it.
+			 * key, so there is no continuity with a previous page to verify.
+			 * find_page() landed on the downlink covering the key; record the
+			 * page's low key as prevHikey so get_current_downlink_key()
+			 * derives the first downlink's low bound from it.
 			 */
 			if (O_TUPLE_IS_NULL(scan->context.lokey.tuple))
 				clear_fixed_key(&scan->prevHikey);
 			else
 				copy_fixed_key(scan->desc, &scan->prevHikey,
 							   scan->context.lokey.tuple);
+
+			/*
+			 * The landed downlink may begin before scannedUpTo, though: a
+			 * merge can have joined a leaf the walk has finished with the one
+			 * the key falls into.  Reading it from its start would return the
+			 * finished leaf's rows again, so read the part from the key on
+			 * through an iterator.
+			 */
+			if (!O_TUPLE_IS_NULL(scannedUpTo))
+			{
+				OTuple		lokey;
+
+				if (*startOffset > 0)
+				{
+					if (!seq_int_partial_ensure(scan, intLoc))
+					{
+						page = NULL;
+						goto retry;
+					}
+					BTREE_PAGE_READ_INTERNAL_TUPLE(lokey, page, intLoc);
+				}
+				else if (O_PAGE_IS(page, LEFTMOST))
+					O_TUPLE_SET_NULL(lokey);
+				else
+					lokey = scan->context.lokey.tuple;
+
+				if (O_TUPLE_IS_NULL(lokey) ||
+					o_btree_cmp(scan->desc,
+								&scannedUpTo, BTreeKeyNonLeafKey,
+								&lokey, BTreeKeyNonLeafKey) > 0)
+				{
+					get_next_key(scan, intLoc, &scan->keyRangeHigh, page);
+					if (scan->intPartialFailed)
+					{
+						/* The next key's chunk has changed: reread whole */
+						page = NULL;
+						goto retry;
+					}
+
+					scan_make_iterator(scan, prevHikey, scan->keyRangeHigh.tuple);
+
+					/* Not before: prevHikey may be the resume key itself */
+					scan->haveIntResumeKey = !O_TUPLE_IS_NULL(scan->keyRangeHigh.tuple);
+					if (scan->haveIntResumeKey)
+						copy_fixed_key(scan->desc, &scan->intResumeKey,
+									   scan->keyRangeHigh.tuple);
+				}
+			}
 		}
 		else if (!O_TUPLE_IS_NULL(prevHikey))
 		{
@@ -1082,7 +1135,6 @@ scan_make_iterator(BTreeSeqScan *scan, OTuple keyRangeLow, OTuple keyRangeHigh)
 static void
 get_current_downlink_key(BTreeSeqScan *scan,
 						 BTreePageItemLocator *loc,
-						 OffsetNumber startOffset,
 						 OTuple prevHiKey,
 						 OFixedKey *curKey,
 						 uint64 *downlink,
@@ -1109,8 +1161,13 @@ get_current_downlink_key(BTreeSeqScan *scan,
 	BTREE_PAGE_READ_INTERNAL_ITEM(tuphdr, tuple, page, loc);
 	*downlink = tuphdr->downlink;
 
-	if (BTREE_PAGE_LOCATOR_GET_OFFSET(page, loc) != startOffset)
+	if (BTREE_PAGE_LOCATOR_GET_OFFSET(page, loc) > 0)
 	{
+		/*
+		 * Only the first downlink starts at the page's low key, which is what
+		 * prevHiKey is once a descent by key has landed in the middle of the
+		 * page.
+		 */
 		copy_fixed_key(scan->desc, curKey, tuple);
 	}
 	else if (!O_PAGE_IS(page, LEFTMOST))
@@ -1310,6 +1367,7 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 				if (scan->cb && scan->cb->getNextKey)
 				{
 					OFixedKey	jumpKey;
+					OFixedKey	finishedHikey;
 
 					if (scan->firstPageIsLoaded)
 					{
@@ -1333,9 +1391,13 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 							return false;
 						}
 						copy_fixed_hikey(scan->desc, &jumpKey, scan->context.img);
+						copy_fixed_key(scan->desc, &finishedHikey, jumpKey.tuple);
 					}
 					else
+					{
 						clear_fixed_key(&jumpKey);
+						clear_fixed_key(&finishedHikey);
+					}
 
 					if (!scan->cb->getNextKey(&jumpKey, BTreeKeyNonLeafKey,
 											  true, scan->arg))
@@ -1351,7 +1413,8 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 												 &scan->intLoc,
 												 &scan->intStartOffset,
 												 true,
-												 true))
+												 true,
+												 finishedHikey.tuple))
 					{
 						/* Single leaf page (tree has no internal level). */
 						scan->isSingleLeafPage = true;
@@ -1360,8 +1423,8 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 						return false;
 					}
 
-					/* A jump is a fresh descent; it never builds an iterator. */
-					Assert(!scan->iter);
+					if (scan->iter)
+						return false;
 				}
 				else
 				{
@@ -1378,7 +1441,8 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 												 &scan->intLoc,
 												 &scan->intStartOffset,
 												 prevIsLeftmostOrNone,
-												 false))
+												 false,
+												 scan->prevHikey.tuple))
 					{
 						/* first page only */
 						Assert(O_PAGE_IS(scan->context.img, LEFTMOST));
@@ -1412,7 +1476,7 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 
 				if (!load_next_internal_page(scan, resumeKey, NULL,
 											 &scan->intLoc, &scan->intStartOffset,
-											 true, true))
+											 true, true, resumeKey))
 				{
 					scan->isSingleLeafPage = true;
 					clear_fixed_key(keyRangeLow);
@@ -1420,11 +1484,14 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 					return false;
 				}
 				Assert(!scan->intPartialFailed);
+
+				if (scan->iter)
+					return false;
 			}
 
 			if (BTREE_PAGE_LOCATOR_IS_VALID(scan->context.img, &scan->intLoc))
 			{
-				get_current_downlink_key(scan, &scan->intLoc, scan->intStartOffset,
+				get_current_downlink_key(scan, &scan->intLoc,
 										 scan->prevHikey.tuple, keyRangeLow,
 										 downlink, scan->context.img);
 
@@ -1459,7 +1526,7 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 
 					if (!load_next_internal_page(scan, resumeKey, NULL,
 												 &scan->intLoc, &scan->intStartOffset,
-												 true, true))
+												 true, true, resumeKey))
 					{
 						scan->isSingleLeafPage = true;
 						clear_fixed_key(keyRangeLow);
@@ -1467,6 +1534,9 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 						return false;
 					}
 					Assert(!scan->intPartialFailed);
+
+					if (scan->iter)
+						return false;
 
 					/*
 					 * The page has just been re-read and intLoc positioned on
@@ -1559,7 +1629,8 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 													  &loc,
 													  &curPage->startOffset,
 													  false,
-													  false);
+													  false,
+													  fixed_shmem_key_get_tuple(&curPage->prevHikey));
 				if (!next_loaded)
 				{
 					SpinLockAcquire(&poscan->intpageAccess);
@@ -1619,7 +1690,8 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 													  &loc,
 													  &nextPage->startOffset,
 													  false,
-													  false);
+													  false,
+													  fixed_shmem_key_get_tuple(&nextPage->prevHikey));
 				Assert(next_loaded);
 
 				SpinLockAcquire(&poscan->intpageAccess);
@@ -1638,7 +1710,7 @@ get_next_downlink(BTreeSeqScan *scan, uint64 *downlink,
 
 			if (BTREE_PAGE_LOCATOR_IS_VALID(curPage->img, &loc))	/* inside int page */
 			{
-				get_current_downlink_key(scan, &loc, curPage->startOffset,
+				get_current_downlink_key(scan, &loc,
 										 fixed_shmem_key_get_tuple(&curPage->prevHikey),
 										 keyRangeLow, downlink, curPage->img);
 				/* Get next internal page locator and next internal item hikey */
