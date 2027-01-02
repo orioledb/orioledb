@@ -816,7 +816,7 @@ o_index_getbitmap(OBitmapHeapPlanState *bitmap_state,
 	{
 		BTScanOpaque so = (BTScanOpaque) ostate.scandesc.opaque;
 
-		_bt_preprocess_keys(&ostate.scandesc);
+		o_preprocess_keys(&ostate.scandesc);
 		if (!so->qual_ok)
 			return nTuples;
 		ostate.numPrefixExactKeys =
@@ -1406,7 +1406,7 @@ setup_primary_stream(OBitmapHeapPlanState *bitmap_state, OBitmapScan *scan,
 	child->scandesc_ready = true;
 
 	so = (BTScanOpaque) ostate->scandesc.opaque;
-	_bt_preprocess_keys(&ostate->scandesc);
+	o_preprocess_keys(&ostate->scandesc);
 	if (!so->qual_ok)
 	{
 		child->empty = true;

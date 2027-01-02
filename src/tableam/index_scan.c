@@ -1069,6 +1069,20 @@ o_iterate_index(OIndexDescr *indexDescr, OScanState *ostate,
 	return tup;
 }
 
+/*
+ * _bt_preprocess_keys() looks up the catalog to compare cross-type keys, and
+ * that processes invalidations.  The callers hold pointers into the
+ * descriptors those would rebuild, so the invalidations have to wait.
+ */
+void
+o_preprocess_keys(IndexScanDesc scan)
+{
+	bool		was_saving = o_start_saving_inval_messages();
+
+	_bt_preprocess_keys(scan);
+	o_stop_saving_inval_messages(was_saving);
+}
+
 OTuple
 o_index_scan_getnext(OTableDescr *descr, OScanState *ostate,
 					 CommitSeqNo *tupleCsn, bool scan_primary,
@@ -1098,7 +1112,7 @@ o_index_scan_getnext(OTableDescr *descr, OScanState *ostate,
 				return tup;
 			}
 		}
-		_bt_preprocess_keys(&ostate->scandesc);
+		o_preprocess_keys(&ostate->scandesc);
 		ostate->numPrefixExactKeys =
 			o_adjust_num_prefix_exact_keys(so, ostate->numPrefixExactKeys);
 		ostate->curKeyRange.empty = true;
@@ -1377,7 +1391,7 @@ o_exec_parallel_idx_scan_load_keyrange(OScanState *ostate,
 
 		_bt_start_array_keys(&ostate->scandesc, ostate->scanDir);
 	}
-	_bt_preprocess_keys(&ostate->scandesc);
+	o_preprocess_keys(&ostate->scandesc);
 	ostate->numPrefixExactKeys =
 		o_adjust_num_prefix_exact_keys(so, ostate->numPrefixExactKeys);
 	ostate->curKeyRange.empty = true;

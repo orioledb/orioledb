@@ -315,6 +315,7 @@ TESTGRESCHECKS_PART_2 = test/t/btree_prefetch_test.py \
 						test/t/parallel_scan_limit_dsm_test.py \
 						test/t/index_build_root_split_test.py \
 						test/t/index_scan_interrupt_test.py \
+						test/t/index_scan_inval_test.py \
 						test/t/pending_truncates_test.py \
 						test/t/recovery_heap_verdict_test.py \
 						test/t/recovery_heap_xid_binding_test.py \
