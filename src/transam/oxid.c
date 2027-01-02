@@ -1724,7 +1724,8 @@ advance_global_xmin(OXid newXid)
 	oldCleanedXmin = pg_atomic_read_u64(&xid_meta->cleanedXmin);
 	oldCheckpointXmin = pg_atomic_read_u64(&xid_meta->cleanedCheckpointXmin);
 	oldCheckpointXmax = pg_atomic_read_u64(&xid_meta->cleanedCheckpointXmax);
-	newCheckpointXmin = pg_atomic_read_u64(&xid_meta->checkpointRetainXmin);
+	newCheckpointXmin = Min(pg_atomic_read_u64(&xid_meta->checkpointRetainXmin),
+							pg_atomic_read_u64(&xid_meta->backupRetainXmin));
 	newCheckpointXmax = pg_atomic_read_u64(&xid_meta->checkpointRetainXmax);
 
 	if (oldCleanedXmin != globalXmin ||

@@ -135,3 +135,18 @@ Seq buf **on-disk files** have a longer lifetime than the in-memory pages:
 - The **map file** (`'m'`) from checkpoint N is kept until checkpoint N+1 has been completed and its own map file is in place.  This ensures that point-in-time recovery can always find the latest clean checkpoint.
 - The **free-extent file** is replaced atomically: the new file is written and renamed into place before the old one is unlinked.
 - If a tree was **not modified** between two checkpoints (both dirty flags are false), the seq buf files initialised for that checkpoint are closed immediately and removed without writing any data.
+## Base backups
+
+A base backup (`pg_basebackup`, or `pg_backup_start()` / `pg_backup_stop()` with a file copy in between) copies the files of a running cluster one at a time, while checkpoints keep completing.  The copy is therefore a mix of files of different checkpoints.  The checkpoints whole in it are the ones that were complete when the backup started, and only if nothing they consist of has been released since.
+
+So while a backup is in progress, a completing checkpoint releases nothing:
+
+- Blocks freed after the pinned checkpoint are not reused; the data files are extended instead.
+- Map files, xid files, undo and xidmap ranges of the pinned and all the later checkpoints stay.
+- Every checkpoint leaves a copy of the control file, `orioledb_data/control.N`.
+
+The first checkpoint to complete during a backup pins the checkpoint it replaces (`backupPinChkpNum` in `CheckpointState`).  The first checkpoint to complete with no backup in progress releases everything kept.
+
+A server started from a base backup (it finds `backup_label`) replaces `orioledb_data/control` with the copy made by the oldest checkpoint whose replay start is not before the backup start location, and recovers from that checkpoint.
+
+The price is disk space.  For the duration of the backup the data files grow by what the checkpoints rewrite, and the undo written meanwhile is kept.  The space is reused once the backup is over, but the data files do not shrink.  A backup session left open keeps all of this for as long as it stays open.

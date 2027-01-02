@@ -1099,7 +1099,7 @@ get_free_disk_offset(BTreeDescr *desc)
 															checkpoint_state->lastCheckpointNumber,
 															NULL);
 
-				if (old_tag.num < chkpNum)
+				if (old_tag.num < chkpNum && !checkpoint_backup_pinned())
 					seq_buf_remove_file(&old_tag);
 			}
 			else
@@ -1127,6 +1127,14 @@ get_free_disk_offset(BTreeDescr *desc)
 	 */
 	LWLockAcquire(metaLock, LW_SHARED);
 	gotBlock = false;
+
+	/*
+	 * A free list written after the checkpoint a backup has pinned names
+	 * blocks of the pinned image: extend the file instead.
+	 */
+	if (metaPage->freeBuf.tag.num > checkpoint_backup_pin())
+		numFreeBlocks = 0;
+
 	while (numFreeBlocks > 0)
 	{
 		if (pg_atomic_compare_exchange_u64(&metaPage->numFreeBlocks,
@@ -1243,9 +1251,26 @@ get_free_disk_extent(BTreeDescr *desc, uint32 chkpNum,
 	}
 	else
 	{
-		/* Try to add free extents if we didn't manage to do after checkpoint */
-		add_free_extents_from_tmp(desc, remove_old_checkpoint_files);
-		*extent = get_extent(desc, FileExtentLen(page_size));
+		BTreeMetaPage *metaPage = BTREE_GET_META(desc);
+
+		if (metaPage->freeBuf.tag.num > checkpoint_backup_pin())
+		{
+			/* See get_free_disk_offset() */
+			extent->len = FileExtentLen(page_size);
+			if (use_device)
+				extent->off = orioledb_device_alloc(desc, extent->len * ORIOLEDB_COMP_BLCKSZ) / ORIOLEDB_COMP_BLCKSZ;
+			else
+				extent->off = pg_atomic_fetch_add_u64(&metaPage->datafileLength[0], extent->len);
+		}
+		else
+		{
+			/*
+			 * Try to add free extents if we didn't manage to do after
+			 * checkpoint
+			 */
+			add_free_extents_from_tmp(desc, remove_old_checkpoint_files);
+			*extent = get_extent(desc, FileExtentLen(page_size));
+		}
 	}
 	pg_atomic_fetch_add_u64(&BTREE_GET_META(desc)->extentsChangeCount, 1);
 
