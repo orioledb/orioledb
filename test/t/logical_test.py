@@ -2625,6 +2625,8 @@ COMMIT\n""")
 			publisher.start()
 
 			subscriber = self.getSubscriber()
+			# The xid count below is of this test's transactions only.
+			subscriber.append_conf(autovacuum='off')
 			with subscriber.start() as subscriber:
 				create_sql = """
 					CREATE EXTENSION IF NOT EXISTS orioledb;
