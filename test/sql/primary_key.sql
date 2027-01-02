@@ -347,9 +347,9 @@ CREATE TABLE o_pk4
 	txt text NOT NULL,
 	PRIMARY KEY (txt)
 ) USING orioledb;
-INSERT INTO o_test1 VALUES (1, repeat('x', 2673));
-INSERT INTO o_test1 VALUES (2, repeat('x', 2680));
-INSERT INTO o_test1 VALUES (3, repeat('x', 2672));
+INSERT INTO o_pk4 VALUES (1, repeat('x', 2673));
+INSERT INTO o_pk4 VALUES (2, repeat('x', 2680));
+INSERT INTO o_pk4 VALUES (3, repeat('x', 2672));
 SELECT * FROM o_pk4;
 
 -- Check for datetime types
