@@ -36,7 +36,7 @@ CREATE TABLE o_test51
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(value)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test51'::regclass);
 INSERT INTO o_test51 SELECT 100 + i, 200 + i FROM generate_series(1, 100) AS i;
 EXPLAIN (COSTS off) SELECT * FROM o_test51 WHERE key BETWEEN 100 and 110;
@@ -53,7 +53,7 @@ CREATE TABLE o_test52
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(key, value)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test52'::regclass);
 INSERT INTO o_test52 SELECT 100 + i, 200 + i FROM generate_series(1, 100) AS i;
 EXPLAIN (COSTS off) SELECT * FROM o_test52 WHERE key BETWEEN 100 and 110;
@@ -74,7 +74,7 @@ CREATE TABLE o_test53
 	key int8 NOT NULL,
 	value int8 NOT NULL,
 	PRIMARY KEY(key)
-) USING orioledb;
+) USING orioledb WITH (autovacuum_enabled = false);
 SELECT orioledb_tbl_indices('o_test53'::regclass);
 INSERT INTO o_test53 SELECT 100 + i, 200 + i FROM generate_series(1, 100) AS i;
 EXPLAIN (COSTS off) SELECT * FROM o_test53 WHERE key BETWEEN 100 and 110;
